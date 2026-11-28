@@ -1533,6 +1533,50 @@ export class RefundError extends Error {
   }
 }
 
+/** Longest refund reason the booking and ledger schemas accept. */
+export const REFUND_REASON_MAX_LENGTH = 500;
+
+/**
+ * Refund reasons are often built from a requester's description (up to 1000
+ * characters). Persisting one longer than the schema allows used to fail the
+ * booking save AFTER the provider refund had already been issued, which
+ * surfaced as a generic 500 while the money had moved (FT3 #5, round 3).
+ */
+export const clampRefundReason = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > REFUND_REASON_MAX_LENGTH
+    ? `${trimmed.slice(0, REFUND_REASON_MAX_LENGTH - 1).trimEnd()}…`
+    : trimmed;
+};
+
+/**
+ * A provider rejection (amount above the charge's unrefunded balance,
+ * insufficient platform balance, …) means no money moved. Surface it as a
+ * RefundError so callers restore their claimed state and show the provider's
+ * reason instead of a generic server error.
+ */
+const createProviderRefund = async (
+  params: Stripe.RefundCreateParams,
+  options?: Stripe.RequestOptions,
+): Promise<Stripe.Refund> => {
+  try {
+    return await stripe.refunds.create(params, options);
+  } catch (error: any) {
+    const isProviderRejection = typeof error?.type === 'string'
+      && /^Stripe(InvalidRequest|Card|Permission)Error$/.test(error.type);
+    if (!isProviderRejection) throw error;
+    console.error('Stripe refused the refund:', error?.code || error?.type, error?.message);
+    const providerReason = String(error?.message || error?.code || error.type);
+    throw new RefundError(
+      'PROVIDER_REFUND_FAILED',
+      `The payment provider refused the refund: ${providerReason}`,
+      502,
+    );
+  }
+};
+
 export interface RefundResult {
   refundId: string;
   amount: number;
@@ -1544,7 +1588,8 @@ export const executeRefund = async (
   bookingId: string,
   opts: { amount?: number; reason?: string; actorId?: string | mongoose.Types.ObjectId | null; operationKey?: string }
 ): Promise<RefundResult> => {
-  const { amount, reason } = opts;
+  const { amount } = opts;
+  const reason = clampRefundReason(opts.reason);
   const refundActorId = opts.actorId && mongoose.Types.ObjectId.isValid(String(opts.actorId))
     ? new mongoose.Types.ObjectId(String(opts.actorId))
     : undefined;
@@ -1701,7 +1746,7 @@ export const executeRefund = async (
   })();
 
   if (booking.payment.status === 'authorized') {
-    const refund = priorProviderRefund || await stripe.refunds.create(
+    const refund = priorProviderRefund || await createProviderRefund(
       {
         payment_intent: booking.payment.stripePaymentIntentId,
         amount: convertToStripeAmount(refundAmount, booking.payment.currency || 'EUR'),
@@ -1772,7 +1817,7 @@ export const executeRefund = async (
   }
 
   if (priorProviderRefund || ['completed', 'partially_refunded', 'captured'].includes(String(booking.payment.status))) {
-    const refund = priorProviderRefund || await stripe.refunds.create(
+    const refund = priorProviderRefund || await createProviderRefund(
       {
         payment_intent: booking.payment.stripePaymentIntentId,
         amount: convertToStripeAmount(refundAmount, booking.payment.currency || 'EUR'),

@@ -723,6 +723,7 @@ export const fr: Record<MessageKey, string> = {
   "payment.professionals_stripe_account_not_fully_set": "Le compte Stripe du professionnel n'est pas encore entièrement configuré.",
   "payment.recorded_dispute_refund_needs_reconciliation_before": "Le remboursement enregistré lié au litige doit être rapproché avant qu'un nouveau remboursement puisse être effectué",
   "payment.refund_accepted_recording_pending_retry_reconcile": "Remboursement accepté ; l'enregistrement est en attente. Réessayez pour rapprocher ce même remboursement.",
+  "payment.provider_refused_refund": "Le prestataire de paiement a refusé le remboursement : {providerReason}",
   "payment.refund_history_unavailable_retry_reconciliation_before": "L'historique des remboursements est indisponible ; relancez le rapprochement avant d'effectuer le remboursement",
   "payment.refund_normalizedamount_would_exceed_remaining_refundable": "Un remboursement de {normalizedAmount} dépasserait le montant remboursable restant. Déjà remboursé : {previousRefundTotal}, montant initial : {totalWithVat}",
   "payment.refund_reconciliation_could_not_complete": "Le rapprochement du remboursement n'a pas pu être finalisé",

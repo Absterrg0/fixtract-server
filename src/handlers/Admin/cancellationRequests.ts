@@ -206,6 +206,9 @@ export const approveCancellationRequest = async (req: Request, res: Response) =>
           reason: adminResolutionNote || 'Cancellation approved by admin',
           ...(customAmount !== undefined ? { amount: customAmount } : {}),
           actorId: adminObjectId,
+          // A retry after a failure that happened once Stripe had already
+          // refunded reconciles that refund instead of issuing a second one.
+          operationKey: `refund-admin-${String(cancellation._id)}`,
         });
         refundAmount = result.amount;
         refundedAt = new Date();
@@ -217,7 +220,9 @@ export const approveCancellationRequest = async (req: Request, res: Response) =>
         if (error instanceof RefundError) {
           return res.status(error.httpStatus).json({
             success: false,
-            msg: `Refund failed: ${error.message}`,
+            msg: error.code === 'REFUND_RECONCILIATION_REQUIRED'
+              ? error.message
+              : `Refund failed: ${error.message}`,
             code: error.code,
           });
         }
@@ -260,13 +265,16 @@ export const approveCancellationRequest = async (req: Request, res: Response) =>
       } as any);
     }
 
-    releaseScheduleSlots(freshBooking, adminId);
     // A partial refund on a started booking keeps past planned days blocked
     // and unplans only future days; anything else releases the whole calendar.
     const partialRefundRemainder = freshBooking.payment?.status === 'partially_refunded'
       && leavesBillableRemainder(freshBooking.payment.totalWithVat, freshBooking.payment.refundAmount);
     if (partialRefundRemainder && isBookingStarted(freshBooking)) {
       pruneFutureResourcePlanDays(freshBooking);
+    } else {
+      // Only a fully released booking gives up its assigned resources; a
+      // started one keeps them on the days that already passed.
+      releaseScheduleSlots(freshBooking, adminId);
     }
     await freshBooking.save();
     await releaseUnpaidReferralSafely(freshBooking, 'cancellation approval');

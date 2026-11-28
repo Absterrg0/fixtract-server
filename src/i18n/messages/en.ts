@@ -723,6 +723,7 @@ export const en = {
   "payment.professionals_stripe_account_not_fully_set": "Professional's Stripe account is not fully set up yet.",
   "payment.recorded_dispute_refund_needs_reconciliation_before": "The recorded dispute refund needs reconciliation before another refund can be issued",
   "payment.refund_accepted_recording_pending_retry_reconcile": "Refund accepted; recording is pending. Retry to reconcile the same refund.",
+  "payment.provider_refused_refund": "The payment provider refused the refund: {providerReason}",
   "payment.refund_history_unavailable_retry_reconciliation_before": "Refund history is unavailable; retry reconciliation before issuing the refund",
   "payment.refund_normalizedamount_would_exceed_remaining_refundable": "Refund of {normalizedAmount} would exceed remaining refundable. Already refunded: {previousRefundTotal}, original: {totalWithVat}",
   "payment.refund_reconciliation_could_not_complete": "Refund reconciliation could not complete",

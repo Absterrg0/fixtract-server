@@ -4,7 +4,7 @@ import mongoose from 'mongoose';
 import Booking from '../../models/booking';
 import User from '../../models/user';
 import CancellationRequest from '../../models/cancellationRequest';
-import { executeRefund, RefundError } from '../Stripe/payment';
+import { clampRefundReason, executeRefund, RefundError } from '../Stripe/payment';
 import { isPreCompletionStatus } from '../../utils/refundFinalization';
 import { getProfessionalDisplayName } from '../../utils/displayName';
 import { params } from '../../utils/requestParams';
@@ -50,9 +50,17 @@ const finalizeRefund = async (
     return { ok: false, status: 409, message: 'This refund request is already being processed' };
   }
 
+  // Refund reasons embed the requester's description (up to 1000 chars);
+  // the booking stores at most 500 (see clampRefundReason).
+  reason = clampRefundReason(reason) || 'Refund request approved';
   let result;
   try {
-    result = await executeRefund(String(booking._id), { amount, reason, actorId });
+    // One provider operation per request: a retry after a failure that
+    // happened once Stripe had already refunded reconciles that refund
+    // instead of issuing a second one.
+    result = await executeRefund(String(booking._id), {
+      amount, reason, actorId, operationKey: `refund-request-${String(request._id)}`,
+    });
   } catch (error: any) {
     await CancellationRequest.updateOne(
       { _id: request._id, status: 'processing' },
@@ -100,7 +108,7 @@ const finalizeRefund = async (
     status: booking.status,
     timestamp: new Date(),
     updatedBy: resolvedBy || request.requestedBy,
-    note: `Refund issued (${result.amount}) — ${reason}`,
+    note: `Refund issued (${result.amount}) — ${reason}`.slice(0, 500),
   });
   // Same reason as the request save above: the money has moved already.
   await booking.save();
