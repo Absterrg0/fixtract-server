@@ -3,10 +3,36 @@ import CalendarReservation from "../../models/calendarReservation";
 import { findSharedCalendarConflicts, type SharedCalendarBusySource } from "./calendarBusy";
 import {
   buildCalendarReservationKeysForInterval,
+  calendarSlotUnavailableError,
   releaseCalendarReservations,
   reserveCalendarKeys,
   type CalendarReservationKey,
 } from "./calendarReservations";
+
+// Lazy: bookingDayCapacity imports scheduleEngine, which imports this module.
+const loadDayCapacity = () => import("./bookingDayCapacity");
+
+/**
+ * Final Touches Part 3, point 2: whether a day-mode booking may share its
+ * execution days with what other calendar sources already hold for one member.
+ * The scheduler offers a day while at least 3 working hours stay free, so the
+ * reservation and the conflict probe accept the same overlap (another booking's
+ * buffer, a meeting) and reject anything that leaves less. Hour-mode bookings
+ * are never tolerant: any overlap is a conflict.
+ */
+async function dayModeTolerance(booking: BookingCalendarSchedule) {
+  const capacity = await loadDayCapacity();
+  const schedule = await capacity.loadDayModeWorkingSchedule(booking);
+  if (!schedule) return null;
+  const occupancies = bookingCalendarOccupancies(booking);
+  return (userId: string, busy: Array<{ start: number; end: number }>) =>
+    capacity.dayModeBusyLeavesMinimumFreeTime({
+      booking,
+      schedule,
+      occupancies: occupancies.filter((occupancy) => occupancy.userId === userId),
+      busy,
+    });
+}
 
 export interface BookingCalendarSchedule {
   _id: Types.ObjectId | string;
@@ -19,6 +45,9 @@ export interface BookingCalendarSchedule {
   scheduledStartDate?: Date | string | null;
   scheduledExecutionEndDate?: Date | string | null;
   scheduledBufferEndDate?: Date | string | null;
+  /** Hour-mode bookings carry their start time; day-mode bookings do not. */
+  scheduledStartTime?: string | null;
+  scheduleTimeZone?: string | null;
 }
 
 export interface BookingCalendarOccupancy {
@@ -178,8 +207,47 @@ export async function reserveBookingCalendar(
   if (!Types.ObjectId.isValid(String(booking._id))) return;
   const keys = buildBookingCalendarKeys(booking);
   if (keys.length === 0) return;
+  const bookingId = new Types.ObjectId(String(booking._id));
+  const takenQuery = CalendarReservation.find({ key: { $in: keys.map((entry) => entry.key) } })
+    .select("key sourceType sourceId userId startAt endAt")
+    .lean();
+  if (session) takenQuery.session(session);
+  const taken = (await takenQuery as Array<{
+    key: string;
+    sourceType: string;
+    sourceId: unknown;
+    userId: unknown;
+    startAt: Date;
+    endAt: Date;
+  }>).filter((row) => !(row.sourceType === "booking" && String(row.sourceId) === String(bookingId)));
+  if (taken.length === 0) {
+    await reserveCalendarKeys({ sourceType: "booking", sourceId: booking._id, keys }, session);
+    return;
+  }
+
+  // Some keys are held by another source. A day-mode booking accepts that
+  // while each execution day keeps the minimum free working time (the rule
+  // the availability calendar used to offer the day); it then holds only the
+  // free keys. Concurrent writers still collide on those unique keys.
+  const tolerates = await dayModeTolerance(booking);
+  if (!tolerates) throw calendarSlotUnavailableError();
+  const busyByUser = new Map<string, Array<{ start: number; end: number }>>();
+  for (const row of taken) {
+    const userId = String(row.userId);
+    const busy = busyByUser.get(userId) || [];
+    busy.push({ start: new Date(row.startAt).getTime(), end: new Date(row.endAt).getTime() });
+    busyByUser.set(userId, busy);
+  }
+  for (const [userId, busy] of busyByUser.entries()) {
+    if (!tolerates(userId, busy)) throw calendarSlotUnavailableError();
+  }
+  const takenKeys = new Set(taken.map((row) => row.key));
   await reserveCalendarKeys(
-    { sourceType: "booking", sourceId: booking._id, keys },
+    {
+      sourceType: "booking",
+      sourceId: booking._id,
+      keys: keys.filter((entry) => !takenKeys.has(entry.key)),
+    },
     session,
   );
 }
@@ -297,7 +365,9 @@ export async function findBookingCalendarConflictsForSchedule(params: {
 
   const conflicts: BookingCalendarConflict[] = [];
   const seen = new Set<string>();
+  let tolerates: Awaited<ReturnType<typeof dayModeTolerance>> | undefined;
   for (const [userId, occupancies] of byUser.entries()) {
+    const userConflicts: BookingCalendarConflict[] = [];
     const startAt = new Date(Math.min(...occupancies.map((entry) => entry.startAt.getTime())));
     const endAt = new Date(Math.max(...occupancies.map((entry) => entry.endAt.getTime())));
     const found = await findBookingCalendarConflicts({
@@ -321,8 +391,39 @@ export async function findBookingCalendarConflictsForSchedule(params: {
       ].join(":");
       if (seen.has(key)) continue;
       seen.add(key);
-      conflicts.push(conflict);
+      userConflicts.push(conflict);
     }
+    if (userConflicts.length === 0) continue;
+    // Same rule as reserveBookingCalendar: a day-mode booking shares a day
+    // with other sources while the minimum free working time remains.
+    if (tolerates === undefined) tolerates = await dayModeTolerance(params.booking);
+    if (tolerates) {
+      // The conflict list keeps one entry per reservation source; judge the
+      // free time on every reservation row so a long meeting counts in full.
+      const startAt = new Date(Math.min(...occupancies.map((entry) => entry.startAt.getTime())));
+      const endAt = new Date(Math.max(...occupancies.map((entry) => entry.endAt.getTime())));
+      const reservationFilter: Record<string, unknown> = {
+        userId: new Types.ObjectId(userId),
+        startAt: { $lt: endAt },
+        endAt: { $gt: startAt },
+      };
+      if (params.bookingId) {
+        reservationFilter.$nor = [{
+          sourceType: "booking",
+          sourceId: new Types.ObjectId(String(params.bookingId)),
+        }];
+      }
+      const rows = await CalendarReservation.find(reservationFilter).select("startAt endAt").lean();
+      const busy = [
+        ...userConflicts.map((conflict) => ({ start: conflict.start.getTime(), end: conflict.end.getTime() })),
+        ...(rows as Array<{ startAt: Date; endAt: Date }>).map((row) => ({
+          start: new Date(row.startAt).getTime(),
+          end: new Date(row.endAt).getTime(),
+        })),
+      ];
+      if (tolerates(userId, busy)) continue;
+    }
+    conflicts.push(...userConflicts);
   }
   return conflicts;
 }
