@@ -66,6 +66,12 @@ export function buildCalendarReservationKeysForInterval(input: {
   return keys;
 }
 
+export const CALENDAR_SLOT_UNAVAILABLE_MESSAGE =
+  "That time was just reserved. Refresh the available slots and choose another one.";
+
+export const calendarSlotUnavailableError = () =>
+  new UserFacingError(409, CALENDAR_SLOT_UNAVAILABLE_MESSAGE, "SLOT_UNAVAILABLE");
+
 function isDuplicateKey(error: unknown): boolean {
   const code = (error as { code?: unknown })?.code;
   return code === 11000 || code === 11001;
@@ -93,11 +99,7 @@ export async function reserveCalendarKeys(
     await CalendarReservation.insertMany(docs, { session, ordered: true });
   } catch (error) {
     if (isDuplicateKey(error)) {
-      throw new UserFacingError(
-        409,
-        "That time was just reserved. Refresh the available slots and choose another one.",
-        "SLOT_UNAVAILABLE",
-      );
+      throw calendarSlotUnavailableError();
     }
     throw error;
   }

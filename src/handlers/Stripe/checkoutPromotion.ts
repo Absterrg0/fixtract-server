@@ -110,6 +110,8 @@ const insertPromotedBooking = async (checkout: ICheckoutSession, bookingData: Re
     scheduledStartDate: data.scheduledStartDate,
     scheduledExecutionEndDate: data.scheduledExecutionEndDate,
     scheduledBufferEndDate: data.scheduledBufferEndDate,
+    scheduledStartTime: data.scheduledStartTime,
+    scheduleTimeZone: data.scheduleTimeZone,
   };
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
