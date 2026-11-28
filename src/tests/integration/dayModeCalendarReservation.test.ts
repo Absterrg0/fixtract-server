@@ -243,11 +243,12 @@ describeDb('FT3-2 day-mode reservation uses the >=3 free hours rule (disposable 
     expect(await findBookingCalendarConflictsForSchedule({ bookingId: candidate._id, booking: candidate })).toEqual([]);
 
     // A meeting 11:00-16:00 CET on top of the 09:00-10:00 buffer leaves 2 free hours.
+    const meetingId = new Types.ObjectId();
     await CalendarReservation.insertMany(Array.from({ length: 20 }, (_, index) => {
       const startAt = new Date(Date.parse('2026-12-01T10:00:00Z') + index * 15 * 60 * 1000);
       return {
         key: `professional:${String(professional)}:${startAt.toISOString()}`,
-        sourceType: 'meeting', sourceId: new Types.ObjectId(), role: 'professional', userId: professional,
+        sourceType: 'meeting', sourceId: meetingId, role: 'professional', userId: professional,
         startAt, endAt: new Date(startAt.getTime() + 15 * 60 * 1000),
       };
     }));

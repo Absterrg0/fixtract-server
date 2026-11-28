@@ -200,7 +200,11 @@ export const approveCancellationRequest = async (req: Request, res: Response) =>
       });
     }
 
-    if (hasPayment && booking.payment && refundableStatuses.includes(booking.payment.status)) {
+    // A retry after REFUND_RECONCILIATION_REQUIRED may find the payment already
+    // marked refunded by this same operation: let executeRefund reconcile it.
+    const refundOperationKey = `refund-admin-${String(cancellation._id)}`;
+    const resumingRefund = booking.payment?.refundOperationKey === refundOperationKey;
+    if (hasPayment && booking.payment && (refundableStatuses.includes(booking.payment.status) || resumingRefund)) {
       try {
         const result = await executeRefund(String(booking._id), {
           reason: adminResolutionNote || 'Cancellation approved by admin',
@@ -208,7 +212,7 @@ export const approveCancellationRequest = async (req: Request, res: Response) =>
           actorId: adminObjectId,
           // A retry after a failure that happened once Stripe had already
           // refunded reconciles that refund instead of issuing a second one.
-          operationKey: `refund-admin-${String(cancellation._id)}`,
+          operationKey: refundOperationKey,
         });
         refundAmount = result.amount;
         refundedAt = new Date();

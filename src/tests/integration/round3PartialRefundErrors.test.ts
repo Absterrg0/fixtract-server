@@ -267,4 +267,33 @@ describeDb('FT3 round 3 #5: partial refunds on a started two-resource project bo
     await expectCancelledWithInvoices(booking._id, 50);
     expect((await Payment.findOne({ booking: booking._id }).lean())?.refunds).toHaveLength(1);
   });
+
+  it('admin: a full-refund retry after the ledger write failed still reconciles the refund', async () => {
+    const booking = await seed({ status: 'dispute', statusBeforeDispute: 'in_progress' });
+    const request = await CancellationRequest.create({ booking: booking._id, requestedBy: customerId, requestedRole: 'customer',
+      status: 'escalated', reason: 'Stop' });
+    const run = async () => {
+      const res = response();
+      await approveCancellationRequest({ user: { _id: adminId }, params: { id: String(request._id) }, body: {} } as any, res as any);
+      return res;
+    };
+    // booking.save() succeeds (payment becomes 'refunded'); the ledger write fails.
+    vi.spyOn(Payment, 'findOneAndUpdate').mockRejectedValueOnce(new Error('primary stepped down'));
+    const first = await run();
+    vi.restoreAllMocks();
+    expect(first.statusCode).toBe(503);
+    expect(first.body.code).toBe('REFUND_RECONCILIATION_REQUIRED');
+    expect((await Booking.findById(booking._id).lean())?.payment?.status).toBe('refunded');
+    const [params] = mocks.refund.mock.calls[0];
+    mocks.refundList.mockResolvedValue({ data: [{ id: `re_${params.amount}`, amount: params.amount, status: 'succeeded',
+      created: Math.floor(Date.now() / 1000), metadata: params.metadata }], has_more: false });
+    const retry = await run();
+    expect(retry.body).toMatchObject({ success: true });
+    expect(retry.body.data.refundAmount).toBeGreaterThan(0);
+    expect(mocks.refund).toHaveBeenCalledOnce();
+    const approved = await CancellationRequest.findById(request._id).lean();
+    expect(approved?.status).toBe('approved');
+    expect(approved?.refundAmount).toBeGreaterThan(0);
+    expect((await Payment.findOne({ booking: booking._id }).lean())?.refunds).toHaveLength(1);
+  });
 });
