@@ -673,7 +673,9 @@ export const resolveDispute = async (req: Request, res: Response) => {
 
     if (rescheduleScheduleFields) {
       const replanned = { ...booking.toObject(), ...rescheduleScheduleFields };
-      await applyReschedulePlanReset(replanned, adminUser._id, rescheduleScheduleFields.resourcePlan, booking.resourcePlan);
+      await applyReschedulePlanReset(replanned, adminUser._id, rescheduleScheduleFields.resourcePlan, booking.resourcePlan, {
+        engineScheduled: true,
+      });
       for (const field of ['resourcePlan', 'scheduledExecutionEndDate', 'scheduledBufferStartDate',
         'scheduledBufferEndDate', 'scheduledBufferUnit']) {
         rescheduleScheduleFields[field] = (replanned as any)[field];

@@ -1531,7 +1531,15 @@ export const getProjectTeamAvailability = async (req: Request, res: Response) =>
     }
 
 
-    if (useWindowBasedCheck) {
+    // Hour mode (client bug list #24a): a date is offered only when the engine
+    // has at least one time slot for it (same calculation as /available-slots),
+    // so the calendar and the time-slot list always agree, also when the
+    // professional is away but enough employees are free.
+    const hourModeSchedule = selectedScheduleDurations
+      ? selectedScheduleDurations.execution.unit === 'hours'
+      : projectData.executionDuration?.unit === 'hours';
+
+    if (useWindowBasedCheck || hourModeSchedule) {
       const unbookableYmds = await getUnbookableStartDates({
         projectId: String(project._id),
         from: rangeStart,

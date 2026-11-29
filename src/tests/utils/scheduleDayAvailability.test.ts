@@ -243,8 +243,10 @@ describe('FT3 #22a exact case: 3 resources, min 2, 70% overlap, 10 execution day
     expect(result).not.toBeNull();
     expect(result!.assignment.map((entry) => entry.dayKey)).toEqual(workingDays);
     expect(result!.endZonedDay.toISOString().slice(0, 10)).toBe('2027-01-22');
-    // Every day is staffed by two people: no solo day was needed.
-    expect(result!.assignment.every((entry) => entry.resourceIds.length === 2)).toBe(true);
+    // Round 3b #22a client rule: A works all 10 days, a second resource the
+    // first ceil(10 x 70%) = 7 days (10 + 10 x 1 x 70% = 17 resource-days).
+    expect(result!.assignment.map((entry) => entry.resourceIds.length)).toEqual([2, 2, 2, 2, 2, 2, 2, 1, 1, 1]);
+    expect(result!.assignment.every((entry) => entry.resourceIds[0] === 'A')).toBe(true);
     for (const blocked of ['2027-01-13', '2027-01-14', '2027-01-15']) {
       const entry = result!.assignment.find((item) => item.dayKey === blocked)!;
       expect(entry.resourceIds).not.toContain('B');
@@ -258,9 +260,12 @@ describe('FT3 #22a exact case: 3 resources, min 2, 70% overlap, 10 execution day
     const result = covering(['2027-01-12', '2027-01-18', '2027-01-21']);
     expect(result!.endZonedDay.toISOString().slice(0, 10)).toBe('2027-01-22');
     expect(result!.assignment).toHaveLength(10);
-    for (const blocked of ['2027-01-12', '2027-01-18', '2027-01-21']) {
-      expect(result!.assignment.find((item) => item.dayKey === blocked)!.resourceIds).toEqual(expect.arrayContaining(['C']));
+    // Team days (the first 7) substitute C when B is away; solo days need A only.
+    for (const blocked of ['2027-01-12', '2027-01-18']) {
+      expect(result!.assignment.find((item) => item.dayKey === blocked)!.resourceIds).toEqual(['A', 'C']);
     }
+    expect(result!.assignment.find((item) => item.dayKey === '2027-01-21')!.resourceIds).toEqual(['A']);
+    expect(result!.assignment.flatMap((entry) => entry.resourceIds)).toHaveLength(17);
   });
 });
 

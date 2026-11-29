@@ -213,7 +213,14 @@ const snapshotCurrentSchedule = (booking: any) => ({
 });
 
 const applyScheduleFields = (booking: any, schedule: Record<string, any>) => {
-  if (Array.isArray(schedule.resourcePlan)) booking.resourcePlan = schedule.resourcePlan;
+  if (Array.isArray(schedule.resourcePlan)) {
+    booking.resourcePlan = schedule.resourcePlan;
+  } else if (schedule.scheduledExecutionEndDate) {
+    // Engine-planned schedule without a per-day plan (a constant team owns
+    // the whole window): the previous plan belongs to the old dates and must
+    // not survive the new schedule (client bug list #22b).
+    booking.resourcePlan = [];
+  }
   booking.scheduledStartDate = schedule.scheduledStartDate;
   booking.scheduledExecutionEndDate = schedule.scheduledExecutionEndDate;
   booking.scheduledBufferStartDate = schedule.scheduledBufferStartDate;
@@ -1712,7 +1719,9 @@ export const respondToBookingReschedule = async (req: Request, res: Response) =>
       applyScheduleFields(booking, proposedSchedule || {});
       // Client bug list #9b: the new start date overrules earlier manual
       // planning (day-mode only; hour-mode planning stays untouched).
-      await applyReschedulePlanReset(booking, (req as any).user._id, proposedSchedule.resourcePlan, previousResourcePlan);
+      await applyReschedulePlanReset(booking, (req as any).user._id, proposedSchedule.resourcePlan, previousResourcePlan, {
+        engineScheduled: Boolean(proposedSchedule.scheduledExecutionEndDate),
+      });
       const calendarCandidate = {
         _id: booking._id,
         professional: (booking.professional as any)?._id || booking.professional,

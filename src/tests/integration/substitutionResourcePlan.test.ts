@@ -188,11 +188,13 @@ describeDb('FT3 #22a exact case: substitution does not prolong a 10-day booking'
 
     const plan = planSummary((window as any).resourcePlan);
     const daysOf = (id: Types.ObjectId) => plan.find((entry: any) => entry.resourceId === String(id))?.days ?? [];
-    // Every working day is staffed by two people, B never on its blocked days.
-    for (const key of tenWorkingDays) {
+    // Client rule (round 3b #22a): one resource every day plus a second one
+    // on ceil(10 x 70%) = 7 days, the team days as early as possible.
+    for (const [index, key] of tenWorkingDays.entries()) {
       const staff = [a, b, c].filter((id) => daysOf(id).includes(key));
-      expect(staff, key).toHaveLength(2);
+      expect(staff, key).toHaveLength(index < 7 ? 2 : 1);
     }
+    expect(daysOf(a)).toEqual(tenWorkingDays);
     for (const key of bBlocked) {
       expect(daysOf(b)).not.toContain(key);
       expect(daysOf(c)).toContain(key);

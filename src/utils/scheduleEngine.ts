@@ -807,6 +807,16 @@ const collectCompanyBlocks = (
 };
 
 /**
+ * Company-level blocks only (closures, holidays), for accumulating an
+ * hour-mode buffer in multi-resource mode: a personal day off of one
+ * resource must not move the buffer of a window others attend.
+ */
+const companyBufferBlocks = (professional: any, timeZone: string) => {
+  const { companyBlockedDates, companyBlockedRanges } = collectCompanyBlocks(professional, timeZone);
+  return { blockedDates: companyBlockedDates, blockedRanges: companyBlockedRanges };
+};
+
+/**
  * Fetch team members from database and build their personal blocked data.
  * Each member inherits company blocks and adds their own personal blocks.
  */
@@ -1420,56 +1430,6 @@ const computeDaysOverlapPercentage = (
   };
 };
 
-/**
- * Compute overlap percentage for hours mode.
- * Returns the percentage of execution time where all members in the subset are available.
- * Samples at 30-minute intervals for efficiency.
- */
-const computeHoursOverlapPercentage = (
-  perMemberBlocked: PerMemberBlockedData,
-  availability: Record<string, any>,
-  startUtc: Date,
-  endUtc: Date,
-  memberIds: string[],
-  timeZone: string
-): number => {
-  const totalMinutes = (endUtc.getTime() - startUtc.getTime()) / (1000 * 60);
-  if (totalMinutes <= 0) return 100;
-
-  const sampleInterval = 30; // Sample every 30 minutes
-  const totalSamples = Math.max(1, Math.ceil(totalMinutes / sampleInterval));
-  let availableSamples = 0;
-
-  for (let i = 0; i < totalSamples; i++) {
-    checkScheduleWork();
-    const sampleTime = new Date(startUtc.getTime() + i * sampleInterval * 60 * 1000);
-    // Ensure sampleTime doesn't exceed endUtc
-    if (sampleTime.getTime() >= endUtc.getTime()) {
-      break;
-    }
-    // Clamp sampleEnd to not exceed endUtc
-    const sampleEnd = new Date(
-      Math.min(sampleTime.getTime() + sampleInterval * 60 * 1000, endUtc.getTime())
-    );
-
-    const allAvailable = memberIds.every((memberId) =>
-      isMemberAvailableForWindow(
-        perMemberBlocked.get(memberId),
-        availability,
-        sampleTime,
-        sampleEnd,
-        timeZone
-      )
-    );
-
-    if (allAvailable) {
-      availableSamples++;
-    }
-  }
-
-  return (availableSamples / totalSamples) * 100;
-};
-
 const getRequiredOverlapPercentage = (resourcePolicy: ResourcePolicy): number =>
   resourcePolicy.minResources <= 1 ? 100 : resourcePolicy.minOverlapPercentage;
 
@@ -1566,16 +1526,25 @@ const getAvailableMembersForZonedDay = (
 };
 
 /**
- * Per-day resource substitution walk (client bug list #22a, day-mode only).
+ * Per-day resource planning walk (client bug list #22a/#22b, day-mode).
  *
- * Covers `executionDays` working days starting at `startZoned`. For each day
- * that misses the overlap with the running subset, another available assigned
- * resource is substituted for that day (e.g. Michal on 6 Nov) instead of
- * prolonging the booking. Days with no available resource at all are skipped.
+ * Covers `executionDays` working days starting at `startZoned`, choosing for
+ * every day whichever assigned resources are available that day, so the
+ * execution finishes as early as possible (e.g. Michal on 6 Nov instead of
+ * prolonging the booking until Mo is back on 16 Nov).
  *
- * Solo-day semantics match advanceWorkingDays: when minOverlapPercentage < 100,
- * up to executionDays - ceil(executionDays * overlap / 100) days may be
- * covered by a single available resource.
+ * Staffing follows the client's minimum-execution rule: one resource works
+ * every execution day ("full time") and the other (minResources - 1) slots
+ * are staffed on ceil(executionDays * overlap%) days, i.e.
+ *   executionDays + executionDays * (minResources - 1) * overlap%
+ * resource-days in total. Team days are taken as early as possible; once the
+ * overlap quota is met the remaining days need a single resource. A day with
+ * fewer than minResources available can only be a single-resource day while
+ * the (executionDays - overlap days) budget lasts; otherwise it is skipped.
+ * The walk is greedy and finishes on the earliest possible day.
+ *
+ * Continuity is preferred: the previous day's lead (and team) is kept when
+ * available, otherwise resources are taken in pool order (professional first).
  *
  * Returns the per-day assignment plus the union of resources used, or null
  * when the window cannot be covered within the iteration cap.
@@ -1605,18 +1574,23 @@ export const findCoveringAssignmentForDays = ({
   if (!Number.isFinite(minResources) || minResources <= 0) return null;
   if (!Array.isArray(resourceIds) || resourceIds.length === 0) return null;
 
-  const allowedSoloDays =
-    minOverlapPercentage < 100
-      ? Math.max(0, executionDays - Math.ceil((executionDays * minOverlapPercentage) / 100))
-      : 0;
+  const overlap = minResources <= 1 ? 100 : Math.min(Math.max(minOverlapPercentage, 0), 100);
+  // Days that need the full team (minResources); the rest need one resource.
+  const requiredTeamDays = minResources <= 1
+    ? 0
+    : Math.min(executionDays, Math.ceil((executionDays * overlap) / 100));
+  const allowedSoloDays = minResources <= 1 ? executionDays : executionDays - requiredTeamDays;
+  let teamDaysUsed = 0;
   let soloDaysUsed = 0;
 
   const assignment: DayAssignment[] = [];
-  let previousSubset: string[] = [];
+  let previousLead: string | null = null;
+  let previousOthers: string[] = [];
   let cursor = startZoned;
   let iterations = 0;
 
   while (assignment.length < executionDays && iterations < maxIterations) {
+    checkScheduleWork();
     iterations++;
     const available = getAvailableMembersForZonedDay(
       perMemberBlocked,
@@ -1626,65 +1600,47 @@ export const findCoveringAssignmentForDays = ({
       resourceIds
     );
 
-    if (available.length >= minResources) {
-      // Prefer continuity: keep as much of the previous day's subset as possible.
-      const subset: string[] = [];
-      for (const id of previousSubset) {
-        if (subset.length >= minResources) break;
-        if (available.includes(id)) subset.push(id);
-      }
-      for (const id of available) {
-        if (subset.length >= minResources) break;
-        if (!subset.includes(id)) subset.push(id);
-      }
-      previousSubset = subset;
-      assignment.push({ dayKey: formatDateKey(cursor), zonedDay: cursor, resourceIds: [...subset] });
+    let teamSize = 0;
+    if (available.length >= minResources && teamDaysUsed < requiredTeamDays) {
+      teamSize = minResources;
+      teamDaysUsed++;
     } else if (available.length >= 1 && soloDaysUsed < allowedSoloDays) {
+      teamSize = 1;
       soloDaysUsed++;
-      previousSubset = [...available];
-      assignment.push({ dayKey: formatDateKey(cursor), zonedDay: cursor, resourceIds: [...available] });
+    }
+
+    if (teamSize > 0) {
+      const lead: string = previousLead && available.includes(previousLead) ? previousLead : available[0];
+      const subset: string[] = [lead];
+      for (const id of [...previousOthers, ...available]) {
+        if (subset.length >= teamSize) break;
+        if (available.includes(id) && !subset.includes(id)) subset.push(id);
+      }
+      previousLead = lead;
+      if (subset.length > 1) previousOthers = subset.slice(1);
+      assignment.push({ dayKey: formatDateKey(cursor), zonedDay: cursor, resourceIds: subset });
     }
     cursor = addDaysZoned(cursor, 1);
   }
 
   if (assignment.length < executionDays) return null;
-  const assignedResourceIds = Array.from(new Set(assignment.flatMap((day) => day.resourceIds)));
+  const assignedResourceIds = resourceIds.filter((id) =>
+    assignment.some((day) => day.resourceIds.includes(id))
+  );
   return { assignment, endZonedDay: assignment[assignment.length - 1].zonedDay, assignedResourceIds };
 };
 
-const findFirstEligibleSubsetForDays = (
-  perMemberBlocked: PerMemberBlockedData,
-  availability: Record<string, any>,
-  startZoned: Date,
-  executionDays: number,
-  resourcePolicy: ResourcePolicy,
-  resourceIds: string[],
-  timeZone: string
-): string[] | null => {
-  const requiredOverlap = getRequiredOverlapPercentage(resourcePolicy);
-  let selectedSubset: string[] | null = null;
-
-  forEachSubset(resourceIds, resourcePolicy.minResources, (subset) => {
-    const { overlapPercentage, canComplete } = computeDaysOverlapPercentage(
-      perMemberBlocked,
-      availability,
-      startZoned,
-      executionDays,
-      subset,
-      timeZone
-    );
-
-    if (canComplete && overlapPercentage >= requiredOverlap) {
-      selectedSubset = subset;
-      return true;
-    }
-
-    return false;
-  });
-
-  return selectedSubset;
-};
-
+/**
+ * Hour-mode attendance (client bug list #24a/#24b): the attending resources
+ * are the first `minResources` assigned resources (pool order, professional
+ * first) that are free for the WHOLE execution window and its buffer.
+ *
+ * An hour booking blocks each attendee's calendar for the full window, so a
+ * partially busy resource can never attend (that is a double booking); the
+ * day-mode overlap percentage therefore does not apply to an hour window.
+ * A busy professional is simply replaced by free employees, and a resource
+ * that is not needed to reach the minimum is not blocked at all.
+ */
 const findFirstEligibleSubsetForHours = (
   perMemberBlocked: PerMemberBlockedData,
   availability: Record<string, any>,
@@ -1696,42 +1652,22 @@ const findFirstEligibleSubsetForHours = (
   bufferStartUtc?: Date,
   bufferEndUtc?: Date
 ): string[] | null => {
-  const requiredOverlap = getRequiredOverlapPercentage(resourcePolicy);
-  let selectedSubset: string[] | null = null;
-
-  forEachSubset(resourceIds, resourcePolicy.minResources, (subset) => {
-    const overlapPercentage = computeHoursOverlapPercentage(
-      perMemberBlocked,
-      availability,
-      startUtc,
-      endUtc,
-      subset,
-      timeZone
-    );
-
-    if (overlapPercentage >= requiredOverlap) {
-      if (bufferStartUtc && bufferEndUtc) {
-        if (
-          !isSubsetClearOfRanges(
-            perMemberBlocked,
-            subset,
-            bufferStartUtc,
-            bufferEndUtc,
-            timeZone
-          )
-        ) {
-          return false;
-        }
-      }
-
-      selectedSubset = subset;
-      return true;
+  const needed = Math.max(1, resourcePolicy.minResources);
+  const attending: string[] = [];
+  for (const id of resourceIds) {
+    if (attending.length >= needed) break;
+    checkScheduleWork();
+    const memberData = perMemberBlocked.get(id);
+    if (!isMemberAvailableForWindow(memberData, availability, startUtc, endUtc, timeZone)) continue;
+    if (bufferStartUtc && bufferEndUtc && bufferEndUtc > bufferStartUtc) {
+      const bufferStartKey = formatDateKey(toZonedTime(bufferStartUtc, timeZone));
+      const bufferEndKey = formatDateKey(toZonedTime(new Date(bufferEndUtc.getTime() - 1), timeZone));
+      if (memberData!.blockedDates.has(bufferStartKey) || memberData!.blockedDates.has(bufferEndKey)) continue;
+      if (memberTimeOverlapsRanges(memberData!, bufferStartUtc, bufferEndUtc, timeZone)) continue;
     }
-
-    return false;
-  });
-
-  return selectedSubset;
+    attending.push(id);
+  }
+  return attending.length >= needed ? attending : null;
 };
 
 const computeBestOverlapPercentageForDays = (
@@ -1761,20 +1697,6 @@ const computeBestOverlapPercentageForDays = (
   });
 
   return bestOverlap;
-};
-
-const isSubsetClearOfRanges = (
-  perMemberBlocked: PerMemberBlockedData,
-  subset: string[],
-  startUtc: Date,
-  endUtc: Date,
-  timeZone: string
-): boolean => {
-  return subset.every((memberId) => {
-    const memberData = perMemberBlocked.get(memberId);
-    if (!memberData) return false;
-    return !memberTimeOverlapsRanges(memberData, startUtc, endUtc, timeZone);
-  });
 };
 
 /**
@@ -2341,7 +2263,11 @@ const getAvailableSlotsForDate = (
   buffer?: Duration | null,
   perMemberBlocked?: PerMemberBlockedData,
   resourcePolicy?: ResourcePolicy,
-  orderedResourceIds?: string[]
+  orderedResourceIds?: string[],
+  // Blocks the buffer accumulates over. Multi-resource callers pass the
+  // company-level blocks: one resource's day off must not push the buffer of
+  // a window other resources attend into later days (client bug list #24a).
+  bufferBlocked?: { blockedDates: Set<string>; blockedRanges: Array<{ start: Date; end: Date }> }
 ) => {
   const dateKey = formatDateKey(zonedDate);
   const useResourcePolicy =
@@ -2410,8 +2336,8 @@ const getAvailableSlotsForDate = (
         buffer,
         "hours",
         availability,
-        blockedDates,
-        blockedRanges,
+        bufferBlocked?.blockedDates ?? blockedDates,
+        bufferBlocked?.blockedRanges ?? blockedRanges,
         timeZone
       );
 
@@ -2815,7 +2741,8 @@ export const buildProjectScheduleProposalsWithData = async (
         durations.buffer,
         perMemberBlocked,
         useMultiResource ? resourcePolicy : undefined,
-        useMultiResource ? orderedResourceIds : undefined
+        useMultiResource ? orderedResourceIds : undefined,
+        useMultiResource ? { blockedDates: companyBlockedDates, blockedRanges: companyBlockedRanges } : undefined
       );
 
       if (slots.length === 0) {
@@ -2838,8 +2765,8 @@ export const buildProjectScheduleProposalsWithData = async (
           durations.buffer,
           executionMode,
           availability,
-          blockedDates,
-          blockedRanges,
+          useMultiResource ? companyBlockedDates : blockedDates,
+          useMultiResource ? companyBlockedRanges : blockedRanges,
           timeZone
         );
         const bufferEndUtc = fromZonedTime(bufferEndZoned, timeZone);
@@ -2855,8 +2782,8 @@ export const buildProjectScheduleProposalsWithData = async (
       const currentDayStr = currentDay.toISOString();
       const executionDays = Math.max(1, Math.ceil(execution.value));
 
-      // Track selected subset for multi-resource mode (used in advanceWorkingDays for overlap %)
-      let selectedSubset: string[] | null = null;
+      // Per-day plan for multi-resource mode (null in single-resource mode).
+      let coveringAssignment: CoveringAssignment | null = null;
 
       // For multi-resource days mode, use window-based overlap check, but still
       // enforce that the chosen start day has at least minResources available.
@@ -2914,17 +2841,21 @@ export const buildProjectScheduleProposalsWithData = async (
           continue;
         }
 
-        selectedSubset = findFirstEligibleSubsetForDays(
+        // Same per-day planning as the booking window (client bug list
+        // #22a): proposals must not suggest a window the booking would plan
+        // differently.
+        coveringAssignment = findCoveringAssignmentForDays({
           perMemberBlocked,
           availability,
-          currentDay,
+          startZoned: currentDay,
           executionDays,
-          resourcePolicy,
-          orderedResourceIds,
-          timeZone
-        );
+          minResources: resourcePolicy.minResources,
+          minOverlapPercentage: resourcePolicy.minOverlapPercentage,
+          resourceIds: orderedResourceIds,
+          timeZone,
+        });
 
-        if (!selectedSubset) {
+        if (!coveringAssignment) {
           continue;
         }
       } else {
@@ -2952,17 +2883,16 @@ export const buildProjectScheduleProposalsWithData = async (
         }
       }
 
-      const executionEndDay = advanceWorkingDays(
-        currentDay,
-        executionDays,
-        availability,
-        blockedDates,
-        blockedRanges,
-        timeZone,
-        useMultiResource ? perMemberBlocked : undefined,
-        useMultiResource ? resourcePolicy : undefined,
-        selectedSubset ?? undefined
-      );
+      const executionEndDay = coveringAssignment
+        ? coveringAssignment.endZonedDay
+        : advanceWorkingDays(
+          currentDay,
+          executionDays,
+          availability,
+          blockedDates,
+          blockedRanges,
+          timeZone
+        );
       // Count working days (excluding only weekends) for throughput calculation
       // Blocked days still count as throughput time - they delay but don't reduce throughput
       const throughputDays = countWorkingDaysBetween(
@@ -3230,7 +3160,8 @@ export const validateProjectScheduleSelection = async ({
       durations.buffer,
       perMemberBlocked,
       useMultiResource ? resourcePolicy : undefined,
-      useMultiResource ? orderedResourceIds : undefined
+      useMultiResource ? orderedResourceIds : undefined,
+      useMultiResource ? companyBufferBlocks(professional, timeZone) : undefined
     );
 
     const matchingSlot = slots.find((slot) => slot.startTime === startTime);
@@ -3415,7 +3346,8 @@ export const getProjectAvailableSlotsForDate = async ({
     durations.buffer,
     perMemberBlocked,
     useMultiResource ? resourcePolicy : undefined,
-    useMultiResource ? orderedResourceIds : undefined
+    useMultiResource ? orderedResourceIds : undefined,
+    useMultiResource ? companyBufferBlocks(professional, timeZone) : undefined
   );
 
   return {
@@ -3552,13 +3484,16 @@ export const buildProjectScheduleWindow = async ({
       durations.execution.unit,
       durations.buffer
     );
+    const hourBufferBlocks = useMultiResource
+      ? companyBufferBlocks(professional, timeZone)
+      : bufferBlockedData;
     const bufferEndZoned = calculateBufferEnd(
       executionEndZoned,
       durations.buffer,
       durations.execution.unit,
       availability,
-      bufferBlockedData.blockedDates,
-      bufferBlockedData.blockedRanges,
+      hourBufferBlocks.blockedDates,
+      hourBufferBlocks.blockedRanges,
       timeZone
     );
 
@@ -3808,6 +3743,83 @@ export const buildProjectScheduleWindow = async ({
   };
 };
 
+/**
+ * Hour mode (client bug list #24a): a date is bookable exactly when the
+ * time-slot list for it is non-empty. Uses the same getAvailableSlotsForDate
+ * as /available-slots, validation and booking creation, so the calendar never
+ * offers a date that then shows "No Time Slots Available".
+ */
+const getUnbookableHourModeDates = async ({
+  project,
+  professional,
+  durations,
+  availability,
+  resourcePolicy,
+  useMultiResource,
+  orderedResourceIds,
+  from,
+  to,
+  excludeBookingId,
+}: {
+  project: any;
+  professional: any;
+  durations: NonNullable<ReturnType<typeof getProjectDurations>>;
+  availability: Record<string, any>;
+  resourcePolicy: ResourcePolicy;
+  useMultiResource: boolean;
+  orderedResourceIds: string[];
+  from: Date;
+  to: Date;
+  excludeBookingId?: string;
+}): Promise<string[]> => {
+  if (orderedResourceIds.length === 0) return [];
+  const timeZone = resolveEffectiveScheduleTimeZone(professional);
+  const { isHoliday } = buildHolidayChecker(professional, timeZone);
+  const { blockedDates, blockedRanges } = await buildBlockedData(
+    project,
+    professional,
+    timeZone,
+    undefined,
+    excludeBookingId
+  );
+  const perMemberBlocked = useMultiResource
+    ? await buildPerMemberBlockedData(project, professional, timeZone, undefined, excludeBookingId)
+    : undefined;
+  const prepEnd = calculatePrepEnd(durations.preparation, availability, timeZone, isHoliday);
+  const bufferBlocks = useMultiResource ? companyBufferBlocks(professional, timeZone) : undefined;
+
+  const fromZoned = startOfDayZoned(toZonedTime(from, timeZone));
+  const toZoned = startOfDayZoned(toZonedTime(to, timeZone));
+  const prepEndDay = startOfDayZoned(prepEnd);
+  const unbookable: string[] = [];
+  let cursor = fromZoned;
+  let iterations = 0;
+  while (cursor <= toZoned && iterations < 366 * 2) {
+    iterations++;
+    if (isWorkingDay(availability, cursor)) {
+      const slots = cursor < prepEndDay
+        ? []
+        : getAvailableSlotsForDate(
+          cursor,
+          durations.execution.value,
+          availability,
+          blockedDates,
+          blockedRanges,
+          timeZone,
+          prepEnd,
+          durations.buffer,
+          perMemberBlocked,
+          useMultiResource ? resourcePolicy : undefined,
+          useMultiResource ? orderedResourceIds : undefined,
+          bufferBlocks
+        );
+      if (slots.length === 0) unbookable.push(formatDateKey(cursor));
+    }
+    cursor = addDaysZoned(cursor, 1);
+  }
+  return unbookable;
+};
+
 export const getUnbookableStartDates = async ({
   projectId,
   from,
@@ -3847,13 +3859,28 @@ export const getUnbookableStartDates = async ({
     return [];
   }
 
-  if (durations.execution.unit !== "days") {
-    return [];
-  }
-
   const resourcePolicy = getResourcePolicy(project);
   const useMultiResource = isMultiResourceMode(project);
   const orderedResourceIds = getOrderedResourceIds(project.resources);
+
+  if (durations.execution.unit === "hours") {
+    return getUnbookableHourModeDates({
+      project,
+      professional,
+      durations,
+      availability,
+      resourcePolicy,
+      useMultiResource,
+      orderedResourceIds,
+      from,
+      to,
+      excludeBookingId,
+    });
+  }
+
+  if (durations.execution.unit !== "days") {
+    return [];
+  }
 
   if (!useMultiResource || orderedResourceIds.length === 0) {
     return [];
