@@ -1641,7 +1641,8 @@ export const findCoveringAssignmentForDays = ({
  * A busy professional is simply replaced by free employees, and a resource
  * that is not needed to reach the minimum is not blocked at all.
  */
-const findFirstEligibleSubsetForHours = (
+/** Exported for tests. */
+export const findFirstEligibleSubsetForHours = (
   perMemberBlocked: PerMemberBlockedData,
   availability: Record<string, any>,
   startUtc: Date,
@@ -1660,9 +1661,18 @@ const findFirstEligibleSubsetForHours = (
     const memberData = perMemberBlocked.get(id);
     if (!isMemberAvailableForWindow(memberData, availability, startUtc, endUtc, timeZone)) continue;
     if (bufferStartUtc && bufferEndUtc && bufferEndUtc > bufferStartUtc) {
-      const bufferStartKey = formatDateKey(toZonedTime(bufferStartUtc, timeZone));
-      const bufferEndKey = formatDateKey(toZonedTime(new Date(bufferEndUtc.getTime() - 1), timeZone));
-      if (memberData!.blockedDates.has(bufferStartKey) || memberData!.blockedDates.has(bufferEndKey)) continue;
+      // Every local date the buffer touches (end exclusive), not only its
+      // endpoints: a multi-day buffer can hide a personal absence in between.
+      const lastBufferKey = formatDateKey(toZonedTime(new Date(bufferEndUtc.getTime() - 1), timeZone));
+      let bufferDay = startOfDayZoned(toZonedTime(bufferStartUtc, timeZone));
+      let bufferDayBlocked = false;
+      for (let guard = 0; guard < 400; guard += 1) {
+        const key = formatDateKey(bufferDay);
+        if (memberData!.blockedDates.has(key)) { bufferDayBlocked = true; break; }
+        if (key >= lastBufferKey) break;
+        bufferDay = addDaysZoned(bufferDay, 1);
+      }
+      if (bufferDayBlocked) continue;
       if (memberTimeOverlapsRanges(memberData!, bufferStartUtc, bufferEndUtc, timeZone)) continue;
     }
     attending.push(id);
@@ -3829,6 +3839,7 @@ const getUnbookableHourModeDates = async ({
   from,
   to,
   excludeBookingId,
+  requestTimeZone,
 }: {
   project: any;
   professional: any;
@@ -3840,9 +3851,10 @@ const getUnbookableHourModeDates = async ({
   from: Date;
   to: Date;
   excludeBookingId?: string;
+  requestTimeZone?: unknown;
 }): Promise<string[]> => {
   if (orderedResourceIds.length === 0) return [];
-  const timeZone = resolveEffectiveScheduleTimeZone(professional);
+  const timeZone = resolveEffectiveScheduleTimeZone(professional, requestTimeZone);
   const { isHoliday } = buildHolidayChecker(professional, timeZone);
   const { blockedDates, blockedRanges } = await buildBlockedData(
     project,
@@ -3896,6 +3908,7 @@ export const getUnbookableStartDates = async ({
   subprojectIndex,
   quantity = 1,
   excludeBookingId,
+  requestTimeZone,
 }: {
   projectId: string;
   from: Date;
@@ -3903,6 +3916,8 @@ export const getUnbookableStartDates = async ({
   subprojectIndex?: number;
   quantity?: number;
   excludeBookingId?: string;
+  /** The caller's zone, used as /available-slots uses it (no stored zone). */
+  requestTimeZone?: unknown;
 }): Promise<string[]> => {
   const { project, professional } = await loadProjectAndProfessional(projectId);
   if (!project || !professional) {
@@ -3944,6 +3959,7 @@ export const getUnbookableStartDates = async ({
       from,
       to,
       excludeBookingId,
+      requestTimeZone,
     });
   }
 
@@ -3955,7 +3971,7 @@ export const getUnbookableStartDates = async ({
     return [];
   }
 
-  const timeZone = resolveEffectiveScheduleTimeZone(professional);
+  const timeZone = resolveEffectiveScheduleTimeZone(professional, requestTimeZone);
   const { isHoliday } = buildHolidayChecker(professional, timeZone);
 
   const perMemberBlocked = await buildPerMemberBlockedData(

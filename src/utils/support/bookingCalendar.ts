@@ -44,6 +44,7 @@ export interface BookingCalendarSchedule {
   }> | null;
   scheduledStartDate?: Date | string | null;
   scheduledExecutionEndDate?: Date | string | null;
+  scheduledBufferStartDate?: Date | string | null;
   scheduledBufferEndDate?: Date | string | null;
   /** Hour-mode bookings carry their start time; day-mode bookings do not. */
   scheduledStartTime?: string | null;
@@ -139,9 +140,9 @@ function plannedBookingDays(booking: BookingCalendarSchedule): Map<string, Date[
 /**
  * The exact per-person windows a booking occupies.
  *
- * With a resource plan, only planned member days are occupied; unplanned days
- * and unplanned members stay free, matching buildBookingBlockedRanges and the
- * planning board. Without a plan (or with a stale plan that no longer overlaps
+ * With a resource plan, only planned member days (plus the buffer, for the
+ * planned members) are occupied; unplanned days and unplanned members stay
+ * free, matching buildBookingBlockedRanges and the planning board. Without a plan (or with a stale plan that no longer overlaps
  * the booking window) every assigned member is occupied for the whole
  * execution/buffer window, which preserves the pre-plan fallback behaviour.
  */
@@ -180,24 +181,35 @@ export function bookingCalendarOccupancies(
       });
     }
   }
+  // The buffer after the execution is held for the planned resources, as it
+  // is for the assigned members of a booking without a plan. Resources stay
+  // free on execution days they are not planned on.
+  const bufferEnd = toDate(booking.scheduledBufferEndDate);
+  const bufferStart = toDate(booking.scheduledBufferStartDate) || toDate(booking.scheduledExecutionEndDate);
+  if (bufferStart && bufferEnd && bufferEnd.getTime() > bufferStart.getTime()) {
+    for (const userId of planned.keys()) {
+      occupancies.push({ userId, startAt: bufferStart, endAt: bufferEnd });
+    }
+  }
   return occupancies;
 }
 
 export function buildBookingCalendarKeys(
   booking: BookingCalendarSchedule,
 ): CalendarReservationKey[] {
-  const keys: CalendarReservationKey[] = [];
+  const keys = new Map<string, CalendarReservationKey>();
   for (const occupancy of bookingCalendarOccupancies(booking)) {
-    keys.push(
-      ...buildCalendarReservationKeysForInterval({
-        role: "professional",
-        userId: occupancy.userId,
-        startAt: occupancy.startAt,
-        endAt: occupancy.endAt,
-      }),
-    );
+    // A buffer can share a bucket with the last planned day; hold it once.
+    for (const entry of buildCalendarReservationKeysForInterval({
+      role: "professional",
+      userId: occupancy.userId,
+      startAt: occupancy.startAt,
+      endAt: occupancy.endAt,
+    })) {
+      if (!keys.has(entry.key)) keys.set(entry.key, entry);
+    }
   }
-  return keys;
+  return Array.from(keys.values());
 }
 
 export async function reserveBookingCalendar(

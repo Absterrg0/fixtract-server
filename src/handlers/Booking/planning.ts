@@ -654,6 +654,7 @@ export const updateBookingPlanning = async (req: Request, res: Response) => {
     // new booking. (Clearing it dropped the buffer from the calendar and the
     // timeline after every save.)
     const scheduleOptions = getBookingScheduleOptions(booking);
+    let bufferRecalculationFailed = false;
     const nextBuffer = maxKey
       ? await buildDayModeBufferAfterExecution({
           project,
@@ -666,9 +667,17 @@ export const updateBookingPlanning = async (req: Request, res: Response) => {
           excludeBookingId: booking._id.toString(),
         }).catch((bufferError: any) => {
           console.error('Planning save: buffer could not be recomputed:', bufferError?.message || bufferError);
+          bufferRecalculationFailed = true;
           return null;
         })
       : null;
+    // A failed lookup is not "no buffer": saving now would drop the buffer.
+    if (bufferRecalculationFailed) {
+      return res.status(503).json({
+        success: false,
+        error: { code: 'BUFFER_RECALCULATION_FAILED', message: 'The buffer could not be recalculated. Please try again.' },
+      });
+    }
     booking.scheduledBufferStartDate = nextBuffer?.scheduledBufferStartDate;
     booking.scheduledBufferEndDate = nextBuffer?.scheduledBufferEndDate;
     booking.scheduledBufferUnit = nextBuffer?.scheduledBufferUnit;

@@ -24,6 +24,17 @@ vi.hoisted(() => {
   process.env.STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || 'sk_test_round3b-merged';
 });
 vi.mock('../../utils/notifications/notify', () => ({ notify: vi.fn() }));
+const bufferLookup = vi.hoisted(() => ({ fail: false }));
+vi.mock('../../utils/scheduleEngine', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../utils/scheduleEngine')>();
+  return {
+    ...actual,
+    buildDayModeBufferAfterExecution: (async (...args: Parameters<typeof actual.buildDayModeBufferAfterExecution>) => {
+      if (bufferLookup.fail) throw new Error('blocked-data query failed');
+      return actual.buildDayModeBufferAfterExecution(...args);
+    }) as typeof actual.buildDayModeBufferAfterExecution,
+  };
+});
 
 import Booking from '../../models/booking';
 import CalendarReservation from '../../models/calendarReservation';
@@ -163,6 +174,29 @@ describeDb('round 3b #22c: the stored execution end is the last execution day', 
     expect(localKey(saved.scheduledBufferStartDate)).toBe('2026-11-21');
     expect(saved.scheduledBufferEndDate.toISOString()).toBe(localTime('2026-11-24', '17:00').toISOString());
     expectExecutionThenBuffer(saved);
+  });
+
+  it('planning save: a failed buffer lookup aborts the save instead of dropping the buffer', async () => {
+    const before: any = await Booking.findById(bookingId).lean();
+    const plan = (before.resourcePlan as any[]).map((entry) => ({
+      resourceId: String(entry.resourceId),
+      days: entry.days.map((d: any) => new Date(d).toISOString().slice(0, 10)),
+    }));
+    const lead = plan.find((entry) => entry.days.includes('2026-11-20'))!;
+    lead.days = [...lead.days.filter((key: string) => key !== '2026-11-20'), '2026-11-23'];
+    const res = response();
+    bufferLookup.fail = true;
+    try {
+      await updateBookingPlanning({ params: { bookingId: String(bookingId) }, body: { resourcePlan: plan }, user: { _id: String(farouk) } } as any, res as any);
+    } finally {
+      bufferLookup.fail = false;
+    }
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(res.json.mock.calls[0]?.[0]).toMatchObject({ success: false, error: { code: 'BUFFER_RECALCULATION_FAILED' } });
+    const after: any = await Booking.findById(bookingId).lean();
+    expect(after.scheduledExecutionEndDate.toISOString()).toBe(before.scheduledExecutionEndDate.toISOString());
+    expect(after.scheduledBufferEndDate.toISOString()).toBe(before.scheduledBufferEndDate.toISOString());
+    expect(lastPlanKey(after.resourcePlan)).toBe('2026-11-20');
   });
 });
 

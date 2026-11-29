@@ -914,7 +914,10 @@ export const getProjectTeamAvailability = async (req: Request, res: Response) =>
     // Get professional's timezone for proper date handling.
     // Client bug list #23b: never convert wall times in UTC when the
     // professional's business info carries no usable zone.
-    const timeZone = resolveEffectiveScheduleTimeZone(professional);
+    // Same zone as /available-slots: the request zone when the professional
+    // has none stored, so the calendar and the time-slot list agree.
+    const requestTimeZone = typeof req.query.timeZone === 'string' ? req.query.timeZone : undefined;
+    const timeZone = resolveEffectiveScheduleTimeZone(professional, requestTimeZone);
 
     const availability = resolveAvailability(professional?.companyAvailability);
     const { rangeStart, rangeEnd } = getDateRange(startDate, endDate, 180);
@@ -1487,7 +1490,17 @@ export const getProjectTeamAvailability = async (req: Request, res: Response) =>
     // A day is unavailable when fewer than minResources are available.
     // Member marks above are authoritative (full-day or free-hours rule).
     // This must match days-mode scheduling start-date validation.
-    if (useMultiResourceMode) {
+    // Hour mode (client bug list #24a): the slot engine below decides
+    // resource capacity per date; the day-mode "3 free working hours" veto
+    // would disable dates that still have valid slots for a short job.
+    // Closures and non-working dates stay blocked (added above).
+    const hourModeSchedule = selectedScheduleDurations
+      ? selectedScheduleDurations.execution.unit === 'hours'
+      : projectData.executionDuration?.unit === 'hours';
+
+    if (hourModeSchedule) {
+      // No capacity veto here: getUnbookableStartDates applies the slot engine.
+    } else if (useMultiResourceMode) {
       dateBlockedMembers.forEach((blockedMemberIds, dateIso) => {
         const availableResources = totalResources - blockedMemberIds.size;
 
@@ -1535,10 +1548,6 @@ export const getProjectTeamAvailability = async (req: Request, res: Response) =>
     // has at least one time slot for it (same calculation as /available-slots),
     // so the calendar and the time-slot list always agree, also when the
     // professional is away but enough employees are free.
-    const hourModeSchedule = selectedScheduleDurations
-      ? selectedScheduleDurations.execution.unit === 'hours'
-      : projectData.executionDuration?.unit === 'hours';
-
     if (useWindowBasedCheck || hourModeSchedule) {
       const unbookableYmds = await getUnbookableStartDates({
         projectId: String(project._id),
@@ -1548,6 +1557,7 @@ export const getProjectTeamAvailability = async (req: Request, res: Response) =>
           typeof subprojectIndex === "number" ? subprojectIndex : undefined,
         quantity: scheduleQuantity.quantity,
         excludeBookingId,
+        requestTimeZone,
       });
 
       unbookableYmds.forEach((ymd) => {
@@ -1568,7 +1578,8 @@ export const getProjectTeamAvailability = async (req: Request, res: Response) =>
       subprojectIndex,
       undefined,
       excludeBookingId,
-      scheduleQuantity.quantity
+      scheduleQuantity.quantity,
+      requestTimeZone
     );
 
     // Build response
