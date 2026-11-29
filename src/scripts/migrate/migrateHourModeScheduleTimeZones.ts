@@ -141,7 +141,7 @@ async function migrate(applyMode: boolean): Promise<void> {
       (professional as { businessInfo?: { timezone?: string | null; country?: string | null } } | null) || undefined,
       undefined
     );
-    if (effectiveZone === 'UTC' && String((professional as any)?.businessInfo?.country || '').trim() === '') {
+    if (!resolveProfessionalBackfillZone((professional as any)?.businessInfo) && String((professional as any)?.businessInfo?.country || '').trim() === '') {
       // No usable zone info at all: cannot interpret the wall times safely.
       skippedNoZone++;
       continue;

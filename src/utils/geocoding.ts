@@ -53,7 +53,10 @@ export function getCountryCode(countryName: string): string | undefined {
   };
 
   const normalized = countryName.trim().toLowerCase();
-  return countryMap[normalized];
+  if (countryMap[normalized]) return countryMap[normalized];
+  // "België" / "Belgïe" / "Česko": compare without diacritics too.
+  const folded = normalized.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  return countryMap[folded];
 }
 
 export type GeocodedPoint = { lat: number; lng: number };
