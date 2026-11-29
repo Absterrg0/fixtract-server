@@ -1876,6 +1876,9 @@ export const executeRefund = async (
     throw new RefundError('REFUND_RECONCILIATION_REQUIRED', 'The prior dispute refund lacks a matching ledger fact; reconcile it before issuing another refund', 409);
   }
   let priorProviderRefund: Stripe.Refund | undefined;
+  // Every refund Stripe holds on this intent, to detect refunds the local
+  // ledger never recorded (e.g. one issued under an older idempotency key).
+  const providerRefunds: Stripe.Refund[] = [];
   if (opts.operationKey) {
     let after: string | undefined;
     do {
@@ -1883,8 +1886,10 @@ export const executeRefund = async (
         limit: 100, ...(after ? { starting_after: after } : {}) }).catch(() => {
         throw new RefundError('REFUND_RECONCILIATION_REQUIRED', 'Refund history is unavailable; retry reconciliation before issuing the refund', 503);
       });
-      priorProviderRefund = page.data.find(refund => refund.metadata?.operationKey === opts.operationKey);
-      if (priorProviderRefund || !page.has_more) break;
+      providerRefunds.push(...page.data);
+      priorProviderRefund = priorProviderRefund
+        || page.data.find(refund => refund.metadata?.operationKey === opts.operationKey);
+      if (!page.has_more) break;
       const next = page.data[page.data.length - 1]?.id;
       if (!next || next === after) throw new RefundError('REFUND_RECONCILIATION_REQUIRED', 'Refund reconciliation could not complete', 503);
       after = next;
@@ -1915,6 +1920,20 @@ export const executeRefund = async (
   // reject a later refund that would take the charge above its original
   // amount. Booking totals/status below still use only booking-price facts.
   const previousRefundTotal = roundMoneyLocal(baseRefunds.allTotal + aggregateResidual);
+  if (opts.operationKey) {
+    // Stripe holds more refunded cash on this intent than the ledger knows
+    // about (besides the replayed operation): an unrecorded refund that
+    // cannot be linked to this operation by key. Issuing another one could
+    // refund the same money twice, so an operator must reconcile it first.
+    const providerRefundedTotal = roundMoneyLocal(providerRefunds
+      .filter(refund => refund.id !== priorProviderRefund?.id
+        && !['failed', 'canceled'].includes(String(refund.status)))
+      .reduce((sum, refund) => sum + convertFromStripeAmount(refund.amount, booking.payment!.currency || 'EUR'), 0));
+    if (providerRefundedTotal > previousRefundTotal + 0.005) {
+      throw new RefundError('REFUND_RECONCILIATION_REQUIRED',
+        `Stripe shows ${providerRefundedTotal} refunded on this payment but only ${previousRefundTotal} is recorded; reconcile the unrecorded refund before issuing another one`, 409);
+    }
+  }
   const remainingRefundable = Math.max(0, roundMoneyLocal(totalWithVat - previousRefundTotal));
   if (remainingRefundable <= 0) {
     throw new RefundError(
@@ -1929,7 +1948,12 @@ export const executeRefund = async (
     );
   }
   const refundAmount = normalizedAmount ?? remainingRefundable;
-  const refundIntentVersion = opts.operationKey || (normalizedAmount
+  // The amount is part of an operation's key: a retry with a corrected amount
+  // after Stripe refused the first one must not reuse that stored refusal.
+  // A refund Stripe already issued is matched by operationKey above instead.
+  const refundIntentVersion = opts.operationKey
+    ? `${opts.operationKey}-${convertToStripeAmount(refundAmount, booking.payment.currency || 'EUR')}`
+    : (normalizedAmount
     ? `partial-${booking.payment.stripePaymentIntentId}-${previousRefundTotal}-${normalizedAmount}`
     : `full-${booking.payment.stripePaymentIntentId}-${previousRefundTotal}`);
   // The only stored authoritative split is the payment-level net/VAT. When

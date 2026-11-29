@@ -268,6 +268,69 @@ describeDb('FT3 round 3 #5: partial refunds on a started two-resource project bo
     expect((await Payment.findOne({ booking: booking._id }).lean())?.refunds).toHaveLength(1);
   });
 
+  it('admin: a retry with a corrected amount after Stripe refused the first one uses a new Stripe key', async () => {
+    const booking = await seed({ status: 'dispute', statusBeforeDispute: 'in_progress' });
+    const request = await CancellationRequest.create({ booking: booking._id, requestedBy: customerId, requestedRole: 'customer',
+      status: 'escalated', reason: 'Stop' });
+    const approve = async (amount: number) => {
+      const res = response();
+      await approveCancellationRequest({ user: { _id: adminId }, params: { id: String(request._id) }, body: { amount } } as any, res as any);
+      return res;
+    };
+    mocks.refund.mockRejectedValueOnce(Object.assign(new Error('Refund amount is greater than unrefunded amount on charge'),
+      { type: 'StripeInvalidRequestError', code: 'amount_too_large' }));
+    expect((await approve(60)).statusCode).toBe(502);
+    expect((await approve(40)).body).toMatchObject({ success: true });
+    expect(mocks.refund).toHaveBeenCalledTimes(2);
+    const [[firstParams, firstOptions], [secondParams, secondOptions]] = mocks.refund.mock.calls;
+    expect([firstParams.amount, secondParams.amount]).toEqual([6000, 4000]);
+    expect(firstParams.metadata.operationKey).toBe(secondParams.metadata.operationKey);
+    expect(firstOptions.idempotencyKey).not.toBe(secondOptions.idempotencyKey);
+  });
+
+  it('admin: a refund Stripe holds without a ledger fact or operation key blocks a new refund', async () => {
+    // Issued before the request had an operation key: Stripe has it, the
+    // booking and the Payment ledger never recorded it.
+    const booking = await seed({ status: 'dispute', statusBeforeDispute: 'in_progress' });
+    const request = await CancellationRequest.create({ booking: booking._id, requestedBy: customerId, requestedRole: 'customer',
+      status: 'escalated', reason: 'Stop' });
+    mocks.refundList.mockResolvedValue({ data: [{ id: 're_legacy', amount: 5000, status: 'succeeded',
+      created: Math.floor(Date.now() / 1000), metadata: { bookingId: String(booking._id), refundKind: 'booking' } }], has_more: false });
+    const res = response();
+    await approveCancellationRequest({ user: { _id: adminId }, params: { id: String(request._id) }, body: { amount: 50 } } as any, res as any);
+    expect(res.statusCode).toBe(409);
+    expect(res.body.code).toBe('REFUND_RECONCILIATION_REQUIRED');
+    expect(mocks.refund).not.toHaveBeenCalled();
+    expect((await CancellationRequest.findById(request._id))?.status).toBe('escalated');
+    expect((await Booking.findById(booking._id).lean())?.payment?.status).toBe('authorized');
+  });
+
+  it('admin: a partial refund on a started legacy booking without totalWithVat keeps the remainder billable', async () => {
+    const booking = await seed({ status: 'dispute', statusBeforeDispute: 'in_progress',
+      payment: { status: 'authorized', method: 'card', stripePaymentIntentId: 'pi_r3', stripeChargeId: 'ch_r3',
+        currency: 'EUR', amount: 100, reverseCharge: false, authorizedAt: utcDay(-19) } });
+    const request = await CancellationRequest.create({ booking: booking._id, requestedBy: customerId, requestedRole: 'customer',
+      status: 'escalated', reason: 'Stop' });
+    const res = response();
+    await approveCancellationRequest({ user: { _id: adminId }, params: { id: String(request._id) }, body: { amount: 40 } } as any, res as any);
+    expect(res.body).toMatchObject({ success: true });
+    const current = await Booking.findById(booking._id).lean();
+    expect(current?.payment?.status).toBe('partially_refunded');
+    expect(current?.payment?.refundAmount).toBe(40);
+    // Past planned days and their resources stay; only future days are unplanned.
+    expect(current?.resourcePlan?.map((entry: any) => entry.days.length)).toEqual([2, 1]);
+    expect(current?.assignedTeamMembers?.map(String).sort()).toEqual([String(proId), String(employeeId)].sort());
+    const reservations = await CalendarReservation.find({ sourceType: 'booking', sourceId: booking._id }).lean();
+    expect(reservations.length).toBeGreaterThan(0);
+    // The remainder is invoiced (in the background; let it finish here).
+    await vi.waitFor(async () => {
+      const invoiced = await Booking.findById(booking._id).lean();
+      expect(invoiced?.payment?.invoiceNumber).toBeTruthy();
+      expect(invoiced?.payment?.supplierInvoiceNumber).toBeTruthy();
+    }, { timeout: 15000 });
+    await vi.waitFor(() => expect(mocks.dispatch.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 15000 });
+  });
+
   it('admin: a full-refund retry after the ledger write failed still reconciles the refund', async () => {
     const booking = await seed({ status: 'dispute', statusBeforeDispute: 'in_progress' });
     const request = await CancellationRequest.create({ booking: booking._id, requestedBy: customerId, requestedRole: 'customer',

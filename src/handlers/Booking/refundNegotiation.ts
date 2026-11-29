@@ -120,7 +120,7 @@ const finalizeRefund = async (
   // blocked. Best-effort: the refund above already succeeded, so these steps
   // must not fail the response.
   if (booking.payment?.status === 'partially_refunded'
-    && leavesBillableRemainder(booking.payment.totalWithVat, booking.payment.refundAmount)) {
+    && leavesBillableRemainder(booking.payment.totalWithVat ?? booking.payment.amount, booking.payment.refundAmount)) {
     // Money has settled: invoice routing must survive calendar failures and
     // account removal fences. executeRefund already pruned and saved the plan.
     // Registered with waitUntil so a serverless runtime finishes it after

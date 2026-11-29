@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   convertToStripeAmount: vi.fn(),
   buildPaymentMetadata: vi.fn(),
   generateIdempotencyKey: vi.fn(),
+  supplierVat: vi.fn(),
 }));
 
 vi.mock('../../../models/booking', () => ({ default: { findById: mocks.bookingFindById } }));
@@ -26,6 +27,10 @@ vi.mock('../../../utils/payment', () => ({
   convertToStripeAmount: mocks.convertToStripeAmount,
   buildPaymentMetadata: mocks.buildPaymentMetadata,
   generateIdempotencyKey: mocks.generateIdempotencyKey,
+}));
+vi.mock('../../../utils/supplierPayoutVat', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../utils/supplierPayoutVat')>()),
+  resolveSupplierPayoutVatRate: mocks.supplierVat,
 }));
 vi.mock('mongoose', async (importOriginal) => {
   const actual = await importOriginal<typeof import('mongoose')>();
@@ -87,10 +92,29 @@ describe('createExtraCostPaymentIntent response terms', () => {
     mocks.generateIdempotencyKey.mockReturnValue('extra-cost-key');
     mocks.stripeCreate.mockResolvedValue({ id: 'pi_extra', client_secret: 'secret_extra' });
     mocks.paymentFindOneAndUpdate.mockResolvedValue({});
+    mocks.supplierVat.mockResolvedValue({ rate: 0, reverseCharge: false });
     mocks.startSession.mockResolvedValue({
       withTransaction: (callback: () => Promise<void>) => callback(),
       endSession: vi.fn().mockResolvedValue(undefined),
     });
+  });
+
+  it('stops before creating the intent when the supplier VAT lookup fails', async () => {
+    const booking = createBooking();
+    mocks.bookingFindById.mockImplementation(() => {
+      const query: any = { populate: vi.fn(() => query) };
+      query.then = (resolve: (value: unknown) => unknown) => Promise.resolve(booking).then(resolve);
+      return query;
+    });
+    mocks.supplierVat.mockRejectedValue(new Error('vat lookup timed out'));
+    const { json, status } = await callEndpoint();
+    expect(status).toHaveBeenCalledWith(503);
+    expect(json).toHaveBeenCalledWith(expect.objectContaining({
+      success: false, error: expect.objectContaining({ code: 'SUPPLIER_VAT_UNAVAILABLE' }),
+    }));
+    expect(mocks.stripeCreate).not.toHaveBeenCalled();
+    expect(booking.save).not.toHaveBeenCalled();
+    expect(mocks.paymentFindOneAndUpdate).not.toHaveBeenCalled();
   });
 
   it('returns net, VAT, and VAT rate for a fresh VAT-inclusive intent', async () => {

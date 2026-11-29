@@ -420,19 +420,16 @@ export class ExtraCostPaymentError extends Error {
  */
 export const resolveExtraCostSupplierVat = async (booking: any, extraCostTotal: number, platformFeeAmount: number): Promise<number> => {
   if (!(extraCostTotal > 0)) return 0;
-  try {
-    const supplierVat = await resolveSupplierPayoutVatRate(booking._id);
-    if (supplierVat.reverseCharge || !(supplierVat.rate > 0)) return 0;
-    const transferredGross = Number(booking.payment?.payoutTransferredGross);
-    const transferredVat = Number(booking.payment?.payoutTransferredVat);
-    const vat = Number.isFinite(transferredGross) && Number.isFinite(transferredVat) && transferredGross > 0
-      ? roundToTwo(supplierVatOn(roundToTwo(transferredGross - transferredVat + extraCostTotal), supplierVat) - transferredVat)
-      : supplierVatOn(extraCostTotal, supplierVat);
-    return Math.max(0, Math.min(vat, roundToTwo(Math.max(0, platformFeeAmount))));
-  } catch (error: any) {
-    console.error(`[EXTRA COST] Supplier VAT could not be resolved for booking ${booking?._id}:`, error?.message || error);
-    return 0;
-  }
+  // A lookup failure propagates: 0 is only a resolved zero-rate or
+  // reverse-charge decision, never a stand-in for "unknown".
+  const supplierVat = await resolveSupplierPayoutVatRate(booking._id);
+  if (supplierVat.reverseCharge || !(supplierVat.rate > 0)) return 0;
+  const transferredGross = Number(booking.payment?.payoutTransferredGross);
+  const transferredVat = Number(booking.payment?.payoutTransferredVat);
+  const vat = Number.isFinite(transferredGross) && Number.isFinite(transferredVat) && transferredGross > 0
+    ? roundToTwo(supplierVatOn(roundToTwo(transferredGross - transferredVat + extraCostTotal), supplierVat) - transferredVat)
+    : supplierVatOn(extraCostTotal, supplierVat);
+  return Math.max(0, Math.min(vat, roundToTwo(Math.max(0, platformFeeAmount))));
 };
 
 /**
@@ -505,7 +502,13 @@ export const prepareExtraCostPaymentIntent = async (booking: any) => {
   // 13B round 3b: the professional receives the extra cost with their VAT,
   // like the booking payout (see captureAndTransferPayment); the platform keeps
   // the commission and the customer VAT minus that supplier VAT.
-  const supplierExtraVat = await resolveExtraCostSupplierVat(booking, extraCostTotal, platformFeeAmount);
+  // The intent's fee split and the saved supplier VAT are reused by later
+  // requests, so an unresolved VAT must stop here, before the intent exists.
+  const supplierExtraVat = await resolveExtraCostSupplierVat(booking, extraCostTotal, platformFeeAmount)
+    .catch((error: any) => {
+      console.error(`[EXTRA COST] Supplier VAT could not be resolved for booking ${booking?._id}:`, error?.message || error);
+      throw new ExtraCostPaymentError(503, 'SUPPLIER_VAT_UNAVAILABLE', 'The VAT for this payment could not be determined right now. Please try again.');
+    });
   const retainedPlatformFee = roundToTwo(Math.max(0, platformFeeAmount - supplierExtraVat));
   const applicationFeeAmount = convertToStripeAmount(retainedPlatformFee, currency);
 

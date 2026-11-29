@@ -185,7 +185,8 @@ export const approveCancellationRequest = async (req: Request, res: Response) =>
 
     let refundAmount = 0;
     let refundedAt: Date | undefined;
-    const totalWithVat = booking.payment?.totalWithVat ?? 0;
+    // Same total as executeRefund: legacy bookings predate totalWithVat.
+    const totalWithVat = booking.payment?.totalWithVat ?? booking.payment?.amount ?? 0;
     const hasPayment = !!booking.payment?.stripePaymentIntentId;
     const refundableStatuses = ["authorized", "completed", "partially_refunded"];
 
@@ -272,7 +273,10 @@ export const approveCancellationRequest = async (req: Request, res: Response) =>
     // A partial refund on a started booking keeps past planned days blocked
     // and unplans only future days; anything else releases the whole calendar.
     const partialRefundRemainder = freshBooking.payment?.status === 'partially_refunded'
-      && leavesBillableRemainder(freshBooking.payment.totalWithVat, freshBooking.payment.refundAmount);
+      && leavesBillableRemainder(
+        freshBooking.payment.totalWithVat ?? freshBooking.payment.amount,
+        freshBooking.payment.refundAmount,
+      );
     if (partialRefundRemainder && isBookingStarted(freshBooking)) {
       pruneFutureResourcePlanDays(freshBooking);
     } else {
