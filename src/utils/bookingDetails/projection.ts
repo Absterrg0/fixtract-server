@@ -884,12 +884,6 @@ const buildPayments = async (params: {
     };
     records.push(record);
   });
-  records.sort((a, b) => {
-    const rank = (record: PaymentRecordDto) => (record.kind === 'milestone' ? 1 : 0);
-    if (rank(a) !== rank(b)) return rank(a) - rank(b);
-    return (a.milestoneIndex ?? -1) - (b.milestoneIndex ?? -1);
-  });
-
   // Prefer the real base payment row (provider intent or a recorded amount)
   // over a placeholder row that only exists to hold an extra-cost refund.
   const baseIndex = resolvedPaymentRows.findIndex((row) => {
@@ -902,7 +896,14 @@ const buildPayments = async (params: {
         || (num(payment.amount) ?? 0) > 0
       );
   });
-  const base = (baseIndex >= 0 ? records[baseIndex] : null)
+  // records[i] is resolvedPaymentRows[i] only until the sort below.
+  const baseRecord = baseIndex >= 0 ? records[baseIndex] : null;
+  records.sort((a, b) => {
+    const rank = (record: PaymentRecordDto) => (record.kind === 'milestone' ? 1 : 0);
+    if (rank(a) !== rank(b)) return rank(a) - rank(b);
+    return (a.milestoneIndex ?? -1) - (b.milestoneIndex ?? -1);
+  });
+  const base = baseRecord
     || records.find((record) => record.kind === 'booking')
     || records.find((record) => record.kind === 'legacy_unknown')
     || records[0]

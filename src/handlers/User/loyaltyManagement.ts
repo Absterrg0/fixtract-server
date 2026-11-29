@@ -62,7 +62,12 @@ export const getLoyaltyStatus = async (req: Request, res: Response, next: NextFu
     } catch (lookupError) {
       console.warn('Loyalty: tier lookup failed:', lookupError);
     }
-    const nextLevel = progression ? progression.nextTier?.name ?? null : loyaltyStatus.nextTier?.name ?? null;
+    // The spend tier's progression only describes the held level when they
+    // are the same tier; otherwise it would point at a level below the one held.
+    const spendProgressionApplies = effectiveLevel === loyaltyStatus.level;
+    const nextLevel = progression
+      ? progression.nextTier?.name ?? null
+      : spendProgressionApplies ? loyaltyStatus.nextTier?.name ?? null : null;
 
     return res.status(200).json({
       success: true,
@@ -74,8 +79,12 @@ export const getLoyaltyStatus = async (req: Request, res: Response, next: NextFu
           // is shown for both sources.
           levelSource: hasManualOverride && effectiveLevel === user.manualCustomerLevelOverride ? 'manual' : 'spend',
           nextLevel,
-          amountToNextTier: progression ? progression.amountNeeded ?? null : loyaltyStatus.amountToNextTier,
-          progress: progression ? progression.progress ?? null : loyaltyStatus.progress
+          amountToNextTier: progression
+            ? progression.amountNeeded ?? null
+            : spendProgressionApplies ? loyaltyStatus.amountToNextTier : null,
+          progress: progression
+            ? progression.progress ?? null
+            : spendProgressionApplies ? loyaltyStatus.progress : null
         },
         points: pointsBalance,
         userStats: {

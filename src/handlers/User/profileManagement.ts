@@ -898,7 +898,9 @@ export const updateCustomerProfile = async (req: Request, res: Response, next: N
       // use these coordinates. They used to stay at the signup address (or a
       // [0, 0] placeholder) after an address edit, so a customer on the
       // project's own street was matched from somewhere else entirely.
-      if (next !== previous || !hadUsableCoordinates) {
+      // An address whose earlier geocode failed is retried even when it is
+      // submitted unchanged: its coordinates still belong to the old address.
+      if (next !== previous || !hadUsableCoordinates || user.location.geocodePending) {
         const fullAddress = [
           user.location.address,
           [user.location.postalCode, user.location.city].filter(Boolean).join(' '),
@@ -910,6 +912,9 @@ export const updateCustomerProfile = async (req: Request, res: Response, next: N
         if (point) {
           user.location.type = 'Point';
           user.location.coordinates = [point.lng, point.lat];
+          user.location.geocodePending = undefined;
+        } else {
+          user.location.geocodePending = Boolean(fullAddress) || undefined;
         }
       }
     }

@@ -1376,8 +1376,10 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
       return booking;
     });
 
-    await releaseReferralReservation(String(booking._id), oldReservationToken);
+    // Points first: it never rejects, and the save above already cleared the
+    // stored key, so a referral-release failure must not strand the points.
     await releaseRedemptionPointsSafely(oldPointsReservationKey, 'checkout cancelled by a schedule change');
+    await releaseReferralReservation(String(booking._id), oldReservationToken);
 
     try {
       const professional = booking.professional as any;

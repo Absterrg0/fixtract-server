@@ -287,13 +287,16 @@ describeDb('FT3 round 3 #5: partial refunds on a started two-resource project bo
     const [params] = mocks.refund.mock.calls[0];
     mocks.refundList.mockResolvedValue({ data: [{ id: `re_${params.amount}`, amount: params.amount, status: 'succeeded',
       created: Math.floor(Date.now() / 1000), metadata: params.metadata }], has_more: false });
+    expect(params.amount).toBe(13251);
     const retry = await run();
     expect(retry.body).toMatchObject({ success: true });
-    expect(retry.body.data.refundAmount).toBeGreaterThan(0);
+    expect(retry.body.data.refundAmount).toBe(132.51);
     expect(mocks.refund).toHaveBeenCalledOnce();
     const approved = await CancellationRequest.findById(request._id).lean();
     expect(approved?.status).toBe('approved');
-    expect(approved?.refundAmount).toBeGreaterThan(0);
-    expect((await Payment.findOne({ booking: booking._id }).lean())?.refunds).toHaveLength(1);
+    expect(approved?.refundAmount).toBe(132.51);
+    const ledger = (await Payment.findOne({ booking: booking._id }).lean())?.refunds;
+    expect(ledger).toHaveLength(1);
+    expect(ledger?.[0]).toMatchObject({ amount: 132.51, refundId: 're_13251' });
   });
 });

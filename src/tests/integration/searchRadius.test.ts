@@ -102,8 +102,10 @@ describeDb('project search service radius (disposable local MongoDB)', () => {
   it('finds it from ~6 km away and drops it beyond 10 km', async () => {
     // Vilvoorde centre (~6 km) and Aalst (~25 km).
     const near = await search({ customerLat: '50.9281', customerLon: '4.4295', customerCountry: 'Belgium' });
+    expect(near.status).toBe(200);
     expect(ids(near.body)).toEqual([String(projectId)]);
     const far = await search({ customerLat: '50.9378', customerLon: '4.0403', customerCountry: 'Belgium' });
+    expect(far.status).toBe(200);
     expect(ids(far.body)).toEqual([]);
   });
 
@@ -158,6 +160,36 @@ describeDb('project search service radius (disposable local MongoDB)', () => {
       const kept: any = await User.findById(customerId).lean();
       expect(kept.location.coordinates).toEqual([MEISE.lng, MEISE.lat]);
       expect(kept.location.address).toBe('Nowhere 99');
+      expect(kept.location.geocodePending).toBe(true);
+
+      // Submitting the same address again once geocoding recovers retries it:
+      // the kept point belongs to the previous address, not to this one.
+      const NOWHERE = { lat: 50.94, lng: 4.33 };
+      const retried: string[] = [];
+      globalThis.fetch = (async (input: any, init?: any) => {
+        const url = String(input);
+        if (!url.startsWith('https://maps.googleapis.com/')) return realFetch(input, init);
+        retried.push(decodeURIComponent(new URL(url).searchParams.get('address') || ''));
+        return new Response(JSON.stringify({ status: 'OK', results: [{ geometry: { location: NOWHERE } }] }), { status: 200 });
+      }) as typeof fetch;
+      await updateCustomerProfile(
+        { body: { address: 'Nowhere 99', city: 'Meise', country: 'Belgium', postalCode: '1860' }, user: { id: String(customerId) } } as any,
+        res,
+        (() => undefined) as any,
+      );
+      expect(res.statusCode).toBe(200);
+      expect(retried).toEqual(['Nowhere 99, 1860 Meise, Belgium']);
+      const resolved: any = await User.findById(customerId).lean();
+      expect(resolved.location.coordinates).toEqual([NOWHERE.lng, NOWHERE.lat]);
+      expect(resolved.location.geocodePending).toBeUndefined();
+
+      // A resolved address submitted unchanged is not geocoded again.
+      await updateCustomerProfile(
+        { body: { address: 'Nowhere 99', city: 'Meise', country: 'Belgium', postalCode: '1860' }, user: { id: String(customerId) } } as any,
+        res,
+        (() => undefined) as any,
+      );
+      expect(retried).toHaveLength(1);
     } finally {
       globalThis.fetch = realFetch;
       delete process.env.GOOGLE_MAPS_API_KEY;

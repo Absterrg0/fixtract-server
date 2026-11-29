@@ -124,7 +124,7 @@ vi.mock('../../../utils/professionalLevelSystem', () => ({
 vi.mock('../../../utils/loyaltySystem', () => ({
   getCurrentTier: vi.fn(),
   updateUserLoyalty: vi.fn(),
-  preferredCustomerLevelName: vi.fn((user: any) => user?.manualCustomerLevelOverride || user?.loyaltyLevel),
+  preferredActiveCustomerTier: vi.fn((user: any, tiers: any[]) => tiers?.find((t: any) => t.name === (user?.manualCustomerLevelOverride || user?.loyaltyLevel))),
 }));
 
 vi.mock('../../../utils/pointsSystem', () => ({
@@ -431,6 +431,24 @@ describe('non-admin booking response serialization', () => {
     expect(booking.payment).toBeUndefined();
     expect(booking.checkoutRevision).toBe(1);
     expect(booking.$where).toMatchObject({ status: 'payment_pending', 'payment.stripePaymentIntentId': 'pi_old' });
+  });
+
+  it('releases the cancelled checkout\'s points even when the referral release fails', async () => {
+    const { releaseRedemptionPointsSafely } = await import('../../../utils/pointsSystem');
+    vi.mocked(releaseRedemptionPointsSafely).mockClear();
+    const booking = makeBooking({ status: 'payment_pending', project: null,
+      customer: { _id: 'customer-1' }, professional: { _id: 'professional-1' },
+      payment: { status: 'pending', stripePaymentIntentId: 'pi_old', discount: { pointsReservationKey: 'points-res-1' } },
+      scheduledStartDate: new Date('2099-01-01'), updatedAt: new Date('2026-01-01'),
+    });
+    mocks.bookingFindById.mockReturnValue(query(booking));
+    mocks.intentRetrieve.mockResolvedValue({ status: 'requires_payment_method' });
+    mocks.intentCancel.mockResolvedValue({ status: 'canceled' });
+    mocks.releaseReferral.mockRejectedValueOnce(new Error('referral write failed'));
+    const res = response();
+    await setBookingSchedule({ params: { bookingId: 'booking-1' }, user: user('customer'), body: { scheduledStartDate: '2099-01-02' } } as any, res as any);
+    expect(booking.save).toHaveBeenCalled();
+    expect(releaseRedemptionPointsSafely).toHaveBeenCalledWith('points-res-1', 'checkout cancelled by a schedule change');
   });
 
   it.each(['processing', 'succeeded', 'requires_capture'])('blocks schedule edits for a %s charge', async (status) => {

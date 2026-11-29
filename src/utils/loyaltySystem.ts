@@ -45,6 +45,24 @@ export const preferredCustomerLevelName = (
   user: { manualCustomerLevelOverride?: string | null; loyaltyLevel?: string | null } | null | undefined,
 ): string | undefined => higherLoyaltyLevel(user?.manualCustomerLevelOverride, user?.loyaltyLevel);
 
+/**
+ * The active tier whose discount applies to a customer: the higher of the
+ * admin-set and stored levels among the tiers still active. A stored level
+ * whose tier an admin deactivated must not drop the customer below an active
+ * admin-set floor (it used to fall back to the spend tier). Undefined when
+ * neither level is an active tier; callers then use the spend tier.
+ */
+export const preferredActiveCustomerTier = <T extends { name: string }>(
+  user: { manualCustomerLevelOverride?: string | null; loyaltyLevel?: string | null } | null | undefined,
+  activeTiers: T[],
+): T | undefined => {
+  const activeNames = new Set((activeTiers || []).map((tier) => tier.name));
+  const level = higherLoyaltyLevel(
+    ...[user?.manualCustomerLevelOverride, user?.loyaltyLevel].filter((name) => name && activeNames.has(name)),
+  );
+  return level ? activeTiers.find((tier) => tier.name === level) : undefined;
+};
+
 export interface LoyaltyCalculation {
   level: string;
   tierInfo: ILoyaltyTier;
@@ -112,8 +130,19 @@ export const nextTierAfterLevel = (
 ): { nextTier?: ILoyaltyTier; amountNeeded?: number; progress?: number } | null => {
   const ordered = sortTiers((tiers || []).filter((tier) => tier.isActive !== false));
   const index = ordered.findIndex((tier) => tier.name === level);
-  if (index < 0) return null;
-  const nextTier = ordered[index + 1];
+  let nextTier: ILoyaltyTier | undefined;
+  if (index >= 0) {
+    nextTier = ordered[index + 1];
+  } else if (level && VALID_LOYALTY_LEVELS.has(level)) {
+    // The held level is no longer an active tier (e.g. an admin deactivated
+    // Gold): progress towards the first active tier above it, never towards a
+    // lower spend tier.
+    const heldRank = LOYALTY_RANK[level as LoyaltyLevel];
+    nextTier = ordered.find((tier) =>
+      VALID_LOYALTY_LEVELS.has(tier.name) && LOYALTY_RANK[tier.name as LoyaltyLevel] > heldRank);
+  } else {
+    return null;
+  }
   if (!nextTier) return {};
   const spent = Math.max(0, Number(totalSpent) || 0);
   return {
@@ -144,7 +173,9 @@ export const reconcileLoyaltyLevelUpgrade = async (
       _id: user._id,
       ...(user.loyaltyLevel ? { loyaltyLevel: user.loyaltyLevel } : { loyaltyLevel: { $in: [null, 'Bronze'] } }),
     },
-    { $set: { loyaltyLevel: qualifiedLevel, lastLoyaltyUpdate: new Date() } },
+    // Bump __v so a concurrent updateUserLoyalty (which writes on __v) retries
+    // from this level instead of announcing the same tier-up again.
+    { $set: { loyaltyLevel: qualifiedLevel, lastLoyaltyUpdate: new Date() }, $inc: { __v: 1 } },
     { new: true },
   );
   if (!updated) {

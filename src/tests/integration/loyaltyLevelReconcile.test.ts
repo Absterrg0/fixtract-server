@@ -17,7 +17,7 @@ const describeDb = testUri && /test/i.test(testUri) ? describe : describe.skip;
 import User from '../../models/user';
 import LoyaltyConfig, { defaultLoyaltyTiers } from '../../models/loyaltyConfig';
 import { getLoyaltyStatus } from '../../handlers/User/loyaltyManagement';
-import { updateUserLoyalty } from '../../utils/loyaltySystem';
+import { reconcileLoyaltyLevelUpgrade, updateUserLoyalty } from '../../utils/loyaltySystem';
 
 const response = () => {
   const res: any = { statusCode: 200, body: undefined };
@@ -100,6 +100,22 @@ describeDb('loyalty level reconcile and progression (FT3 #14a)', () => {
     // Before: { level: 'Gold', levelSource: 'manual', nextLevel: null, progress: null }.
     expect(status).toMatchObject({ level: 'Gold', levelSource: 'manual', nextLevel: 'Platinum', amountToNextTier: 9_400, progress: 6 });
     expect(notifyAsync).not.toHaveBeenCalled();
+  });
+
+  it('a reconcile that commits between the booking read and write does not announce the tier-up twice', async () => {
+    const id = await customer({ loyaltyLevel: 'Silver', totalSpent: 9_900, totalBookings: 1 });
+    const realFindById = User.findById.bind(User);
+    // The booking update reads Silver; a status read then reconciles to Platinum.
+    vi.spyOn(User, 'findById').mockImplementationOnce(((...args: any[]) => (async () => {
+      const stale = await (realFindById as any)(...args);
+      expect(await reconcileLoyaltyLevelUpgrade(stale.toObject(), 'Platinum')).toBe('Platinum');
+      return stale;
+    })()) as any);
+    const result = await updateUserLoyalty(String(id), 200);
+    vi.restoreAllMocks();
+    expect(result).toMatchObject({ oldLevel: 'Platinum', newLevel: 'Platinum', leveledUp: false });
+    expect(await User.findById(id).lean()).toMatchObject({ loyaltyLevel: 'Platinum', totalSpent: 10_100, totalBookings: 2 });
+    expect(notifyAsync).toHaveBeenCalledTimes(1);
   });
 
   it('progresses an admin-set Gold to Platinum by spending, and never below the admin level', async () => {

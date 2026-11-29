@@ -311,14 +311,14 @@ describeDb('round 3b #24a/#24b: hour-mode multi-resource availability', () => {
     expect(bookingCalendarOccupancies(created as any).map((o) => o.userId).sort()).toEqual([String(emp1), String(emp2)].sort());
     expect(await CalendarReservation.countDocuments({ sourceId: created!._id, userId: pro })).toBe(0);
     expect(await CalendarReservation.countDocuments({ sourceId: created!._id })).toBeGreaterThan(0);
-  });
-
-  it('24b: with exactly the minimum free, both attend; the busy third never does', async () => {
     // 28 Oct 10:00 is now taken by emp1+emp2 and the pro is busy: nothing left.
     const slots = await getProjectAvailableSlotsForDate({ projectId: String(project), subprojectIndex: 0, startDate: '2026-10-28' });
     expect(slots?.slots).not.toContain('10:00');
     expect(slots?.slots).not.toContain('11:00');
     expect((await validateProjectScheduleSelection({ projectId: String(project), subprojectIndex: 0, startDate: '2026-10-28', startTime: '10:00' })).valid).toBe(false);
+  });
+
+  it('24b: with exactly the minimum free, both attend; the busy third never does', async () => {
     // 14:00: everyone is free, only the minimum (2) attend.
     const window = await buildProjectScheduleWindow({ projectId: String(project), subprojectIndex: 0, startDate: '2026-10-28', startTime: '14:00' });
     expect(window?.assignedTeamMembers).toHaveLength(2);

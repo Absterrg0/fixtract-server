@@ -77,6 +77,23 @@ const pendingCancellation = {
 };
 
 describe("booking details VAT gross + cancellation/reschedule DTOs (participant view)", () => {
+  it("keeps the booking payment row as payments.base when a milestone row was created before it", async () => {
+    const details = await buildBookingDetails({
+      booking: { ...paidBooking },
+      payments: [
+        { ...paidPaymentRow, _id: new Types.ObjectId("507f1f77bcf86cd799439022"), milestoneIndex: 0,
+          stripePaymentIntentId: "pi_milestone_0", netAmount: 40, vatAmount: 8.4, totalWithVat: 48.4 },
+        { ...paidPaymentRow },
+      ],
+      cancellations: [],
+      warrantyClaims: [],
+      actors,
+      viewerRole: "professional",
+    });
+    expect(details.payments.base?.kind).toBe("booking");
+    expect(details.payments.base?.totalWithVat).toBe(121);
+  });
+
   it.each(["customer", "professional"] as const)(
     "exposes the recorded VAT-inclusive gross as payments.base.totalWithVat to the %s",
     async (viewerRole) => {

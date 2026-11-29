@@ -86,6 +86,8 @@ export interface IUser extends Document {
         city?: string;
         country?: string;
         postalCode?: string;
+        /** The address changed but could not be geocoded yet: coordinates are the previous point. */
+        geocodePending?: boolean;
     };
     // Professional-specific fields
     businessInfo?: {
@@ -816,7 +818,8 @@ const UserSchema = new Schema({
         address: { type: String, required: false },
         city: { type: String, required: false },
         country: { type: String, required: false },
-        postalCode: { type: String, required: false }
+        postalCode: { type: String, required: false },
+        geocodePending: { type: Boolean, required: false }
     }
 }, {
     timestamps: true

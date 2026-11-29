@@ -1,6 +1,10 @@
 /**
  * Commission percent an invoice must use for a booking (FT3-25a / 13B round 3b).
  *
+ * The percent the checkout charged (`payment.commissionPercent`) wins: it is
+ * read from the live platform setting at checkout, which can differ from the
+ * percent recorded on the quote when the quote was created or revised.
+ *
  * Quotation bookings record it on the accepted quote's customer totals. A
  * booking checked out directly from a project has no such totals, so the
  * invoice builders read 0 % and treated the customer-facing repeat-buyer
@@ -24,8 +28,8 @@ const currentQuoteOf = (booking: any) => {
 
 /** The commission recorded on the booking itself, or undefined when none was. */
 export const recordedBookingCommissionPercent = (booking: any): number | undefined =>
-  finitePercent(currentQuoteOf(booking)?.customerTotals?.commissionPercent)
-  ?? finitePercent(booking?.payment?.commissionPercent)
+  finitePercent(booking?.payment?.commissionPercent)
+  ?? finitePercent(currentQuoteOf(booking)?.customerTotals?.commissionPercent)
   ?? finitePercent(booking?.payment?.extraCostCommissionPercent);
 
 /** Recorded commission, else the loader's value, else the given fallback. */
