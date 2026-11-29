@@ -5,7 +5,7 @@ import jwt from 'jsonwebtoken';
 import { upload, uploadToS3, deleteFromS3, generateFileName, validateFile, validateImageFile, validateImageFileBuffer, parseS3KeyFromUrl } from "../../utils/s3Upload";
 import mongoose from 'mongoose';
 import { PhoneNumberUtil, PhoneNumberFormat } from 'google-libphonenumber';
-import { getCountryCode } from '../../utils/geocoding';
+import { geocodeAddress, getCountryCode, isUsableLngLat } from '../../utils/geocoding';
 import { formatVATNumber, isValidVATFormat, validateVATNumber } from "../../utils/viesApi";
 import { NO_PREVIOUS_VALUE, normalizePendingIdChanges } from "../../utils/pendingIdChanges";
 import { isValidUsernameFormat, isTooSimilarToCompanyName, generateUsernameSuggestions } from "../../utils/usernameUtils";
@@ -877,18 +877,33 @@ export const updateCustomerProfile = async (req: Request, res: Response, next: N
     if (hasLocationField) {
       // Update location fields
       if (!user.location) {
-        user.location = {
-          type: 'Point',
-          coordinates: [0, 0]
-        };
-      } else if (!user.location.coordinates || user.location.coordinates.length !== 2) {
-        user.location.coordinates = [0, 0];
+        user.location = { type: 'Point', coordinates: [] as unknown as [number, number] };
       }
+      const previous = [user.location.address, user.location.postalCode, user.location.city, user.location.country]
+        .map((value) => (value || '').trim().toLowerCase()).join('|');
+      const hadUsableCoordinates = isUsableLngLat(user.location.coordinates);
 
       if (trimmedAddress !== undefined) user.location.address = trimmedAddress;
       if (trimmedCity !== undefined) user.location.city = trimmedCity;
       if (trimmedCountry !== undefined) user.location.country = trimmedCountry;
       if (trimmedPostalCode !== undefined) user.location.postalCode = trimmedPostalCode;
+
+      const next = [user.location.address, user.location.postalCode, user.location.city, user.location.country]
+        .map((value) => (value || '').trim().toLowerCase()).join('|');
+      // FT3.2 #20: the search radius and the booking-form service-area check
+      // use these coordinates. They used to stay at the signup address (or a
+      // [0, 0] placeholder) after an address edit, so a customer on the
+      // project's own street was matched from somewhere else entirely.
+      if (next !== previous || !hadUsableCoordinates) {
+        const fullAddress = [
+          user.location.address,
+          [user.location.postalCode, user.location.city].filter(Boolean).join(' '),
+          user.location.country,
+        ].map((part) => (part || '').trim()).filter(Boolean).join(', ');
+        const point = fullAddress ? await geocodeAddress(fullAddress) : null;
+        user.location.type = 'Point';
+        user.location.coordinates = (point ? [point.lng, point.lat] : []) as [number, number];
+      }
     }
 
     // Business name only for business customers or if switching to business
