@@ -1742,6 +1742,9 @@ const isMultiResourceMode = (project: any): boolean => {
  * business-country primary zone, then UTC as a last resort. Callers must
  * never add their own compensating offsets.
  */
+/** Last-resort scheduling zone (platform home market, Belgium). */
+export const DEFAULT_SCHEDULE_TIME_ZONE = 'Europe/Brussels';
+
 export const isValidScheduleTimeZone = (value: unknown): value is string => {
   if (typeof value !== 'string' || !value.trim()) return false;
   try {
@@ -1773,12 +1776,19 @@ export const resolveEffectiveScheduleTimeZone = (
   if (isValidScheduleTimeZone(stored) && (stored as string).trim().toUpperCase() !== 'UTC') {
     return (stored as string).trim();
   }
-  if (isValidScheduleTimeZone(requestTimeZone)) {
+  // A request zone of 'UTC' is the same untouched default echoed back by a
+  // client (or a legacy booking's recorded zone), never a real wall clock.
+  if (isValidScheduleTimeZone(requestTimeZone) && (requestTimeZone as string).trim().toUpperCase() !== 'UTC') {
     return (requestTimeZone as string).trim();
   }
   const mapped = primaryTimeZoneForCountry(professional?.businessInfo?.country);
   if (mapped) return mapped;
-  return 'UTC';
+  // FT3.2 #23b/c: nothing in the product writes businessInfo.timezone and the
+  // business country is free text ("België", "Belgie", ...). Falling back to
+  // UTC stored a 14:00 Brussels booking as 14:00Z, which every calendar then
+  // rendered at 15:00 (16:00 in summer). The platform's home market zone is
+  // the safe last resort.
+  return DEFAULT_SCHEDULE_TIME_ZONE;
 };
 
 const loadProjectAndProfessional = async (projectId: string) => {

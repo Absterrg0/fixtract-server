@@ -132,16 +132,18 @@ describe('effective scheduling timezone (client bug list #23b/c)', () => {
     expect(resolveEffectiveScheduleTimeZone({ businessInfo: {} }, 'Europe/Paris')).toBe(
       'Europe/Paris'
     );
-    expect(resolveEffectiveScheduleTimeZone(undefined, undefined)).toBe('UTC');
+    // FT3.2 #23b/c: with no usable zone at all the platform home zone wins,
+    // never UTC (which rendered 14:00 as 15:00 in Brussels).
+    expect(resolveEffectiveScheduleTimeZone(undefined, undefined)).toBe('Europe/Brussels');
     expect(resolveEffectiveScheduleTimeZone({ businessInfo: { timezone: 'Mars/Olympus' } }, undefined)).toBe(
-      'UTC'
+      'Europe/Brussels'
     );
     expect(resolveEffectiveScheduleTimeZone({ businessInfo: { timezone: 'UTC' } }, undefined)).toBe(
-      'UTC'
+      'Europe/Brussels'
     );
     expect(
       resolveEffectiveScheduleTimeZone({ businessInfo: { timezone: 'UTC', country: 'XX' } }, undefined)
-    ).toBe('UTC');
+    ).toBe('Europe/Brussels');
   });
 
   it('treats a stored schema-default UTC as unset (real legacy rows)', () => {

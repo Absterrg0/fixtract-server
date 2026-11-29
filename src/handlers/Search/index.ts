@@ -611,7 +611,10 @@ async function searchProjects(
     // (or the address fallback below) — never a substring of the project's
     // own address, which made every picked address return 0 projects.
     const locationValue = normalizeValue(location) || normalizeValue(geographicArea);
-    const hasGeoCoordinates = customerLatValue !== null && customerLonValue !== null;
+    // (0, 0) is the legacy placeholder stored for customers whose address was
+    // never geocoded — searching around it drops every project (FT3.2 #20).
+    const hasGeoCoordinates = customerLatValue !== null && customerLonValue !== null
+      && !(customerLatValue === 0 && customerLonValue === 0);
 
     const hasLocationFilter = Boolean(
       locationValue ||
@@ -639,7 +642,7 @@ async function searchProjects(
     let usedGeoSearch = false;
     let filteredResults: any[] | null = null;
 
-    if (customerLatValue !== null && customerLonValue !== null) {
+    if (hasGeoCoordinates && customerLatValue !== null && customerLonValue !== null) {
       usedGeoSearch = true;
       const nearLatitude = customerLatValue;
       const nearLongitude = customerLonValue;
