@@ -1102,9 +1102,6 @@ export const getProjectTeamAvailability = async (req: Request, res: Response) =>
 
     // Company blocked dates/ranges block ALL resources - add directly to allBlockedDates
     const allBlockedDates = new Set<string>(nonWorkingDates);
-    buildShortScheduleDates(rangeStart, rangeEnd, timeZone, availability).forEach((dateIso) =>
-      allBlockedDates.add(dateIso)
-    );
     const allBlockedRanges: TeamBookingRange[] = [];
 
     if (professional?.companyBlockedDates) {
@@ -1497,6 +1494,15 @@ export const getProjectTeamAvailability = async (req: Request, res: Response) =>
     const hourModeSchedule = selectedScheduleDurations
       ? selectedScheduleDurations.execution.unit === 'hours'
       : projectData.executionDuration?.unit === 'hours';
+
+    if (!hourModeSchedule) {
+      // Day mode only: a working schedule shorter than three hours is never an
+      // available day. In hour mode a 09:00-11:00 day can still fit a short job,
+      // so the slot engine below decides.
+      buildShortScheduleDates(rangeStart, rangeEnd, timeZone, availability).forEach((dateIso) =>
+        allBlockedDates.add(dateIso)
+      );
+    }
 
     if (hourModeSchedule) {
       // No capacity veto here: getUnbookableStartDates applies the slot engine.

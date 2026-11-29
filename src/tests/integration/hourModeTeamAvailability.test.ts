@@ -138,3 +138,54 @@ describeDb('hour-mode calendar capacity follows the slot engine', () => {
     expect(blocked.has('2026-11-11T23:00:00.000Z')).toBe(true);
   });
 });
+
+describeDb('hour-mode calendar ignores the day-mode short-schedule rule', () => {
+  const proId = new Types.ObjectId();
+  const projectId = new Types.ObjectId();
+  const SHORT_DAY = '2026-11-14'; // Saturday, working 09:00-11:00 only
+  const TZ = 'Europe/Brussels';
+  const week = () => ({
+    ...Object.fromEntries(['monday', 'tuesday', 'wednesday', 'thursday', 'friday']
+      .map((day) => [day, { available: true, startTime: '09:00', endTime: '17:00' }])),
+    saturday: { available: true, startTime: '09:00', endTime: '11:00' },
+  });
+
+  beforeAll(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-01T09:00:00Z'));
+    await mongoose.connect(testUri!, { dbName: `hour_short_${process.pid}_${Date.now().toString(36)}` });
+    await mongoose.connection.collection('users').insertOne({
+      _id: proId, role: 'professional', professionalStatus: 'approved', name: 'Short Pro',
+      email: 'pro@hour-short-test.example', password: 'x', phone: '+3222',
+      businessInfo: { timezone: TZ, country: 'BE' },
+      companyAvailability: week(), companyBlockedDates: [], companyBlockedRanges: [], blockedRanges: [],
+    });
+    await mongoose.connection.collection('projects').insertOne({
+      _id: projectId, title: 'Hour short schedule project with a long title', status: 'published',
+      professionalId: proId, timeMode: 'hours', executionDuration: { value: 1, unit: 'hours' },
+      resources: [proId.toString()], minResources: 1, minOverlapPercentage: 90, subprojects: [],
+    });
+  });
+  afterAll(async () => {
+    await mongoose.connection.dropDatabase();
+    await mongoose.disconnect();
+    vi.useRealTimers();
+  });
+
+  it('offers a day with a two-hour working schedule when a one-hour slot fits', async () => {
+    const slots = await getProjectAvailableSlotsForDate({ projectId: String(projectId), startDate: SHORT_DAY });
+    expect(slots?.slots.length).toBeGreaterThan(0);
+    const res: any = { status: vi.fn().mockReturnThis(), json: vi.fn() };
+    await getProjectTeamAvailability({
+      params: { id: String(projectId) },
+      query: { startDate: '2026-11-09T00:00:00Z', endDate: '2026-11-15T00:00:00Z' },
+      headers: {},
+    } as any, res);
+    const payload = res.json.mock.calls[0]?.[0];
+    expect(payload?.success).toBe(true);
+    const blocked = new Set((payload.blockedDates as string[]).map((iso) => new Date(iso).toISOString()));
+    // Local midnight of Saturday 14 Nov in Brussels; Sunday is non-working.
+    expect(blocked.has('2026-11-13T23:00:00.000Z')).toBe(false);
+    expect(blocked.has('2026-11-14T23:00:00.000Z')).toBe(true);
+  });
+});
