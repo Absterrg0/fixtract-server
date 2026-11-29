@@ -3,7 +3,7 @@ import Booking from '../models/booking';
 import CheckoutSession, { type ICheckoutSchedule, type ICheckoutSession } from '../models/checkoutSession';
 import { stripe } from '../services/stripe';
 import { releaseReferralReservation } from './referralDiscount';
-import { releaseRedemptionPointsSafely } from './pointsSystem';
+import { releaseRedemptionPoints } from './pointsSystem';
 
 /**
  * FT2-4B: helpers for wizard checkouts that are not paid yet. See
@@ -166,7 +166,9 @@ export const abandonCheckoutSession = async (checkout: ICheckoutSession): Promis
     if (intent && intent.status !== 'canceled') return 'in_flight';
   }
   await releaseReferralReservation(String(checkout._id), checkout.payment?.discount?.referralReservationToken);
-  await releaseRedemptionPointsSafely(checkout.payment?.discount?.pointsReservationKey, 'checkout abandoned');
+  // Throws on failure: the session must stay (and be retried by the sweep)
+  // until its points are back, it is the only record of the reservation.
+  await releaseRedemptionPoints(checkout.payment?.discount?.pointsReservationKey, 'checkout abandoned');
   const deleted = await CheckoutSession.deleteOne({
     _id: checkout._id,
     status: 'open',

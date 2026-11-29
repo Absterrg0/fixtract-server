@@ -303,6 +303,34 @@ describeDb('FT2-4B wizard checkout sessions (disposable Mongo)', () => {
     expect(await CalendarReservation.countDocuments({})).toBe(0);
   });
 
+  it('an expired checkout whose points could not be returned stays until the sweep returns them', async () => {
+    await mongoose.connection.collection('users').updateOne({ _id: customer }, { $set: { points: 50 } });
+    try {
+      mocks.intentRetrieve.mockImplementation(async (id: string) => ({ id, status: 'requires_payment_method' }));
+      const checkoutId = (await startCheckout()).body.checkout.id;
+      expect((await createPaymentIntent(checkoutId, String(customer), 50)).success).toBe(true);
+      const wallet = async () => (await mongoose.connection.collection('users').findOne({ _id: customer }))?.points;
+      expect(await wallet()).toBe(0);
+      vi.setSystemTime(new Date('2027-01-01T11:00:00Z'));
+      try {
+        vi.spyOn(mongoose, 'startSession').mockRejectedValueOnce(new Error('primary stepped down'));
+        const failed = await expireStaleCheckoutSessions();
+        expect(failed).toMatchObject({ checked: 1, abandoned: 0 });
+        expect(failed.errors).toHaveLength(1);
+        // Before: the session was deleted with the points still deducted.
+        expect(await CheckoutSession.exists({ _id: checkoutId })).toBeTruthy();
+        expect(await wallet()).toBe(0);
+        expect(await expireStaleCheckoutSessions()).toMatchObject({ checked: 1, abandoned: 1 });
+        expect(await CheckoutSession.exists({ _id: checkoutId })).toBeNull();
+        expect(await wallet()).toBe(50);
+      } finally {
+        vi.setSystemTime(new Date('2027-01-01T09:00:00Z'));
+      }
+    } finally {
+      await mongoose.connection.collection('users').updateOne({ _id: customer }, { $set: { points: 0 } });
+    }
+  });
+
   it('a failed then cancelled intent leaves nothing behind', async () => {
     const checkoutId = (await startCheckout()).body.checkout.id;
     const intent = await createPaymentIntent(checkoutId, String(customer));

@@ -10,9 +10,12 @@ export async function releaseUnpaidReferral(booking: {
   payment?: { status?: string; stripePaymentIntentId?: string; discount?: { referralReservationToken?: string; pointsReservationKey?: string } };
   milestonePayments?: ReadonlyArray<{ status?: string }>;
 }): Promise<void> {
-  if (booking.milestonePayments?.some(milestone => milestone.status === 'paid')) return;
+  // A paid milestone consumed the referral benefit; a later milestone's
+  // pending checkout must still be stopped and its reserved points returned.
+  const milestonePaid = Boolean(booking.milestonePayments?.some(milestone => milestone.status === 'paid'));
   if (booking.payment && !['pending', 'failed'].includes(booking.payment.status || '')) return;
   const intentId = booking.payment?.stripePaymentIntentId;
+  if (milestonePaid && !intentId) return;
   if (intentId) {
     const intent = await stripe.paymentIntents.retrieve(intentId);
     if (intent.status !== 'canceled') {
@@ -21,10 +24,12 @@ export async function releaseUnpaidReferral(booking: {
       if (cancelled.status !== 'canceled') return;
     }
   }
-  const token = intentId
-    ? booking.payment?.discount?.referralReservationToken
-    : await getReferralReservationToken(booking._id.toString());
-  await releaseReferralReservation(booking._id.toString(), token);
+  if (!milestonePaid) {
+    const token = intentId
+      ? booking.payment?.discount?.referralReservationToken
+      : await getReferralReservationToken(booking._id.toString());
+    await releaseReferralReservation(booking._id.toString(), token);
+  }
   // FT3 #12 round 3b: the unpaid checkout's reserved points go back too.
   await releaseRedemptionPoints(booking.payment?.discount?.pointsReservationKey, 'booking ended before payment');
 }

@@ -128,6 +128,7 @@ const createCode = (code: string, type: 'percentage' | 'fixed', value: number) =
 
 import PointTransaction from '../../models/pointTransaction';
 import { ensurePointTransactionIndexes } from '../../utils/ensurePointTransactionIndexes';
+import { ORPHANED_RESERVATION_AGE_MS, releaseOrphanedRedemptionReservations } from '../../utils/pointsReservationSweep';
 
 let customerId: Types.ObjectId;
 let professionalId: Types.ObjectId;
@@ -357,5 +358,65 @@ describeDb('FT3 #12 round 3b: points redeemed at checkout (disposable Mongo)', (
     expect(await walletOf()).toBe(50);
     const spent = await PointTransaction.find({ userId: customerId, type: 'spend', relatedBooking: booking._id }).lean();
     expect(spent.map((tx) => tx.amount)).toEqual([50, 50]);
+  });
+
+  // A write that fails after it reached the database may still have committed:
+  // the stored payment then carries the reservation and the discount. Its
+  // points must stay spent (they used to be returned, so the discount was free).
+  it('keeps the points when the booking write errors after committing', async () => {
+    await setWallet(100);
+    const booking = await seedBooking();
+    const realSave = Booking.prototype.save;
+    vi.spyOn(Booking.prototype, 'save').mockImplementationOnce(async function (this: any, ...args: any[]) {
+      await realSave.apply(this, args as any);
+      throw new Error('connection reset after the write');
+    });
+    const result = await createPaymentIntent(String(booking._id), String(customerId), 60);
+    vi.restoreAllMocks();
+    expect(result.success).toBe(false);
+    const stored = await storedDiscount(booking._id);
+    expect(stored?.pointsReservationKey).toBeTruthy();
+    expect(await walletOf()).toBe(40);
+    const reservation = await PointTransaction.findOne({ idempotencyKey: stored.pointsReservationKey }).lean();
+    expect(reservation?.metadata?.checkoutPending).toBeUndefined();
+  });
+
+  it('returns the points of a checkout that was never stored, also when the immediate release failed', async () => {
+    await setWallet(100);
+    const booking = await seedBooking();
+    // Stripe fails after the reservation; the release that follows cannot
+    // reach the database either.
+    stripeMocks.intentCreate.mockImplementationOnce(async () => {
+      vi.spyOn(mongoose, 'startSession').mockRejectedValueOnce(new Error('primary stepped down'));
+      throw new Error('stripe down');
+    });
+    const result = await createPaymentIntent(String(booking._id), String(customerId), 60);
+    vi.restoreAllMocks();
+    expect(result.success).toBe(false);
+    // Nothing stored the key; the release failed: the points are still out.
+    expect(await walletOf()).toBe(40);
+    const [reservation] = await PointTransaction.find({ userId: customerId, type: 'spend' }).lean();
+    expect(reservation?.metadata?.checkoutPending).toBe(true);
+
+    // Too recent for the sweep: the request may still be running.
+    expect((await releaseOrphanedRedemptionReservations(new Date())).checked).toBe(0);
+    const later = new Date(Date.now() + ORPHANED_RESERVATION_AGE_MS + 1000);
+    expect(await releaseOrphanedRedemptionReservations(later)).toMatchObject({ checked: 1, released: 1, bound: 0, errors: [] });
+    expect(await walletOf()).toBe(100);
+    // Once: a second sweep finds nothing.
+    expect((await releaseOrphanedRedemptionReservations(later)).checked).toBe(0);
+    expect(await walletOf()).toBe(100);
+  });
+
+  it('the sweep never returns the points of a stored checkout', async () => {
+    await setWallet(100);
+    const booking = await seedBooking();
+    expect((await createPaymentIntent(String(booking._id), String(customerId), 60)).success).toBe(true);
+    const key = (await storedDiscount(booking._id)).pointsReservationKey;
+    // As if marking it stored had failed.
+    await PointTransaction.updateOne({ idempotencyKey: key }, { $set: { 'metadata.checkoutPending': true } });
+    const later = new Date(Date.now() + ORPHANED_RESERVATION_AGE_MS + 1000);
+    expect(await releaseOrphanedRedemptionReservations(later)).toMatchObject({ checked: 1, released: 0, bound: 1 });
+    expect(await walletOf()).toBe(40);
   });
 });

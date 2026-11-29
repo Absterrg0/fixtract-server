@@ -35,7 +35,7 @@ import { buildMilestoneChargePlan } from '../../utils/milestoneCharges';
 import { canRetryTransfer, getTransferStatus, requireProfessionalPayout } from '../../utils/paymentSafety';
 import { resolveSupplierPayoutVatRate, supplierVatOn, type SupplierPayoutVatRate } from '../../utils/supplierPayoutVat';
 import { UserFacingError } from '../../utils/appErrors';
-import { pointsReservationKey as pointsReservationKey_, releaseRedemptionPointsSafely, reserveRedemptionPoints } from '../../utils/pointsSystem';
+import { markRedemptionReservationBound, pointsReservationKey as pointsReservationKey_, releaseRedemptionPointsSafely, reserveRedemptionPoints } from '../../utils/pointsSystem';
 import { bindReferralReservation, releaseReferralReservation, withReferralDiscount } from '../../utils/referralDiscount';
 import { calculateVAT } from '../../utils/vat';
 import { calculateVatFromPricingLines } from '../../utils/vatLineCalculation';
@@ -391,6 +391,23 @@ const isMilestoneCurrentlyPayable = (
  * Create Payment Intent when customer accepts quote
  * Called from booking respond endpoint
  */
+/** The points reservation key the stored booking or checkout payment carries. */
+const storedPointsReservationKey = async (isCheckout: boolean, bookingId: string): Promise<string | undefined> => {
+  const stored: any = isCheckout
+    ? await CheckoutSession.findById(bookingId).select('payment.discount.pointsReservationKey').lean()
+    : await Booking.findById(bookingId).select('payment.discount.pointsReservationKey').lean();
+  return stored?.payment?.discount?.pointsReservationKey || undefined;
+};
+
+const markReservationBoundSafely = async (reservationKey: string | undefined) => {
+  try {
+    await markRedemptionReservationBound(reservationKey);
+  } catch (error: any) {
+    // The sweep re-checks the stored record before releasing anything.
+    console.error(`Points: could not mark reservation ${reservationKey} as stored:`, error?.message || error);
+  }
+};
+
 export const createPaymentIntent = async (
   bookingId: string,
   userId: string,
@@ -404,6 +421,9 @@ export const createPaymentIntent = async (
   // attempt's payment record was persisted.
   let pointsReservationKey: string | undefined;
   let pointsReservationPersisted = false;
+  // Set once the payment record write is sent: a failure after it may have
+  // committed (the write's outcome is unknown) unless it reports no match.
+  let paymentWriteAttempted = false;
   // FT2-4B: an unpaid wizard checkout has no Booking yet; it is priced and
   // charged from its checkout session under the same id.
   let isCheckout = false;
@@ -778,6 +798,7 @@ export const createPaymentIntent = async (
           bookingId: booking._id,
           bookingNumber: booking.bookingNumber,
           reservationKey: key,
+          pendingCheckout: true,
         });
         pointsReservationKey = key;
       } catch (reserveError: any) {
@@ -902,6 +923,7 @@ export const createPaymentIntent = async (
       },
     };
 
+    paymentWriteAttempted = true;
     if (isCheckout) {
       // The Payment row is written when the paid checkout is promoted.
       const persisted = await persistCheckoutPayment(
@@ -916,6 +938,7 @@ export const createPaymentIntent = async (
         throw lost;
       }
       pointsReservationPersisted = true;
+      await markReservationBoundSafely(pointsReservationKey);
     } else {
       booking.payment = paymentRecord;
       if (!hasUnpaidMilestones || ['quote_accepted', 'payment_pending'].includes(booking.status)) {
@@ -924,6 +947,7 @@ export const createPaymentIntent = async (
       booking.$where = expectedWrite;
       await booking.save();
       pointsReservationPersisted = true;
+      await markReservationBoundSafely(pointsReservationKey);
 
       // FT3 #12 round 3b: the points were reserved (deducted) above; an
       // abandoned, cancelled or replaced checkout returns them.
@@ -946,7 +970,23 @@ export const createPaymentIntent = async (
 
   } catch (error: any) {
     if (pointsReservationKey && !pointsReservationPersisted) {
-      await releaseRedemptionPointsSafely(pointsReservationKey, 'checkout not created');
+      // DocumentNotFoundError is a definite non-commit (the fenced write
+      // matched nothing). Any other error after the write was sent may have
+      // committed it: keep the points while the stored record carries this
+      // reservation. A release that fails, or an unknown outcome, leaves the
+      // reservation flagged for releaseOrphanedRedemptionReservations.
+      const definitelyNotStored = !paymentWriteAttempted || error?.name === 'DocumentNotFoundError';
+      const stored = definitelyNotStored
+        ? false
+        : await storedPointsReservationKey(isCheckout, bookingId).then(
+          (key) => key === pointsReservationKey,
+          () => undefined,
+        );
+      if (stored === false) {
+        await releaseRedemptionPointsSafely(pointsReservationKey, 'checkout not created');
+      } else if (stored === true) {
+        await markReservationBoundSafely(pointsReservationKey);
+      }
     }
     if (error?.name === 'DocumentNotFoundError' && createdIntentId) {
       try {

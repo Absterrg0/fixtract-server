@@ -333,6 +333,14 @@ export const reserveRedemptionPoints = async (params: {
   bookingId: mongoose.Types.ObjectId | string;
   bookingNumber?: string;
   reservationKey: string;
+  /**
+   * The reservation is made before its checkout's payment record exists. It
+   * stays flagged until that record is persisted (markRedemptionReservationBound),
+   * so a reservation whose checkout never stored it can be found and returned
+   * later (releaseOrphanedRedemptionReservations) even when the immediate
+   * release failed.
+   */
+  pendingCheckout?: boolean;
 }): Promise<{ reserved: number; newBalance: number }> => {
   const points = Math.floor(Number(params.points) || 0);
   if (points <= 0) return { reserved: 0, newBalance: 0 };
@@ -372,7 +380,7 @@ export const reserveRedemptionPoints = async (params: {
         description: `Points redeemed for booking #${params.bookingNumber || String(params.bookingId)}`,
         relatedBooking: params.bookingId,
         idempotencyKey: params.reservationKey,
-        metadata: { reservation: true },
+        metadata: { reservation: true, ...(params.pendingCheckout ? { checkoutPending: true } : {}) },
       }], { session });
       result = { reserved: points, newBalance: balanceAfter };
     });
@@ -429,6 +437,15 @@ export const releaseRedemptionPoints = async (
   } finally {
     await session.endSession();
   }
+};
+
+/** The reservation's checkout stored its key: it is no longer an orphan candidate. */
+export const markRedemptionReservationBound = async (reservationKey: string | undefined | null): Promise<void> => {
+  if (!reservationKey) return;
+  await PointTransaction.updateOne(
+    { idempotencyKey: reservationKey, type: 'spend', 'metadata.checkoutPending': true },
+    { $unset: { 'metadata.checkoutPending': '' } },
+  );
 };
 
 /** Release without failing the caller's flow (logged for a later retry). */
