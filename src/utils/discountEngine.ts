@@ -10,7 +10,7 @@ import PointsConfig from '../models/pointsConfig';
 import User from '../models/user';
 import DiscountCode from '../models/discountCode';
 import DiscountCodeUsage from '../models/discountCodeUsage';
-import { getCurrentTier } from './loyaltySystem';
+import { getCurrentTier, preferredCustomerLevelName } from './loyaltySystem';
 import mongoose from 'mongoose';
 export { calculateDiscountedPayouts } from './discountAccounting';
 
@@ -170,7 +170,7 @@ export const calculateAutoDiscount = async (
 
     if (activeTiers.length > 0) {
       const customer = await User.findById(customerId).select('manualCustomerLevelOverride loyaltyLevel');
-      const preferredTierName = customer?.manualCustomerLevelOverride || customer?.loyaltyLevel;
+      const preferredTierName = preferredCustomerLevelName(customer);
       const preferredTier = preferredTierName
         ? activeTiers.find(t => t.name === preferredTierName)
         : undefined;

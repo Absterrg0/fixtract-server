@@ -237,8 +237,9 @@ describeDb('per-payment savings ledger (disposable Mongo)', () => {
   });
 
   // FT3 #12: customers redeem wallet points at checkout. The discount is
-  // fixed on the intent; the points leave the wallet once, on success.
-  it('redeems customer points at checkout and deducts them once when the payment succeeds', async () => {
+  // fixed on the intent; round 3b: the points leave the wallet once, when the
+  // checkout's intent is created (reserved), never again on success.
+  it('redeems customer points at checkout and deducts them exactly once', async () => {
     await User.updateOne({ _id: customerId }, { $set: { points: 30, pointsExpiry: new Date(Date.now() + 90 * DAY_MS) } });
     try {
       const booking = await seedMilestoneBooking();
@@ -251,8 +252,8 @@ describeDb('per-payment savings ledger (disposable Mongo)', () => {
       const charged = stripeMocks.intentCreate.mock.calls.at(-1)![0].amount;
       const withoutPoints = Math.round(((stored as any).payment.discount.originalAmount) * 121);
       expect(charged).toBeLessThan(withoutPoints);
-      // Nothing leaves the wallet before the payment succeeds.
-      expect((await User.findById(customerId).lean())?.points).toBe(30);
+      // Reserved with the checkout, so no other checkout can spend them.
+      expect((await User.findById(customerId).lean())?.points).toBe(10);
       const event = succeededEvent(bookingId, intent.paymentIntentId!);
       expect((await deliverEvent(event)).statusCode).toBe(200);
       expect((await User.findById(customerId).lean())?.points).toBe(10);

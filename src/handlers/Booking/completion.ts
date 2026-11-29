@@ -24,6 +24,8 @@ import { processReferralCompletion } from '../../utils/referralSystem';
 import { updateProfessionalLevel } from '../../utils/professionalLevelSystem';
 import { updateUserLoyalty } from '../../utils/loyaltySystem';
 import Payment from '../../models/payment';
+import { paymentRowFilter } from '../../utils/paymentRowFilter';
+import { resolveSupplierPayoutVatRate, supplierVatOn } from '../../utils/supplierPayoutVat';
 import {
   awardBookingCompletionPoints,
   ensureWarrantyCoverageSnapshot,
@@ -411,6 +413,29 @@ export class ExtraCostPaymentError extends Error {
 }
 
 /**
+ * Supplier VAT on an extra-cost payout. When the booking payout (with its
+ * VAT) was already transferred, the extra cost takes the remainder of one VAT
+ * rounding over the whole self-bill, so the transfers add up to its total.
+ * Capped at the platform fee: the destination charge cannot pay out more.
+ */
+export const resolveExtraCostSupplierVat = async (booking: any, extraCostTotal: number, platformFeeAmount: number): Promise<number> => {
+  if (!(extraCostTotal > 0)) return 0;
+  try {
+    const supplierVat = await resolveSupplierPayoutVatRate(booking._id);
+    if (supplierVat.reverseCharge || !(supplierVat.rate > 0)) return 0;
+    const transferredGross = Number(booking.payment?.payoutTransferredGross);
+    const transferredVat = Number(booking.payment?.payoutTransferredVat);
+    const vat = Number.isFinite(transferredGross) && Number.isFinite(transferredVat) && transferredGross > 0
+      ? roundToTwo(supplierVatOn(roundToTwo(transferredGross - transferredVat + extraCostTotal), supplierVat) - transferredVat)
+      : supplierVatOn(extraCostTotal, supplierVat);
+    return Math.max(0, Math.min(vat, roundToTwo(Math.max(0, platformFeeAmount))));
+  } catch (error: any) {
+    console.error(`[EXTRA COST] Supplier VAT could not be resolved for booking ${booking?._id}:`, error?.message || error);
+    return 0;
+  }
+};
+
+/**
  * Creates (or reuses) the extra-cost PaymentIntent for a booking and persists
  * the customer charge (net, VAT, loyalty discount) on the booking and payment
  * rows. Expects `customer`, `professional` and `project` populated.
@@ -477,7 +502,12 @@ export const prepareExtraCostPaymentIntent = async (booking: any) => {
       booking.payment?.reverseCharge,
       (booking as any).extraCosts,
     );
-  const applicationFeeAmount = convertToStripeAmount(Math.max(0, platformFeeAmount), currency);
+  // 13B round 3b: the professional receives the extra cost with their VAT,
+  // like the booking payout (see captureAndTransferPayment); the platform keeps
+  // the commission and the customer VAT minus that supplier VAT.
+  const supplierExtraVat = await resolveExtraCostSupplierVat(booking, extraCostTotal, platformFeeAmount);
+  const retainedPlatformFee = roundToTwo(Math.max(0, platformFeeAmount - supplierExtraVat));
+  const applicationFeeAmount = convertToStripeAmount(retainedPlatformFee, currency);
 
   const paymentIntent = await stripe.paymentIntents.create({
     amount: convertToStripeAmount(customerChargeAmount, currency),
@@ -513,7 +543,8 @@ export const prepareExtraCostPaymentIntent = async (booking: any) => {
   booking.set('payment.extraCostAmount', customerChargeAmount);
   booking.set('payment.extraCostCustomerNetAmount', customerNetChargeAmount);
   booking.set('payment.extraCostVatAmount', vatAmount);
-  booking.set('payment.extraCostPlatformFee', platformFeeAmount);
+  booking.set('payment.extraCostPlatformFee', retainedPlatformFee);
+  booking.set('payment.extraCostProfessionalPayoutVat', supplierExtraVat);
   booking.set('payment.extraCostNetAmount', extraCostTotal);
   booking.set('payment.extraCostCustomerDiscount', cappedLoyalty);
   // Persist the terms actually applied so a reused PaymentIntent keeps
@@ -531,13 +562,13 @@ export const prepareExtraCostPaymentIntent = async (booking: any) => {
   try {
     await withAnonymizationWriteFence([professional._id], async (session) => {
       await Payment.findOneAndUpdate(
-      { booking: booking._id },
+      paymentRowFilter(booking),
       {
         $set: {
           extraCostAmount: customerChargeAmount,
           extraCostCustomerNetAmount: customerNetChargeAmount,
           extraCostVatAmount: vatAmount,
-          extraCostPlatformFee: platformFeeAmount,
+          extraCostPlatformFee: retainedPlatformFee,
           extraCostNetAmount: extraCostTotal,
           extraCostCustomerDiscount: cappedLoyalty,
           extraCostLoyaltyTier: loyalty.tier,

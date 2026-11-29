@@ -18,7 +18,7 @@ import { computeGrossBookingAmount } from '../../utils/payment';
 import { processReferralCompletion } from '../../utils/referralSystem';
 import { updateProfessionalLevel } from '../../utils/professionalLevelSystem';
 import { updateUserLoyalty } from '../../utils/loyaltySystem';
-import { addPoints } from '../../utils/pointsSystem';
+import { addPoints, releaseRedemptionPointsSafely } from '../../utils/pointsSystem';
 import PointsConfig from '../../models/pointsConfig';
 import PointTransaction from '../../models/pointTransaction';
 import {
@@ -1346,6 +1346,7 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
     }
 
     const oldIntentId = booking.payment?.stripePaymentIntentId;
+    const oldPointsReservationKey = (booking.payment as any)?.discount?.pointsReservationKey as string | undefined;
     const oldReservationToken = oldIntentId
       ? booking.payment?.discount?.referralReservationToken
       : await getReferralReservationToken(String(booking._id));
@@ -1376,6 +1377,7 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
     });
 
     await releaseReferralReservation(String(booking._id), oldReservationToken);
+    await releaseRedemptionPointsSafely(oldPointsReservationKey, 'checkout cancelled by a schedule change');
 
     try {
       const professional = booking.professional as any;

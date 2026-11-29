@@ -17,10 +17,11 @@
  *
  * Settled payments:
  * - Milestone bookings: each milestone marked `paid` is one settled payment.
- * - Other bookings: the booking payment once `payment.status === 'completed'`.
+ * - Other bookings: the booking payment once its intent succeeded
+ *   (`authorized`, captured at checkout) or `completed`.
  *
  * Hard rules:
- * - Pending, authorized (non-milestone), failed payments are excluded.
+ * - Pending and failed payments are excluded.
  * - Bookings whose current payment is `partially_refunded` or `disputed`, or
  *   whose booking is under an unresolved dispute, are excluded from totals
  *   AND surfaced as uncertain: no per-payment refund allocation exists.
@@ -112,7 +113,6 @@ export interface RecordedSavingsSummary {
   unrecordedPaymentCount: number;
 }
 
-const SETTLED_PAYMENT_STATUS = 'completed';
 const EXCLUDED_UNCERTAIN_STATUSES = new Set(['partially_refunded', 'disputed']);
 const REFUNDED_PAYMENT_STATUS = 'refunded';
 /** Statuses under which the current payment's own intent has succeeded. */
@@ -230,7 +230,11 @@ const settledPaymentsOf = (booking: SavingsBookingInput): SettledPayment[] => {
       resolved.get(index) ?? { currency: fallbackCurrency, snapshot: null });
   }
 
-  if (status !== SETTLED_PAYMENT_STATUS) return [];
+  // FT3 #12 round 3b: a checkout is paid (captured immediately) once its
+  // intent succeeded ('authorized'); waiting for the payout at completion
+  // ('completed') kept redeemed points out of the totals for the whole
+  // execution period.
+  if (typeof status !== 'string' || !SUCCEEDED_PAYMENT_STATUSES.has(status)) return [];
   const entry = currentIntent
     ? entries.find((candidate) => toIntentId(candidate.paymentIntentId) === currentIntent)
     : undefined;

@@ -18,6 +18,8 @@ import {
   calculateSupplierInvoiceNet,
   getCustomerExtraCostNet,
   resolveExtraCostScale,
+  resolveCustomerExtraCostScale,
+  apportionCents,
   scaledSupplierRepeatBuyerDiscount,
   supplierRepeatBuyerDiscount,
 } from "../utils/invoiceAccounting";
@@ -30,6 +32,7 @@ import { invoiceSettledServiceLines } from "../utils/invoiceSettlements";
 import { normalizeInvoiceBasis } from "../utils/milestoneInvoice";
 import { quoteAmountIncludesSelectedExtras } from "../utils/payment";
 import { getExtraCostQuantity, reconcileUnitPrice } from "../utils/invoiceLineQuantity";
+import { resolveInvoiceCommissionPercent } from "../utils/invoiceCommission";
 import { commissionedExtraCostAmount, customerUnitPrice } from "../utils/customerPricing";
 import { getInvoicePayment } from "../utils/invoiceSettlement";
 import ServiceConfiguration from "../models/serviceConfiguration";
@@ -817,7 +820,8 @@ export async function generateBookingInvoice(
   // the full amount of all milestones + options (the stored payment fields
   // only carry the last charged milestone), and a partial refund reduces the
   // service base the lines scale to.
-  const commissionPercent = Number(currentQuote?.customerTotals?.commissionPercent ?? (booking as any).__commissionPercent) || 0;
+  // FT3-25a: direct checkouts carry no quote totals (see invoiceCommission).
+  const commissionPercent = resolveInvoiceCommissionPercent(booking, (settings as any)?.commissionPercent);
   const basis = normalizeInvoiceBasis(booking, commissionPercent);
   const checkoutQuantity = booking.checkoutSnapshot?.pricingType === "unit"
     ? Number(booking.checkoutSnapshot.quantity)
@@ -924,14 +928,18 @@ export async function generateBookingInvoice(
   const resolvedExtraCostScale = manualLines?.length
     ? 1
     : resolveExtraCostScale(booking.extraCosts, booking.extraCostTotal);
+  // The stored customer charge may already be for the resolved amount (13A).
+  const customerExtraCostScale = manualLines?.length
+    ? 1
+    : resolveCustomerExtraCostScale(booking.payment, booking.extraCosts, booking.extraCostTotal);
   const customerExtraCostNet = roundInvoiceMoney(
-    getCustomerExtraCostNet(booking.payment, rawExtraCostTotal) * resolvedExtraCostScale,
+    getCustomerExtraCostNet(booking.payment, rawExtraCostTotal) * customerExtraCostScale,
   );
   // Display extra costs at their price before the customer's loyalty discount;
   // the loyalty discount line carries that reduction so the total still
   // reconciles with the amount actually charged.
   const extraCostLoyaltyDiscount = roundInvoiceMoney(
-    Math.max(0, Number(booking.payment.extraCostCustomerDiscount) || 0) * resolvedExtraCostScale,
+    Math.max(0, Number(booking.payment.extraCostCustomerDiscount) || 0) * customerExtraCostScale,
   );
   const extraCostDisplayNet = roundInvoiceMoney(
     customerExtraCostNet + (customerExtraCostNet < 0 ? -extraCostLoyaltyDiscount : extraCostLoyaltyDiscount),
@@ -943,6 +951,12 @@ export async function generateBookingInvoice(
   const perLineExtraCosts = (booking.extraCosts || []).map((cost) => commissionedExtraCostAmount(cost as any, commissionPercent));
   const extraCostsChargedPerLine = !manualLines?.length && perLineExtraCosts.length > 0
     && Math.abs(roundInvoiceMoney(perLineExtraCosts.reduce((sum, amount) => sum + amount, 0)) - extraCostDisplayNet) < 0.005;
+  // Proportional lines are split in whole cents so they add up exactly to
+  // the customer extra-cost amount (13A round 3b).
+  const proportionalExtraCostAmounts = apportionCents(
+    extraCostDisplayNet,
+    (booking.extraCosts || []).map((cost) => Number(cost.amount) || 0),
+  );
   const extraCostLines = manualLines?.length ? [] : (booking.extraCosts || []).map((cost, index) => {
     const costUnit = tryNormalizeInvoiceUnit((cost as any).unit) || checkoutUnit;
     const unitDetail =
@@ -956,7 +970,9 @@ export async function generateBookingInvoice(
     const quantity = getExtraCostQuantity(cost);
     const line = {
       description: `Extra cost: ${cost.name}${unitDetail}${cost.justification ? ` - ${cost.justification}` : ""}`,
-      amount: (extraCostsChargedPerLine ? perLineExtraCosts[index] : cost.amount * extraCostScale) * sign,
+      amount: (extraCostsChargedPerLine
+        ? perLineExtraCosts[index]
+        : rawExtraCostTotal > 0 ? proportionalExtraCostAmounts[index] : cost.amount * extraCostScale) * sign,
       vatRate: reverseCharge ? 0 : booking.payment.vatRate ?? 0,
       quantity,
       unitPrice: Number.isFinite(Number(cost.unitPrice))
@@ -976,7 +992,7 @@ export async function generateBookingInvoice(
   const extraCostVatRate = reverseCharge ? 0 : booking.payment.vatRate ?? 0;
   const extraCostVat = roundInvoiceMoney(extraCostNet * extraCostVatRate / 100);
   const extraCostGross = booking.payment.extraCostAmount != null
-    ? roundInvoiceMoney(Number(booking.payment.extraCostAmount) * resolvedExtraCostScale) * sign
+    ? roundInvoiceMoney(Number(booking.payment.extraCostAmount) * customerExtraCostScale) * sign
     : extraCostNet + extraCostVat;
   // Milestone discounts are summed from their individual settled snapshots;
   // every other booking renders the stored discount as-is.

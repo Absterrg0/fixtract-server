@@ -309,3 +309,136 @@ export const getPointsBalance = async (
     minRedemptionPoints: Math.max(1, Number(config.minRedemptionPoints) || 1),
   };
 };
+
+/**
+ * FT3 #12 round 3b: wallet points used at checkout leave the wallet when the
+ * checkout's PaymentIntent is created, atomically and only while the balance
+ * covers them. They were deducted only when the payment-succeeded webhook
+ * arrived, and an insufficient balance there was logged and skipped: two
+ * checkouts redeeming 100 of 135 points were both charged at the discounted
+ * price and the wallet never went down. A reservation is keyed, so a retried
+ * checkout never deducts twice, and its release (abandoned, cancelled or
+ * superseded checkout) returns the points exactly once.
+ */
+export const pointsReservationKey = (bookingId: unknown, nonce: string = new mongoose.Types.ObjectId().toString()) =>
+  `redeem:${String(bookingId)}:${nonce}`;
+
+const releaseKeyOf = (reservationKey: string) => `${reservationKey}:release`;
+
+const isDuplicateKey = (error: any) => error?.code === 11000;
+
+export const reserveRedemptionPoints = async (params: {
+  userId: mongoose.Types.ObjectId | string;
+  points: number;
+  bookingId: mongoose.Types.ObjectId | string;
+  bookingNumber?: string;
+  reservationKey: string;
+}): Promise<{ reserved: number; newBalance: number }> => {
+  const points = Math.floor(Number(params.points) || 0);
+  if (points <= 0) return { reserved: 0, newBalance: 0 };
+  const session = await mongoose.startSession();
+  try {
+    let result: { reserved: number; newBalance: number } = { reserved: 0, newBalance: 0 };
+    await session.withTransaction(async () => {
+      const existing = await PointTransaction.findOne({ idempotencyKey: params.reservationKey }).session(session);
+      if (existing) {
+        result = { reserved: existing.amount, newBalance: existing.balanceAfter };
+        return;
+      }
+      const prevUser = await User.findOneAndUpdate(
+        { _id: params.userId, points: { $gte: points }, role: { $ne: 'employee' } },
+        { $inc: { points: -points } },
+        { returnDocument: 'before' as const, session },
+      );
+      if (!prevUser) {
+        const exists = await User.findById(params.userId).select('_id role points').session(session);
+        if (!exists) throw new UserFacingError(404, 'User not found', 'NOT_FOUND');
+        if (exists.role === 'employee') throw new UserFacingError(400, 'Employees cannot earn or spend points', 'VALIDATION');
+        throw new UserFacingError(
+          409,
+          `Insufficient points: you have ${exists.points || 0} points, this checkout uses ${points}.`,
+          'CONFLICT',
+        );
+      }
+      const balanceBefore = prevUser.points || 0;
+      const balanceAfter = balanceBefore - points;
+      await PointTransaction.create([{
+        userId: params.userId,
+        type: 'spend' as const,
+        source: 'redemption' as const,
+        amount: points,
+        balanceBefore,
+        balanceAfter,
+        description: `Points redeemed for booking #${params.bookingNumber || String(params.bookingId)}`,
+        relatedBooking: params.bookingId,
+        idempotencyKey: params.reservationKey,
+        metadata: { reservation: true },
+      }], { session });
+      result = { reserved: points, newBalance: balanceAfter };
+    });
+    return result;
+  } finally {
+    await session.endSession();
+  }
+};
+
+/**
+ * Return the points of a checkout that will not be paid. Idempotent per
+ * reservation; a missing reservation (nothing was deducted) is a no-op.
+ */
+export const releaseRedemptionPoints = async (
+  reservationKey: string | undefined | null,
+  reason: string = 'Checkout not paid',
+): Promise<number> => {
+  if (!reservationKey) return 0;
+  const session = await mongoose.startSession();
+  try {
+    let released = 0;
+    await session.withTransaction(async () => {
+      released = 0;
+      const reservation = await PointTransaction.findOne({ idempotencyKey: reservationKey, type: 'spend' }).session(session);
+      if (!reservation) return;
+      const alreadyReleased = await PointTransaction.findOne({ idempotencyKey: releaseKeyOf(reservationKey) }).session(session);
+      if (alreadyReleased) return;
+      const prevUser = await User.findOneAndUpdate(
+        { _id: reservation.userId },
+        { $inc: { points: reservation.amount } },
+        { returnDocument: 'before' as const, session },
+      );
+      if (!prevUser) return;
+      const balanceBefore = prevUser.points || 0;
+      await PointTransaction.create([{
+        userId: reservation.userId,
+        type: 'earn' as const,
+        source: 'redemption' as const,
+        amount: reservation.amount,
+        balanceBefore,
+        balanceAfter: balanceBefore + reservation.amount,
+        description: `Points returned: ${reason}`,
+        relatedBooking: reservation.relatedBooking,
+        idempotencyKey: releaseKeyOf(reservationKey),
+        metadata: { releaseOf: reservationKey },
+      }], { session });
+      released = reservation.amount;
+    });
+    if (released > 0) console.log(`Points: returned ${released} reserved points (${reservationKey}): ${reason}`);
+    return released;
+  } catch (error) {
+    if (isDuplicateKey(error)) return 0;
+    throw error;
+  } finally {
+    await session.endSession();
+  }
+};
+
+/** Release without failing the caller's flow (logged for a later retry). */
+export const releaseRedemptionPointsSafely = async (
+  reservationKey: string | undefined | null,
+  reason: string,
+): Promise<void> => {
+  try {
+    await releaseRedemptionPoints(reservationKey, reason);
+  } catch (error: any) {
+    console.error(`Points: release of ${reservationKey} failed:`, error?.message || error);
+  }
+};

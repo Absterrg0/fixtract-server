@@ -14,6 +14,7 @@ import { abandonCheckoutSession } from '../../utils/checkoutSession';
 import { promoteCheckoutSession } from './checkoutPromotion';
 import { upsertPaymentRow } from './payment';
 import Payment from '../../models/payment';
+import { paymentRowFilter } from '../../utils/paymentRowFilter';
 import User from '../../models/user';
 import StripeEvent from '../../models/stripeEvent';
 import DiscountCode from '../../models/discountCode';
@@ -21,7 +22,7 @@ import DiscountCodeUsage from '../../models/discountCodeUsage';
 import { recordPaymentDiscountSnapshot } from '../../utils/paymentDiscountLedger';
 import { convertFromStripeAmount } from '../../utils/payment';
 import { mapStripeAccountStatus } from '../../utils/stripeAccountStatus';
-import { deductPoints } from '../../utils/pointsSystem';
+import { deductPoints, releaseRedemptionPointsSafely } from '../../utils/pointsSystem';
 import { UserFacingError } from '../../utils/appErrors';
 import { notify } from '../../utils/notifications/notify';
 import { paymentConfirmationAmount } from '../../utils/paymentConfirmationAmount';
@@ -421,7 +422,9 @@ async function applyPaidCheckoutBenefits(bookingId: string, intentId: string, no
   }
 
   const pointsRedeemed = booking.payment.discount?.pointsRedeemed;
-  if (pointsRedeemed > 0 && booking.customer) {
+  // FT3 #12 round 3b: points reserved at checkout already left the wallet;
+  // only legacy intents (created before reservations) are deducted here.
+  if (pointsRedeemed > 0 && booking.customer && !booking.payment.discount?.pointsReservationKey) {
     await settleBenefitEffect(booking._id, intentId, 'pointsAppliedIntentId', 'points', async (session) => {
       await deductPoints(
         booking.customer,
@@ -922,7 +925,10 @@ async function handlePaymentIntentCanceled(paymentIntent: Stripe.PaymentIntent) 
       'payment.stripePaymentIntentId': paymentIntent.id,
       'payment.status': { $in: ['pending', 'failed'] },
     }, { $set: { 'payment.status': 'failed', 'payment.canceledAt': new Date() } });
-    if (updated.modifiedCount) await releaseReferralReservation(bookingId, booking.payment.discount?.referralReservationToken);
+    if (updated.modifiedCount) {
+      await releaseReferralReservation(bookingId, booking.payment.discount?.referralReservationToken);
+      await releaseRedemptionPointsSafely((booking.payment.discount as any)?.pointsReservationKey, 'payment cancelled');
+    }
     return;
   }
 
@@ -942,7 +948,7 @@ async function handlePaymentIntentCanceled(paymentIntent: Stripe.PaymentIntent) 
     await booking.save();
 
     await Payment.findOneAndUpdate(
-      { booking: booking._id },
+      paymentRowFilter(booking),
       { status: 'refunded', refundedAt: now, canceledAt: now }
     );
 
@@ -965,7 +971,7 @@ async function handleChargeCaptured(charge: Stripe.Charge) {
     await booking.save();
 
     await Payment.findOneAndUpdate(
-      { booking: booking._id },
+      paymentRowFilter(booking),
       { capturedAt: booking.payment.capturedAt }
     );
 
@@ -1235,10 +1241,10 @@ async function handleDisputeCreated(dispute: Stripe.Dispute) {
   booking.payment.refundNotes = `Dispute ${dispute.id} opened. Amount pending: ${disputeAmount} ${String(dispute.currency).toUpperCase()}. Status: ${dispute.status}`;
   await booking.save();
 
-  const existingPayment = await Payment.findOne({ booking: booking._id }).select("_id");
+  const existingPayment = await Payment.findOne(paymentRowFilter(booking)).select("_id");
   if (existingPayment) {
     await Payment.findOneAndUpdate(
-      { booking: booking._id },
+      paymentRowFilter(booking),
       {
         $set: {
           status: 'disputed',
@@ -1282,7 +1288,7 @@ async function handleDisputeClosed(dispute: Stripe.Dispute) {
     await booking.save();
 
     await Payment.findOneAndUpdate(
-      { booking: booking._id },
+      paymentRowFilter(booking),
       { status: 'completed' }
     );
 
@@ -1310,10 +1316,10 @@ async function handleDisputeClosed(dispute: Stripe.Dispute) {
     }
     await booking.save();
 
-    const existingPayment = await Payment.findOne({ booking: booking._id }).select("_id");
+    const existingPayment = await Payment.findOne(paymentRowFilter(booking)).select("_id");
     if (existingPayment) {
       await Payment.findOneAndUpdate(
-        { booking: booking._id },
+        paymentRowFilter(booking),
         {
           $set: {
             status: 'refunded',
@@ -1363,6 +1369,19 @@ async function handleTransferCreated(transfer: Stripe.Transfer) {
       });
   if (!booking || !booking.payment) return;
 
+  // 19D round 3b: an earlier milestone's own payout. It is recorded on that
+  // milestone when created; it must never stand in for the booking payout.
+  if (transfer.metadata?.type === 'milestone_payout') {
+    const index = Number(transfer.metadata.milestoneIndex);
+    if (Number.isInteger(index) && booking.milestonePayments?.[index] && !booking.milestonePayments[index].payoutTransferId) {
+      await Booking.updateOne(
+        { _id: booking._id, [`milestonePayments.${index}.payoutTransferId`]: { $exists: false } },
+        { $set: { [`milestonePayments.${index}.payoutTransferId`]: transfer.id, [`milestonePayments.${index}.payoutTransferredAt`]: new Date() } },
+      );
+    }
+    return;
+  }
+
   const isExtraCostTransfer = Boolean(
     booking.payment.extraCostTransferId === transfer.id ||
     (booking.payment.extraCostStripeChargeId && sourceTransaction === booking.payment.extraCostStripeChargeId),
@@ -1374,7 +1393,7 @@ async function handleTransferCreated(transfer: Stripe.Transfer) {
     booking.payment.extraCostTransferAttemptedAt = new Date();
     await booking.save();
     await Payment.findOneAndUpdate(
-      { booking: booking._id },
+      paymentRowFilter(booking),
       { $set: {
         extraCostTransferId: transfer.id,
         extraCostTransferStatus: 'succeeded',
@@ -1392,7 +1411,7 @@ async function handleTransferCreated(transfer: Stripe.Transfer) {
   await booking.save();
 
   await Payment.findOneAndUpdate(
-    { booking: booking._id },
+    paymentRowFilter(booking),
     {
       $set: {
         stripeTransferId: transfer.id,
@@ -1423,6 +1442,12 @@ async function handleTransferReversed(transfer: Stripe.Transfer, failureKind: 'r
       });
   if (!booking || !booking.payment) return;
 
+  // A milestone payout reversal never marks the booking payout failed.
+  if (transfer.metadata?.type === 'milestone_payout') {
+    console.error(`Milestone payout transfer ${transfer.id} ${failureKind} for booking ${booking._id} (milestone ${transfer.metadata.milestoneIndex})`);
+    return;
+  }
+
   const isExtraCostTransfer = Boolean(
     booking.payment.extraCostTransferId === transfer.id ||
     (booking.payment.extraCostStripeChargeId && sourceTransaction === booking.payment.extraCostStripeChargeId),
@@ -1433,7 +1458,7 @@ async function handleTransferReversed(transfer: Stripe.Transfer, failureKind: 'r
     booking.payment.extraCostTransferAttemptedAt = new Date();
     await booking.save();
     await Payment.findOneAndUpdate(
-      { booking: booking._id },
+      paymentRowFilter(booking),
       { $set: {
         extraCostTransferStatus: 'failed',
         extraCostTransferFailureReason: `Stripe extra-cost transfer ${transfer.id} ${failureKind}`,
@@ -1465,7 +1490,7 @@ async function handleTransferReversed(transfer: Stripe.Transfer, failureKind: 'r
   booking.payment.transferIdempotencyKey = undefined;
   await booking.save();
   await Payment.findOneAndUpdate(
-    { booking: booking._id },
+    paymentRowFilter(booking),
     {
       $set: {
         transferStatus: 'failed',

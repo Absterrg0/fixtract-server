@@ -1,6 +1,6 @@
 import PlatformSettings from '../models/platformSettings';
 import LoyaltyConfig from '../models/loyaltyConfig';
-import { getCurrentTier } from './loyaltySystem';
+import { getCurrentTier, preferredCustomerLevelName } from './loyaltySystem';
 import { calculateExtraCostBreakdown } from './extraCostAccounting';
 import { commissionedExtraCostTotal } from './customerPricing';
 
@@ -32,7 +32,7 @@ const computeCustomerLoyaltyDiscount = async (customer: any, commissionInclusive
     if (commissionInclusiveAmount < minBookingAmount) return { tier: 'Bronze', percentage: 0, amount: 0 };
     const activeTiers = (config.tiers || []).filter((t: any) => t.isActive);
     if (activeTiers.length === 0) return { tier: 'Bronze', percentage: 0, amount: 0 };
-    const preferredName = customer?.manualCustomerLevelOverride || customer?.loyaltyLevel;
+    const preferredName = preferredCustomerLevelName(customer);
     const preferred = preferredName ? activeTiers.find((t: any) => t.name === preferredName) : undefined;
     const tier = preferred || getCurrentTier(activeTiers, customer?.totalSpent || 0);
     const percentage = tier.discountPercentage || 0;
