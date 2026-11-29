@@ -1238,9 +1238,20 @@ export const confirmPayment = async (req: Request, res: Response) => {
       }
       const refreshed = await Booking.findById(booking._id);
       if (refreshed) {
-        booking.payment = refreshed.payment;
         booking.status = refreshed.status;
         booking.milestonePayments = refreshed.milestonePayments;
+        // The customer may already have started the next milestone's checkout:
+        // everything below stays scoped to the intent confirmed here.
+        if (refreshed.payment?.stripePaymentIntentId === paymentIntent.id) {
+          booking.payment = refreshed.payment;
+        } else {
+          Object.assign(booking.payment!, {
+            status: 'authorized',
+            authorizedAt: booking.payment!.authorizedAt || now,
+            capturedAt: booking.payment!.capturedAt || now,
+            ...(paymentIntent.latest_charge ? { stripeChargeId: paymentIntent.latest_charge as string } : {}),
+          });
+        }
       }
 
       // Upsert: a promotion that stopped after creating the Booking left no
@@ -1254,8 +1265,13 @@ export const confirmPayment = async (req: Request, res: Response) => {
         authorizedAt: booking.payment!.authorizedAt || new Date(),
         capturedAt: booking.payment!.capturedAt || new Date(),
       };
+      // Never take over a row that belongs to another intent.
       await Payment.updateOne(
-        { ...paymentRowFilter(booking), status: unsettledPayment },
+        {
+          ...paymentRowFilter(booking),
+          status: unsettledPayment,
+          stripePaymentIntentId: { $in: [paymentIntent.id, null] },
+        },
         { $set: Object.fromEntries(Object.entries(authorizedRow).filter(([, value]) => value !== undefined)) },
       );
       await upsertPaymentRow(booking, {}, authorizedRow);
@@ -1371,57 +1387,102 @@ const paidMilestonePayouts = async (booking: any): Promise<MilestonePayoutEntry[
       net,
       total,
       isCurrent,
-      transferred: Boolean(milestone.payoutTransferId),
+      // A reversed (or failed) payout is due again; its transfer id stays for
+      // reconciliation until a new transfer replaces it.
+      transferred: Boolean(milestone.payoutTransferId) && !milestone.payoutReversedAt,
       gross: Number.isFinite(Number(milestone.payoutGross)) ? Number(milestone.payoutGross) : undefined,
     });
   });
   return entries;
 };
 
-/** Transfer one earlier milestone's payout from its own charge; idempotent per intent. */
+/**
+ * Transfer one earlier milestone's payout from its own charge. Returns the
+ * gross actually paid out.
+ *
+ * The attempt (amount, gross, VAT) is stored before Stripe is called and every
+ * retry resends exactly that attempt under the same idempotency key until it
+ * is recorded or definitively rejected. Recomputing it on a retry (for example
+ * after a failed VAT lookup recovered) used to send a different amount under a
+ * different key, so two transfers could both succeed.
+ */
 const transferEarlierMilestonePayout = async (
   booking: any,
   entry: MilestonePayoutEntry,
   gross: number,
   vat: number,
   destination: string,
-): Promise<void> => {
+): Promise<number> => {
+  const milestone: any = booking.milestonePayments?.[entry.index] || {};
+  const attempt = Math.max(0, Math.floor(Number(milestone.payoutAttempt) || 0));
   const intent: any = await stripe.paymentIntents.retrieve(entry.intentId, { expand: ['latest_charge'] });
   const latest = intent?.latest_charge;
   const chargeId = typeof latest === 'string' ? latest : latest?.id;
   if (!chargeId) throw new Error(`Milestone ${entry.index} charge is not available`);
-  const charge: any = await stripe.charges.retrieve(chargeId, { expand: ['balance_transaction'] });
-  const balance: any = typeof charge?.balance_transaction === 'string'
-    ? await stripe.balanceTransactions.retrieve(charge.balance_transaction)
-    : charge?.balance_transaction;
-  const currency = String(balance?.currency || charge?.currency || booking.payment?.currency || 'EUR').toLowerCase();
-  const settled = Number(balance?.amount);
-  const amount = Number.isFinite(settled) && settled > 0
-    ? Math.round(settled * (gross / entry.total))
-    : convertToStripeAmount(gross, currency);
-  if (!(amount > 0) || (Number.isFinite(settled) && settled > 0 && amount > settled)) {
-    throw new Error(`Milestone ${entry.index} payout does not reconcile to its settled charge`);
+  let amount: number;
+  let currency: string;
+  const pendingAmount = Number(milestone.payoutPendingAmount);
+  if (Number.isFinite(pendingAmount) && pendingAmount > 0 && milestone.payoutPendingCurrency) {
+    amount = pendingAmount;
+    currency = String(milestone.payoutPendingCurrency).toLowerCase();
+    gross = Number(milestone.payoutPendingGross) || gross;
+    vat = Number(milestone.payoutPendingVat) || 0;
+  } else {
+    const charge: any = await stripe.charges.retrieve(chargeId, { expand: ['balance_transaction'] });
+    const balance: any = typeof charge?.balance_transaction === 'string'
+      ? await stripe.balanceTransactions.retrieve(charge.balance_transaction)
+      : charge?.balance_transaction;
+    currency = String(balance?.currency || charge?.currency || booking.payment?.currency || 'EUR').toLowerCase();
+    const settled = Number(balance?.amount);
+    amount = Number.isFinite(settled) && settled > 0
+      ? Math.round(settled * (gross / entry.total))
+      : convertToStripeAmount(gross, currency);
+    if (!(amount > 0) || (Number.isFinite(settled) && settled > 0 && amount > settled)) {
+      throw new Error(`Milestone ${entry.index} payout does not reconcile to its settled charge`);
+    }
+    booking.set(`milestonePayments.${entry.index}.payoutPendingAmount`, amount);
+    booking.set(`milestonePayments.${entry.index}.payoutPendingCurrency`, currency.toUpperCase());
+    booking.set(`milestonePayments.${entry.index}.payoutPendingGross`, gross);
+    booking.set(`milestonePayments.${entry.index}.payoutPendingVat`, vat);
+    await booking.save();
   }
-  const transfer = await stripe.transfers.create({
-    amount,
-    currency,
-    destination,
-    source_transaction: chargeId,
-    metadata: {
-      ...buildTransferMetadata(
-        booking._id.toString(),
-        booking.bookingNumber || '',
-        '',
-        STRIPE_CONFIG.environment as 'production' | 'test'
-      ),
-      type: 'milestone_payout',
-      milestoneIndex: String(entry.index),
-      paymentIntentId: entry.intentId,
-    },
-    description: `Payout for Booking #${booking.bookingNumber} (milestone ${entry.index + 1})`,
-  }, {
-    idempotencyKey: `milestone-payout:${booking._id}:${entry.intentId}:${amount}`,
-  });
+  let transfer: Stripe.Transfer;
+  try {
+    transfer = await stripe.transfers.create({
+      amount,
+      currency,
+      destination,
+      source_transaction: chargeId,
+      metadata: {
+        ...buildTransferMetadata(
+          booking._id.toString(),
+          booking.bookingNumber || '',
+          '',
+          STRIPE_CONFIG.environment as 'production' | 'test'
+        ),
+        type: 'milestone_payout',
+        milestoneIndex: String(entry.index),
+        paymentIntentId: entry.intentId,
+      },
+      description: `Payout for Booking #${booking.bookingNumber} (milestone ${entry.index + 1})`,
+    }, {
+      idempotencyKey: `milestone-payout:${booking._id}:${entry.intentId}:attempt-${attempt}`,
+    });
+  } catch (transferError: any) {
+    // Definitively rejected: the next retry recomputes under a new identity.
+    // Any other failure keeps the stored attempt, which may have succeeded.
+    if (transferError?.type === 'StripeInvalidRequestError') {
+      booking.set(`milestonePayments.${entry.index}.payoutPendingAmount`, undefined);
+      booking.set(`milestonePayments.${entry.index}.payoutPendingCurrency`, undefined);
+      booking.set(`milestonePayments.${entry.index}.payoutPendingGross`, undefined);
+      booking.set(`milestonePayments.${entry.index}.payoutPendingVat`, undefined);
+      booking.set(`milestonePayments.${entry.index}.payoutAttempt`, attempt + 1);
+      await booking.save().catch((saveError: any) => {
+        console.error(`[PAYOUT] Could not clear the rejected milestone ${entry.index} payout attempt for booking ${booking._id}:`, saveError?.message || saveError);
+      });
+    }
+    throw transferError;
+  }
   const now = new Date();
   booking.set(`milestonePayments.${entry.index}.payoutTransferId`, transfer.id);
   booking.set(`milestonePayments.${entry.index}.payoutTransferAmount`, amount);
@@ -1429,17 +1490,34 @@ const transferEarlierMilestonePayout = async (
   booking.set(`milestonePayments.${entry.index}.payoutGross`, gross);
   booking.set(`milestonePayments.${entry.index}.payoutVat`, vat);
   booking.set(`milestonePayments.${entry.index}.payoutTransferredAt`, now);
+  booking.set(`milestonePayments.${entry.index}.payoutReversedAt`, undefined);
+  booking.set(`milestonePayments.${entry.index}.payoutPendingAmount`, undefined);
+  booking.set(`milestonePayments.${entry.index}.payoutPendingCurrency`, undefined);
+  booking.set(`milestonePayments.${entry.index}.payoutPendingGross`, undefined);
+  booking.set(`milestonePayments.${entry.index}.payoutPendingVat`, undefined);
   await booking.save();
+  await recordMilestonePayoutOnPaymentRow(booking, entry.index, chargeId);
+  return gross;
+};
+
+/**
+ * Mirror a milestone's recorded payout transfer onto its Payment row. Also the
+ * repair for a retry after this write failed: the booking already holds the
+ * transfer, so Stripe is not called again.
+ */
+const recordMilestonePayoutOnPaymentRow = async (booking: any, index: number, chargeId?: string) => {
+  const milestone: any = booking.milestonePayments?.[index] || {};
+  if (!milestone.payoutTransferId) return;
   await Payment.updateOne(
-    { booking: booking._id, milestoneIndex: entry.index },
+    { booking: booking._id, milestoneIndex: index, stripeTransferId: { $ne: milestone.payoutTransferId } },
     { $set: {
       status: 'completed',
-      stripeChargeId: chargeId,
-      stripeTransferId: transfer.id,
+      ...(chargeId ? { stripeChargeId: chargeId } : {}),
+      stripeTransferId: milestone.payoutTransferId,
       transferStatus: 'succeeded',
-      transferAmount: amount,
-      transferCurrency: currency.toUpperCase(),
-      transferredAt: now,
+      transferAmount: milestone.payoutTransferAmount,
+      transferCurrency: milestone.payoutTransferCurrency,
+      transferredAt: milestone.payoutTransferredAt,
     } },
   );
 };
@@ -1564,20 +1642,21 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
     let earlierGross = 0;
     for (const entry of earlierMilestones) {
       const vat = supplierVatOn(entry.net, supplierVat);
-      const gross = entry.transferred && entry.gross != null ? entry.gross : roundPayoutMoney(entry.net + vat);
-      if (!entry.transferred) {
-        try {
-          await transferEarlierMilestonePayout(booking, entry, gross, vat, destinationAccountId);
-        } catch (milestoneError: any) {
-          console.error(`[PAYOUT] Milestone ${entry.index} transfer failed for booking ${booking._id}:`, milestoneError?.message || milestoneError);
-          return {
-            success: false,
-            error: {
-              code: 'TRANSFER_FAILED',
-              message: 'Payment captured but the transfer of an earlier milestone to the professional failed. Retry the transfer after correcting the issue.',
-            },
-          };
-        }
+      let gross = entry.transferred && entry.gross != null ? entry.gross : roundPayoutMoney(entry.net + vat);
+      try {
+        // A recorded transfer only needs its Payment row (a failed row write
+        // used to be skipped forever on retry); otherwise transfer it.
+        if (entry.transferred) await recordMilestonePayoutOnPaymentRow(booking, entry.index);
+        else gross = await transferEarlierMilestonePayout(booking, entry, gross, vat, destinationAccountId);
+      } catch (milestoneError: any) {
+        console.error(`[PAYOUT] Milestone ${entry.index} transfer failed for booking ${booking._id}:`, milestoneError?.message || milestoneError);
+        return {
+          success: false,
+          error: {
+            code: 'TRANSFER_FAILED',
+            message: 'Payment captured but the transfer of an earlier milestone to the professional failed. Retry the transfer after correcting the issue.',
+          },
+        };
       }
       earlierGross = roundPayoutMoney(earlierGross + gross);
     }

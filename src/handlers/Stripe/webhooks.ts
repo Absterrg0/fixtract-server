@@ -1442,9 +1442,29 @@ async function handleTransferReversed(transfer: Stripe.Transfer, failureKind: 'r
       });
   if (!booking || !booking.payment) return;
 
-  // A milestone payout reversal never marks the booking payout failed.
+  // A milestone payout reversal never marks the booking payout failed. It is
+  // recorded on that milestone: the payout is due again (under a new retry
+  // identity) and the reversed transfer id is kept for reconciliation.
   if (transfer.metadata?.type === 'milestone_payout') {
     console.error(`Milestone payout transfer ${transfer.id} ${failureKind} for booking ${booking._id} (milestone ${transfer.metadata.milestoneIndex})`);
+    const index = Number(transfer.metadata.milestoneIndex);
+    const milestone: any = Number.isInteger(index) ? booking.milestonePayments?.[index] : undefined;
+    if (!milestone || milestone.payoutTransferId !== transfer.id || milestone.payoutReversedAt) return;
+    const reversedAt = new Date();
+    const updated = await Booking.updateOne(
+      { _id: booking._id, [`milestonePayments.${index}.payoutTransferId`]: transfer.id, [`milestonePayments.${index}.payoutReversedAt`]: null },
+      {
+        $set: { [`milestonePayments.${index}.payoutReversedAt`]: reversedAt },
+        $addToSet: { [`milestonePayments.${index}.payoutReversedTransferIds`]: transfer.id },
+        $inc: { [`milestonePayments.${index}.payoutAttempt`]: 1 },
+      },
+    );
+    if (updated.modifiedCount === 1) {
+      await Payment.updateOne(
+        { booking: booking._id, milestoneIndex: index, stripeTransferId: transfer.id },
+        { $set: { transferStatus: 'failed', transferFailureReason: `Stripe transfer ${transfer.id} ${failureKind}` } },
+      );
+    }
     return;
   }
 

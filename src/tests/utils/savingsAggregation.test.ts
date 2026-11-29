@@ -308,3 +308,36 @@ it('recognizes a sparse referral-only snapshot without another discount or origi
   expect(summary.unrecordedBookingCount).toBe(0);
   expect(summary.groups[0]).toMatchObject({ totalRecorded: 12, recordedReferral: 12, referral: 12 });
 });
+
+describe('points of a legacy checkout confirmed before its webhook', () => {
+  const legacy = (overrides: Record<string, unknown> = {}) => ({
+    payment: {
+      status: 'authorized', currency: 'EUR', stripePaymentIntentId: 'pi_legacy',
+      discount: { loyaltyAmount: 5, pointsRedeemed: 20, pointsDiscountAmount: 20, originalAmount: 100 },
+      ...overrides,
+    },
+  });
+
+  it('keeps the other savings and leaves the points out until they are redeemed', () => {
+    const summary = aggregateRecordedSavings([legacy()]);
+    expect(summary.groups[0].byType).toMatchObject({ loyalty: 5, points: 0 });
+    expect(summary.groups[0].coverage).toBe('partial');
+    expect(summary.complete).toBe(false);
+  });
+
+  it('counts the points once the webhook deducted them for this intent', () => {
+    const summary = aggregateRecordedSavings([legacy({ pointsAppliedIntentId: 'pi_legacy' })]);
+    expect(summary.groups[0].byType).toMatchObject({ loyalty: 5, points: 20 });
+    expect(summary.complete).toBe(true);
+  });
+
+  it('counts reserved points at once: they left the wallet at checkout', () => {
+    const reserved = legacy();
+    (reserved.payment.discount as any).pointsReservationKey = 'redeem:b:1';
+    expect(aggregateRecordedSavings([reserved]).groups[0].byType.points).toBe(20);
+  });
+
+  it('counts the points of a completed legacy booking as before', () => {
+    expect(aggregateRecordedSavings([legacy({ status: 'completed' })]).groups[0].byType.points).toBe(20);
+  });
+});

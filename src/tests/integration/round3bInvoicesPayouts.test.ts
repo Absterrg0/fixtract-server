@@ -50,6 +50,17 @@ vi.mock('../../services/stripe', () => ({
 }));
 vi.mock('../../utils/notifications/notify', () => ({ notify: vi.fn(async () => ({})), notifyAsync: vi.fn() }));
 vi.mock('../../utils/notifications/bookingPaymentNotify', () => ({ notifyBookingPaymentConfirmed: vi.fn(async () => undefined) }));
+const supplierVatLookup = vi.hoisted(() => ({ fail: false }));
+vi.mock('../../utils/supplierPayoutVat', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../utils/supplierPayoutVat')>();
+  return {
+    ...actual,
+    resolveSupplierPayoutVatRate: (async (...args: Parameters<typeof actual.resolveSupplierPayoutVatRate>) => {
+      if (supplierVatLookup.fail) throw new Error('VAT lookup unavailable');
+      return actual.resolveSupplierPayoutVatRate(...args);
+    }) as typeof actual.resolveSupplierPayoutVatRate,
+  };
+});
 
 import Booking from '../../models/booking';
 import Payment from '../../models/payment';
@@ -60,6 +71,8 @@ import { buildUblInvoiceXml, getPeppolLineItems, getPricingLinesForUbl } from '.
 import { generateBookingInvoice } from '../../services/invoiceGenerator';
 import { getInvoicePayment } from '../../utils/invoiceSettlement';
 import { buildDetailsForBookingDocument } from '../../handlers/Booking/details';
+import { handleWebhook } from '../../handlers/Stripe/webhooks';
+import { stripe } from '../../services/stripe';
 
 const testUri = process.env.FIXERA_TEST_MONGODB_URI;
 const describeDb = testUri && /test/i.test(testUri) ? describe : describe.skip;
@@ -461,6 +474,98 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
     // A retried completion never pays the first milestone twice.
     const booking = await loadForInvoice(id);
     expect(getInvoicePayment(booking, 'supplier', 484)).toEqual({ paidAmount: 484, settled: true });
+  });
+
+  const mockMilestoneCharges = () => {
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => ({ id: intentId, latest_charge: { id: intentId === 'pi_m0' ? 'ch_m0' : 'ch_m1' } }));
+    stripeMocks.chargeRetrieve.mockImplementation(async (chargeId: string) =>
+      stripeCharge(chargeId, chargeId === 'ch_m0' ? 13310 : 39930));
+  };
+  const milestoneTransfers = () => stripeMocks.transferCreate.mock.calls
+    .filter(([params]) => params.metadata?.type === 'milestone_payout')
+    .map(([params, options]) => [params.amount, options.idempotencyKey]);
+
+  it('19D: a retry resends the stored milestone attempt even when the VAT changed meanwhile', async () => {
+    const id = await seedMilestoneQuotation();
+    mockMilestoneCharges();
+    // First run: the VAT lookup fails (paid without VAT) and the booking write
+    // after the milestone transfer fails.
+    supplierVatLookup.fail = true;
+    const realSave = Booking.prototype.save;
+    let saves = 0;
+    vi.spyOn(Booking.prototype, 'save').mockImplementation(async function (this: any, ...args: any[]) {
+      saves += 1;
+      if (saves === 2) throw new Error('primary stepped down');
+      return realSave.apply(this, args as any);
+    });
+    try {
+      expect((await captureAndTransferPayment(String(id))).error?.code).toBe('TRANSFER_FAILED');
+    } finally {
+      supplierVatLookup.fail = false;
+      vi.mocked(Booking.prototype.save).mockRestore();
+    }
+    // Retry with the VAT resolved (21 %): the same 100.00 attempt and key, not
+    // a second 121.00 transfer under a new key.
+    expect((await captureAndTransferPayment(String(id))).success).toBe(true);
+    const [first, retry] = milestoneTransfers();
+    expect(first).toEqual([10000, `milestone-payout:${id}:pi_m0:attempt-0`]);
+    expect(retry).toEqual(first);
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.milestonePayments[0]).toMatchObject({ payoutTransferAmount: 10000, payoutGross: 100 });
+    expect(stored.milestonePayments[0].payoutPendingAmount).toBeUndefined();
+  });
+
+  it('19D: a retry repairs the milestone Payment row without paying the milestone again', async () => {
+    const id = await seedMilestoneQuotation();
+    await Payment.collection.insertOne({ booking: id, customer: customerId, professional: professionalId, milestoneIndex: 0,
+      stripePaymentIntentId: 'pi_m0', status: 'authorized', currency: 'EUR', amount: 110, totalWithVat: 133.1, professionalPayout: 100 } as any);
+    mockMilestoneCharges();
+    const realUpdateOne = Payment.updateOne.bind(Payment);
+    let failed = false;
+    vi.spyOn(Payment, 'updateOne').mockImplementation(((filter: any, ...rest: any[]) => {
+      if (!failed && filter?.milestoneIndex === 0) {
+        failed = true;
+        return Promise.reject(new Error('primary stepped down')) as any;
+      }
+      return (realUpdateOne as any)(filter, ...rest);
+    }) as any);
+    try {
+      expect((await captureAndTransferPayment(String(id))).error?.code).toBe('TRANSFER_FAILED');
+      expect((await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean())?.stripeTransferId).toBeUndefined();
+      expect((await captureAndTransferPayment(String(id))).success).toBe(true);
+    } finally {
+      vi.mocked(Payment.updateOne).mockRestore();
+    }
+    expect(milestoneTransfers()).toHaveLength(1);
+    expect(await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean()).toMatchObject({
+      stripeTransferId: 'tr_1', transferStatus: 'succeeded', status: 'completed',
+    });
+  });
+
+  it('19D: a reversed milestone payout is recorded and paid out again under a new identity', async () => {
+    const id = await seedMilestoneQuotation();
+    await Booking.collection.updateOne({ _id: id }, { $set: {
+      'milestonePayments.0.payoutTransferId': 'tr_old', 'milestonePayments.0.payoutTransferAmount': 12100,
+      'milestonePayments.0.payoutTransferCurrency': 'EUR', 'milestonePayments.0.payoutGross': 121, 'milestonePayments.0.payoutVat': 21,
+    } });
+    vi.mocked(stripe.webhooks.constructEvent).mockReturnValue({
+      id: 'evt_reversed_m0', type: 'transfer.reversed', created: Math.floor(Date.now() / 1000),
+      data: { object: { id: 'tr_old', object: 'transfer', amount: 12100, amount_reversed: 12100, reversed: true,
+        metadata: { bookingId: String(id), type: 'milestone_payout', milestoneIndex: '0', paymentIntentId: 'pi_m0' } } },
+    } as any);
+    const res: any = { statusCode: 200, status(code: number) { this.statusCode = code; return this; }, json() { return this; }, send() { return this; } };
+    await handleWebhook({ headers: { 'stripe-signature': 'sig' }, body: Buffer.from('{}') } as any, res);
+    expect(res.statusCode).toBe(200);
+    const reversed: any = await Booking.findById(id).lean();
+    expect(reversed.milestonePayments[0]).toMatchObject({ payoutTransferId: 'tr_old', payoutAttempt: 1, payoutReversedTransferIds: ['tr_old'] });
+    expect(reversed.milestonePayments[0].payoutReversedAt).toBeTruthy();
+    mockMilestoneCharges();
+    expect((await captureAndTransferPayment(String(id))).success).toBe(true);
+    // Before: the reversed milestone counted as paid and was skipped.
+    expect(milestoneTransfers()).toEqual([[12100, `milestone-payout:${id}:pi_m0:attempt-1`]]);
+    const paid: any = await Booking.findById(id).lean();
+    expect(paid.milestonePayments[0]).toMatchObject({ payoutTransferId: 'tr_1', payoutReversedTransferIds: ['tr_old'] });
+    expect(paid.milestonePayments[0].payoutReversedAt).toBeUndefined();
   });
 
   it('19D: both invoices cover all milestones; the SUP invoice is fully paid', async () => {

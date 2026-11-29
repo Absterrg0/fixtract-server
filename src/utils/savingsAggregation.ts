@@ -64,7 +64,9 @@ export interface SavingsBookingInput {
     currency?: unknown;
     stripePaymentIntentId?: unknown;
     milestoneIndex?: unknown;
-    discount?: RecordedDiscountSnapshot | null;
+    discount?: (RecordedDiscountSnapshot & { pointsRedeemed?: unknown; pointsReservationKey?: unknown }) | null;
+    /** Intent whose redeemed points the payment-succeeded webhook deducted. */
+    pointsAppliedIntentId?: unknown;
   };
   milestonePayments?: unknown;
   /** Per-payment snapshots recorded when each PaymentIntent succeeded. */
@@ -182,6 +184,8 @@ const ledgerEntries = (ledger: unknown): SavingsLedgerEntryInput[] => {
 interface SettledPayment {
   currency: string;
   snapshot: RecordedDiscountSnapshot | null;
+  /** The points part is not redeemed yet (legacy checkout, webhook pending). */
+  pointsUnconfirmed?: boolean;
 }
 
 /**
@@ -235,11 +239,19 @@ const settledPaymentsOf = (booking: SavingsBookingInput): SettledPayment[] => {
   // ('completed') kept redeemed points out of the totals for the whole
   // execution period.
   if (typeof status !== 'string' || !SUCCEEDED_PAYMENT_STATUSES.has(status)) return [];
+  // A checkout created before points reservations only loses its points when
+  // the payment-succeeded webhook deducts them; a confirmation that arrived
+  // first already reads 'authorized'. Until the webhook did, those points are
+  // not redeemed yet. (Reserved points left the wallet at checkout.)
+  const pointsUnconfirmed = status === 'authorized'
+    && Number(payment?.discount?.pointsRedeemed) > 0
+    && !payment?.discount?.pointsReservationKey
+    && toIntentId(payment?.pointsAppliedIntentId) !== currentIntent;
   const entry = currentIntent
     ? entries.find((candidate) => toIntentId(candidate.paymentIntentId) === currentIntent)
     : undefined;
-  if (entry) return [fromEntry(entry)];
-  if (legacyAvailable) return [fromLegacy()];
+  if (entry) return [{ ...fromEntry(entry), pointsUnconfirmed }];
+  if (legacyAvailable) return [{ ...fromLegacy(), pointsUnconfirmed }];
   return [{ currency: fallbackCurrency, snapshot: null }];
 };
 
@@ -350,7 +362,15 @@ export function aggregateRecordedSavings(
         }
         continue;
       }
-      addSnapshot(group, settledPayment.snapshot);
+      if (settledPayment.pointsUnconfirmed) {
+        // Keep the other savings; the points part waits for its redemption.
+        addSnapshot(group, { ...settledPayment.snapshot, pointsDiscountAmount: 0 });
+        excludedUncertainCount += 1;
+        group.excludedUncertain += 1;
+        group.coverage = 'partial';
+      } else {
+        addSnapshot(group, settledPayment.snapshot);
+      }
       group.recordedPaymentCount += 1;
       touched.add(group);
     }

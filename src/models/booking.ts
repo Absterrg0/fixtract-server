@@ -84,6 +84,20 @@ export interface IBookingMilestone extends IQuotationMilestone {
   payoutGross?: number;
   payoutVat?: number;
   payoutTransferredAt?: Date;
+  /**
+   * Retry identity of the milestone payout transfer: part of its Stripe
+   * idempotency key, bumped only once an attempt is definitively rejected or
+   * its transfer was reversed.
+   */
+  payoutAttempt?: number;
+  /** The attempt sent to Stripe and not reconciled yet: retries resend exactly this. */
+  payoutPendingAmount?: number;
+  payoutPendingCurrency?: string;
+  payoutPendingGross?: number;
+  payoutPendingVat?: number;
+  /** Set when Stripe reversed (or failed) payoutTransferId; the payout is due again. */
+  payoutReversedAt?: Date;
+  payoutReversedTransferIds?: string[];
   stripeClientSecret?: string;
   startedAt?: Date;
   completedAt?: Date;
@@ -1125,6 +1139,13 @@ const BookingSchema = new Schema({
     payoutGross: { type: Number, min: 0 },
     payoutVat: { type: Number, min: 0 },
     payoutTransferredAt: { type: Date },
+    payoutAttempt: { type: Number, min: 0 },
+    payoutPendingAmount: { type: Number, min: 0 },
+    payoutPendingCurrency: { type: String },
+    payoutPendingGross: { type: Number, min: 0 },
+    payoutPendingVat: { type: Number, min: 0 },
+    payoutReversedAt: { type: Date },
+    payoutReversedTransferIds: { type: [String], default: undefined },
     stripeClientSecret: { type: String },
     startedAt: { type: Date },
     completedAt: { type: Date },

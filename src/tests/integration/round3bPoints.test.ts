@@ -360,6 +360,42 @@ describeDb('FT3 #12 round 3b: points redeemed at checkout (disposable Mongo)', (
     expect(spent.map((tx) => tx.amount)).toEqual([50, 50]);
   });
 
+  it('confirming milestone A never writes its payment into the next milestone\'s row', async () => {
+    const booking = await seedBooking({
+      quote: { amount: 200, currency: 'EUR', description: 'Quote' },
+      milestonePayments: [
+        { title: 'Deposit', amount: 100, dueCondition: 'on_start', order: 0 },
+        { title: 'Final', amount: 100, dueCondition: 'on_start', order: 1 },
+      ],
+    });
+    const bookingId = String(booking._id);
+    const first = await createPaymentIntent(bookingId, String(customerId), 0, 0);
+    expect(first.success).toBe(true);
+    const realUpdate = Booking.findOneAndUpdate.bind(Booking);
+    vi.spyOn(Booking, 'findOneAndUpdate').mockImplementationOnce(((...args: any[]) => (async () => {
+      const updated = await (realUpdate as any)(...args);
+      // Milestone B is due now and the customer starts its checkout before
+      // this confirmation reloads the booking.
+      await Booking.collection.updateOne({ _id: booking._id }, { $set: {
+        'payment.stripePaymentIntentId': 'pi_milestone_b', 'payment.milestoneIndex': 1, 'payment.status': 'pending',
+      }, $unset: { 'payment.stripeChargeId': '' } });
+      await Payment.collection.insertOne({ booking: booking._id, milestoneIndex: 1, status: 'pending',
+        stripePaymentIntentId: 'pi_milestone_b', amount: 100, currency: 'EUR', customer: customerId, professional: professionalId } as any);
+      return updated;
+    })()) as any);
+    const res = response();
+    await confirmPayment({ body: { bookingId, paymentIntentId: first.paymentIntentId }, user: { _id: customerId } } as any, res as any);
+    vi.restoreAllMocks();
+    expect(res.statusCode).toBe(200);
+    const rows = await Payment.find({ booking: booking._id }).sort({ milestoneIndex: 1 }).lean();
+    expect(rows.map((row: any) => [row.milestoneIndex, row.status, row.stripePaymentIntentId])).toEqual([
+      [0, 'authorized', first.paymentIntentId],
+      [1, 'pending', 'pi_milestone_b'],
+    ]);
+    expect((rows[1] as any).stripeChargeId).toBeUndefined();
+    expect(((await Booking.findById(booking._id).lean()) as any).milestonePayments[0].status).toBe('paid');
+  });
+
   // A write that fails after it reached the database may still have committed:
   // the stored payment then carries the reservation and the discount. Its
   // points must stay spent (they used to be returned, so the discount was free).
