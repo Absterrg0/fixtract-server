@@ -270,7 +270,7 @@ describeDb('day availability requires 3 free working hours (real MongoDB)', () =
   it('blocks planned members on their planned days rather than the whole booking window', async () => {
     const a = new Types.ObjectId(), b = new Types.ObjectId(), pro = new Types.ObjectId(), project = new Types.ObjectId();
     await mongoose.connection.collection('users').insertMany([a, b, pro].map(_id => ({ _id, role: 'professional', email: `plan-${_id}@test.example`,
-      businessInfo: { timezone: 'UTC' }, companyAvailability: weekdays('09:00', '17:00') })));
+      businessInfo: { timezone: 'Etc/UTC' }, companyAvailability: weekdays('09:00', '17:00') })));
     await mongoose.connection.collection('projects').insertOne({ _id: project, professionalId: pro,
       resources: [String(a), String(b)], minResources: 1, status: 'published' });
     await mongoose.connection.collection('bookings').insertOne({ bookingNumber: `PLAN-${new Types.ObjectId()}`, professional: pro, project,
@@ -287,7 +287,7 @@ describeDb('day availability requires 3 free working hours (real MongoDB)', () =
   it('finds bookings through a planned resource and leaves gaps in its plan free', async () => {
     const member = new Types.ObjectId(), pro = new Types.ObjectId(), project = new Types.ObjectId();
     await mongoose.connection.collection('users').insertMany([member, pro].map(_id => ({ _id, role: 'professional', email: `plan-${_id}@test.example`,
-      businessInfo: { timezone: 'UTC' }, companyAvailability: weekdays('09:00', '17:00') })));
+      businessInfo: { timezone: 'Etc/UTC' }, companyAvailability: weekdays('09:00', '17:00') })));
     await mongoose.connection.collection('projects').insertOne({ _id: project, professionalId: pro,
       resources: [String(member)], minResources: 1, status: 'published' });
     await mongoose.connection.collection('bookings').insertOne({ bookingNumber: `PLAN-${new Types.ObjectId()}`, professional: new Types.ObjectId(), project: new Types.ObjectId(),

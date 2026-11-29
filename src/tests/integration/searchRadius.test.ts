@@ -142,7 +142,8 @@ describeDb('project search service radius (disposable local MongoDB)', () => {
       const saved: any = await User.findById(customerId).lean();
       expect(saved.location.coordinates).toEqual([MEISE.lng, MEISE.lat]);
 
-      // Geocoding failure clears the stale point instead of keeping Gent / writing [0, 0].
+      // A geocoding failure keeps the last known point (booking creation
+      // needs one) instead of wiping it.
       globalThis.fetch = (async (input: any, init?: any) => {
         const url = String(input);
         if (!url.startsWith('https://maps.googleapis.com/')) return realFetch(input, init);
@@ -154,9 +155,9 @@ describeDb('project search service radius (disposable local MongoDB)', () => {
         (() => undefined) as any,
       );
       expect(res.statusCode).toBe(200);
-      const cleared: any = await User.findById(customerId).lean();
-      expect(cleared.location.coordinates ?? []).toEqual([]);
-      expect(cleared.location.address).toBe('Nowhere 99');
+      const kept: any = await User.findById(customerId).lean();
+      expect(kept.location.coordinates).toEqual([MEISE.lng, MEISE.lat]);
+      expect(kept.location.address).toBe('Nowhere 99');
     } finally {
       globalThis.fetch = realFetch;
       delete process.env.GOOGLE_MAPS_API_KEY;

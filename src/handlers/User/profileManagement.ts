@@ -877,7 +877,11 @@ export const updateCustomerProfile = async (req: Request, res: Response, next: N
     if (hasLocationField) {
       // Update location fields
       if (!user.location) {
-        user.location = { type: 'Point', coordinates: [] as unknown as [number, number] };
+        user.location = { type: 'Point', coordinates: [0, 0] };
+      } else if (!user.location.coordinates || user.location.coordinates.length !== 2) {
+        // Booking creation requires a two-element point; [0, 0] is the
+        // legacy placeholder that search and the booking form ignore.
+        user.location.coordinates = [0, 0];
       }
       const previous = [user.location.address, user.location.postalCode, user.location.city, user.location.country]
         .map((value) => (value || '').trim().toLowerCase()).join('|');
@@ -901,8 +905,12 @@ export const updateCustomerProfile = async (req: Request, res: Response, next: N
           user.location.country,
         ].map((part) => (part || '').trim()).filter(Boolean).join(', ');
         const point = fullAddress ? await geocodeAddress(fullAddress) : null;
-        user.location.type = 'Point';
-        user.location.coordinates = (point ? [point.lng, point.lat] : []) as [number, number];
+        // A failed geocode (no key, provider outage) keeps the previous point
+        // so booking creation keeps working; only a real result replaces it.
+        if (point) {
+          user.location.type = 'Point';
+          user.location.coordinates = [point.lng, point.lat];
+        }
       }
     }
 
