@@ -8,6 +8,7 @@ import { buildProjectScheduleWindow, validateProjectScheduleSelection } from '..
 import { reserveBookingCalendar } from '../../utils/support/bookingCalendar';
 import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
 import { releaseReferralReservation } from '../../utils/referralDiscount';
+import { releaseRedemptionPointsSafely } from '../../utils/pointsSystem';
 import { CONFLICT_RETENTION_MS, PROMOTED_RETENTION_MS } from '../../utils/checkoutSession';
 import { applyScheduleWindowToBookingData } from '../../utils/bookingHelpers';
 import { buildPaymentUpsertBase } from './payment';
@@ -192,6 +193,8 @@ const settleConflictedCheckout = async (
       if (!isAlreadyRefunded(error)) throw error;
     }
     await releaseReferralReservation(String(checkout._id), current.payment?.discount?.referralReservationToken);
+    // The charge was refunded: the points it redeemed go back too.
+    await releaseRedemptionPointsSafely(current.payment?.discount?.pointsReservationKey, 'checkout slot unavailable, payment refunded');
     await CheckoutSession.updateOne(
       { _id: checkout._id, status: 'conflict', refundedAt: { $exists: false } },
       { $set: { refundedAt: new Date() } },

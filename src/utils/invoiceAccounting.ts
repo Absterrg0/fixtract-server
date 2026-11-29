@@ -153,6 +153,54 @@ export const resolveExtraCostScale = (
   return resolved / rawTotal;
 };
 
+/**
+ * Scale for the CUSTOMER-side extra-cost amounts stored on the payment
+ * (`extraCostAmount`, `extraCostCustomerNetAmount`, `extraCostVatAmount`,
+ * `extraCostCustomerDiscount`). Those were computed for the supplier net in
+ * `payment.extraCostNetAmount`, which is not always the originally requested
+ * total: after an admin dispute resolution the extra-cost charge is created
+ * for the resolved amount. Scaling that charge again by resolved / requested
+ * reduced it twice (FT3-13A round 3b: 55.88 x 50/80 = 34.93 on the customer
+ * invoice for an 80 -> 50 resolution). The stored charge is therefore scaled
+ * by resolved / charged net; without a recorded charged net the legacy
+ * resolved / requested scale applies.
+ */
+export const resolveCustomerExtraCostScale = (
+  payment: any,
+  extraCosts: Array<{ amount?: unknown }> | undefined,
+  extraCostTotal: unknown,
+): number => {
+  const chargedNet = payment?.extraCostNetAmount != null ? Number(payment.extraCostNetAmount) : Number.NaN;
+  const resolved = Number(extraCostTotal);
+  if (Number.isFinite(chargedNet) && chargedNet > 0 && Number.isFinite(resolved)) {
+    return Math.max(0, resolved) / chargedNet;
+  }
+  return resolveExtraCostScale(extraCosts, extraCostTotal);
+};
+
+/**
+ * Split `total` over `weights` in whole cents (largest remainder), so lines
+ * scaled from one total always add up to it exactly (13A round 3b: two extra
+ * costs of 50 + 30 scaled to a 55.88 customer total).
+ */
+export const apportionCents = (total: number, weights: number[]): number[] => {
+  const totalCents = Math.round((Number(total) || 0) * 100);
+  const sign = totalCents < 0 ? -1 : 1;
+  const absCents = Math.abs(totalCents);
+  const weightSum = weights.reduce((sum, weight) => sum + Math.max(0, Number(weight) || 0), 0);
+  if (!(weightSum > 0)) return weights.map((_, index) => (index === 0 ? totalCents / 100 : 0));
+  const parts = weights.map((weight, index) => {
+    const exact = absCents * Math.max(0, Number(weight) || 0) / weightSum;
+    return { index, cents: Math.floor(exact), remainder: exact - Math.floor(exact) };
+  });
+  let left = absCents - parts.reduce((sum, part) => sum + part.cents, 0);
+  for (const part of [...parts].sort((a, b) => b.remainder - a.remainder || a.index - b.index)) {
+    if (left-- <= 0) break;
+    part.cents += 1;
+  }
+  return parts.map((part) => (sign * part.cents) / 100);
+};
+
 export type PostRefundInvoicePayment = {
   netAmount: number;
   vatAmount: number;

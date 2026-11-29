@@ -124,10 +124,12 @@ vi.mock('../../../utils/professionalLevelSystem', () => ({
 vi.mock('../../../utils/loyaltySystem', () => ({
   getCurrentTier: vi.fn(),
   updateUserLoyalty: vi.fn(),
+  preferredCustomerLevelName: vi.fn((user: any) => user?.manualCustomerLevelOverride || user?.loyaltyLevel),
 }));
 
 vi.mock('../../../utils/pointsSystem', () => ({
   addPoints: vi.fn(),
+  releaseRedemptionPointsSafely: vi.fn(async () => undefined),
 }));
 
 import { getMyDisputes, getMyPayments, submitQuote } from '../../../handlers/Booking';

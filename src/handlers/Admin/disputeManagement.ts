@@ -29,7 +29,7 @@ import {
   markMilestonesCompleted,
 } from '../../utils/bookingHelpers';
 import { auditLog } from '../../utils/auditLogger';
-import { hasOutstandingResolvedExtraCost, prepareExtraCostPaymentIntent } from '../Booking/completion';
+import { hasOutstandingResolvedExtraCost, prepareExtraCostPaymentIntent, resolveExtraCostSupplierVat } from '../Booking/completion';
 import { getProfessionalDisplayName } from '../../utils/displayName';
 import { presignS3Url } from '../../utils/s3Upload';
 import { buildProjectScheduleWindow, getBookingScheduleOptions } from '../../utils/scheduleEngine';
@@ -185,7 +185,9 @@ const transferResolvedExtraCostIfNeeded = async (resolvedBooking: any, finalExtr
       }
     }
 
-    const requestedAmount = convertToStripeAmount(finalExtraCostAmount, transferCurrency);
+    // 13B round 3b: the professional receives the extra cost with their VAT.
+    const supplierExtraVat = await resolveExtraCostSupplierVat(resolvedBooking, finalExtraCostAmount, Number.POSITIVE_INFINITY);
+    const requestedAmount = convertToStripeAmount(finalExtraCostAmount + supplierExtraVat, transferCurrency);
     const transferAmount = Math.min(requestedAmount, availableAmount);
     if (transferAmount <= 0) {
       console.warn(`[DISPUTE] Extra-cost transfer amount for booking ${resolvedBooking._id} resolved to 0; skipping transfer.`);

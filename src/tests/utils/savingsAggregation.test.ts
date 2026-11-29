@@ -281,9 +281,20 @@ describe('per-payment discount ledger', () => {
     expect(single.complete).toBe(true);
   });
 
-  it('does not count an authorized non-milestone payment before completion', () => {
+  // FT3 #12 round 3b: a paid (captured) checkout counts once its intent
+  // succeeded; redeemed points no longer wait for the payout at completion.
+  it('counts a paid (authorized) non-milestone payment before completion', () => {
     const summary = aggregateRecordedSavings([{
       payment: { status: 'authorized', currency: 'EUR', stripePaymentIntentId: 'pi_1' },
+      paymentDiscountLedger: [entry('pi_1', undefined, 10)],
+    }]);
+    expect(summary.settledBookingCount).toBe(1);
+    expect(summary.groups).toHaveLength(1);
+  });
+
+  it('does not count a pending non-milestone payment', () => {
+    const summary = aggregateRecordedSavings([{
+      payment: { status: 'pending', currency: 'EUR', stripePaymentIntentId: 'pi_1' },
       paymentDiscountLedger: [entry('pi_1', undefined, 10)],
     }]);
     expect(summary.settledBookingCount).toBe(0);

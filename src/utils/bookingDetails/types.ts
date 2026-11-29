@@ -498,6 +498,8 @@ export type RoleInvoiceDto = {
 export type PaymentRecordDto = {
   paymentId: string | null;
   kind: 'booking' | 'milestone' | 'legacy_unknown';
+  /** Milestone this charge paid (null for a whole-booking payment). */
+  milestoneIndex?: number | null;
   status: string | null;
   method: 'card' | 'bank_transfer' | 'cash' | null;
   currency: string;

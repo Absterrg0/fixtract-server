@@ -11,6 +11,7 @@ import { stripe, STRIPE_CONFIG } from '../../services/stripe';
 import Booking from '../../models/booking';
 import User from '../../models/user';
 import Payment from '../../models/payment';
+import { paymentRowFilter } from '../../utils/paymentRowFilter';
 import {
   buildPaymentIntentIdempotencyKey,
   buildTransferIdempotencyKey,
@@ -32,6 +33,9 @@ import {
 import { getCheckoutCommissionPercent } from '../../utils/checkoutCommission';
 import { buildMilestoneChargePlan } from '../../utils/milestoneCharges';
 import { canRetryTransfer, getTransferStatus, requireProfessionalPayout } from '../../utils/paymentSafety';
+import { resolveSupplierPayoutVatRate, supplierVatOn, type SupplierPayoutVatRate } from '../../utils/supplierPayoutVat';
+import { UserFacingError } from '../../utils/appErrors';
+import { pointsReservationKey as pointsReservationKey_, releaseRedemptionPointsSafely, reserveRedemptionPoints } from '../../utils/pointsSystem';
 import { bindReferralReservation, releaseReferralReservation, withReferralDiscount } from '../../utils/referralDiscount';
 import { calculateVAT } from '../../utils/vat';
 import { calculateVatFromPricingLines } from '../../utils/vatLineCalculation';
@@ -254,11 +258,11 @@ export const upsertPaymentRow = async (
   };
   const options = { upsert: true, new: true, setDefaultsOnInsert: true };
   try {
-    return await Payment.findOneAndUpdate({ booking: booking._id }, update, options);
+    return await Payment.findOneAndUpdate(paymentRowFilter(booking), update, options);
   } catch (error: any) {
     // A concurrent writer inserted the row first: apply `set` to it.
     if (error?.code !== 11000) throw error;
-    return Payment.findOneAndUpdate({ booking: booking._id }, update, options);
+    return Payment.findOneAndUpdate(paymentRowFilter(booking), update, options);
   }
 };
 
@@ -396,6 +400,10 @@ export const createPaymentIntent = async (
 ): Promise<CreatePaymentIntentResult> => {
   let createdIntentId: string | undefined;
   let reservationToken: string | undefined;
+  // FT3 #12 round 3b: points reserved for this attempt, returned unless the
+  // attempt's payment record was persisted.
+  let pointsReservationKey: string | undefined;
+  let pointsReservationPersisted = false;
   // FT2-4B: an unpaid wizard checkout has no Booking yet; it is priced and
   // charged from its checkout session under the same id.
   let isCheckout = false;
@@ -578,7 +586,10 @@ export const createPaymentIntent = async (
       if (booking.payment.status === 'pending') {
         try {
           const cancelled = await stripe.paymentIntents.cancel(booking.payment.stripePaymentIntentId);
-          if (cancelled.status === 'canceled') await releaseReferralReservation(String(booking._id), booking.payment.discount?.referralReservationToken);
+          if (cancelled.status === 'canceled') {
+            await releaseReferralReservation(String(booking._id), booking.payment.discount?.referralReservationToken);
+            await releaseRedemptionPointsSafely((booking.payment as any).discount?.pointsReservationKey, 'checkout replaced');
+          }
           console.log(`🗑️  Cancelled superseded PaymentIntent ${booking.payment.stripePaymentIntentId} for booking ${booking._id}`);
         } catch (cancelErr: any) {
           if (cancelErr?.code !== 'payment_intent_unexpected_state' && cancelErr?.code !== 'resource_missing') {
@@ -754,6 +765,31 @@ export const createPaymentIntent = async (
       console.log(`Discount applied for booking ${booking._id}: loyalty=${discountBreakdown.loyaltyDiscount.amount}, repeat=${discountBreakdown.repeatBuyerDiscount.amount}, points=${discountBreakdown.pointsDiscount.discountAmount}, total=${discountBreakdown.totalDiscount}`);
     }
 
+    // FT3 #12 round 3b: the redeemed points leave the wallet now, atomically,
+    // so two open checkouts can never spend the same points. They come back
+    // when this checkout is abandoned, cancelled or replaced.
+    const pointsToReserve = Math.floor(Number(discountBreakdown.pointsDiscount?.pointsUsed) || 0);
+    if (pointsToReserve > 0) {
+      const key = pointsReservationKey_(booking._id);
+      try {
+        await reserveRedemptionPoints({
+          userId: customer._id,
+          points: pointsToReserve,
+          bookingId: booking._id,
+          bookingNumber: booking.bookingNumber,
+          reservationKey: key,
+        });
+        pointsReservationKey = key;
+      } catch (reserveError: any) {
+        if (reservationToken) await releaseReferralReservation(String(booking._id), reservationToken);
+        reservationToken = undefined;
+        if (reserveError instanceof UserFacingError) {
+          return { success: false, error: { code: 'INSUFFICIENT_POINTS', message: reserveError.message } };
+        }
+        throw reserveError;
+      }
+    }
+
     // Capture the card payment immediately. The platform's payout transfer is
     // the escrow/release boundary and is handled separately at completion.
     const paymentIntent = await stripe.paymentIntents.create({
@@ -792,6 +828,8 @@ export const createPaymentIntent = async (
       if (!bound) {
         // Another attempt owns the reservation. This idempotent intent may be
         // shared with it, so neither cancel it nor expose its client secret.
+        await releaseRedemptionPointsSafely(pointsReservationKey, 'checkout changed');
+        pointsReservationKey = undefined;
         return { success: false, error: { code: 'BOOKING_CHANGED', message: 'The checkout changed. Refresh before paying.' } };
       }
       reservationToken = paymentIntent.id;
@@ -807,6 +845,7 @@ export const createPaymentIntent = async (
       stripeClientSecret: paymentIntent.client_secret || undefined,
       stripeFeeAmount: stripeFee,
       platformCommission,
+      commissionPercent,
       professionalPayout,
       netAmount,
       vatAmount,
@@ -815,6 +854,9 @@ export const createPaymentIntent = async (
       reverseCharge: vatCalculation.reverseCharge,
       vatBreakdown: (vatCalculation as any).vatBreakdown,
       ...(milestoneIndex !== null && { milestoneIndex }),
+      // The points were deducted with the reservation above, never again by
+      // the payment-succeeded webhook.
+      ...(pointsReservationKey ? { pointsAppliedIntentId: paymentIntent.id } : {}),
       ...({
         discount: {
           loyaltyTier: discountBreakdown.loyaltyDiscount.tier,
@@ -823,6 +865,7 @@ export const createPaymentIntent = async (
           repeatBuyerPercentage: discountBreakdown.repeatBuyerDiscount.percentage,
           repeatBuyerAmount: discountBreakdown.repeatBuyerDiscount.amount,
           pointsRedeemed: discountBreakdown.pointsDiscount.pointsUsed,
+          ...(pointsReservationKey ? { pointsReservationKey } : {}),
           pointsDiscountAmount: discountBreakdown.pointsDiscount.discountAmount,
           referralDiscountAmount: discountBreakdown.referralDiscount?.amount || 0,
           referralReservationToken: reservationToken,
@@ -872,6 +915,7 @@ export const createPaymentIntent = async (
         lost.name = 'DocumentNotFoundError';
         throw lost;
       }
+      pointsReservationPersisted = true;
     } else {
       booking.payment = paymentRecord;
       if (!hasUnpaidMilestones || ['quote_accepted', 'payment_pending'].includes(booking.status)) {
@@ -879,13 +923,13 @@ export const createPaymentIntent = async (
       }
       booking.$where = expectedWrite;
       await booking.save();
+      pointsReservationPersisted = true;
 
-      // Points deduction is handled in the payment success webhook (handlePaymentIntentSucceeded)
-      // to avoid permanently consuming points if the payment is abandoned or fails.
-      // The booking.payment.discount.pointsRedeemed field tells the webhook how much to deduct.
+      // FT3 #12 round 3b: the points were reserved (deducted) above; an
+      // abandoned, cancelled or replaced checkout returns them.
 
       await Payment.findOneAndUpdate(
-        { booking: booking._id },
+        paymentRowFilter(booking),
         buildPaymentUpsertBase(booking, paymentRowOverrides, professional),
         { upsert: true, new: true, setDefaultsOnInsert: true }
       );
@@ -901,6 +945,9 @@ export const createPaymentIntent = async (
     };
 
   } catch (error: any) {
+    if (pointsReservationKey && !pointsReservationPersisted) {
+      await releaseRedemptionPointsSafely(pointsReservationKey, 'checkout not created');
+    }
     if (error?.name === 'DocumentNotFoundError' && createdIntentId) {
       try {
         // Stripe can return the same idempotent intent to two concurrent
@@ -1168,7 +1215,7 @@ export const confirmPayment = async (req: Request, res: Response) => {
         capturedAt: booking.payment!.capturedAt || new Date(),
       };
       await Payment.updateOne(
-        { booking: booking._id, status: unsettledPayment },
+        { ...paymentRowFilter(booking), status: unsettledPayment },
         { $set: Object.fromEntries(Object.entries(authorizedRow).filter(([, value]) => value !== undefined)) },
       );
       await upsertPaymentRow(booking, {}, authorizedRow);
@@ -1233,6 +1280,128 @@ export const confirmPayment = async (req: Request, res: Response) => {
       }
     });
   }
+};
+
+const roundPayoutMoney = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
+
+type MilestonePayoutEntry = {
+  index: number;
+  intentId: string;
+  net: number;
+  total: number;
+  isCurrent: boolean;
+  transferred: boolean;
+  gross?: number;
+};
+
+/**
+ * Every paid milestone of a booking with its recorded professional payout and
+ * customer charge (19D round 3b). The payout used to read `booking.payment`
+ * only, i.e. the last milestone checkout, so the professional was paid for the
+ * last milestone alone. Earlier milestones read their payout from the
+ * per-payment ledger (written when each charge succeeded), else their own
+ * Payment row.
+ */
+const paidMilestonePayouts = async (booking: any): Promise<MilestonePayoutEntry[]> => {
+  const milestones: any[] = Array.isArray(booking.milestonePayments) ? booking.milestonePayments : [];
+  if (!milestones.length) return [];
+  const ledgerDoc: any = await Booking.findById(booking._id).select('+paymentDiscountLedger').lean();
+  const ledger: any[] = Array.isArray(ledgerDoc?.paymentDiscountLedger) ? ledgerDoc.paymentDiscountLedger : [];
+  const rows: any[] = await Payment.find({ booking: booking._id, milestoneIndex: { $ne: null } }).lean();
+  const currentIntent = booking.payment?.stripePaymentIntentId;
+  const entries: MilestonePayoutEntry[] = [];
+  milestones.forEach((milestone: any, index: number) => {
+    if (milestone?.status !== 'paid') return;
+    const intentId = String(milestone.paidStripePaymentIntentId || milestone.stripePaymentIntentId || '');
+    const isCurrent = Boolean(intentId && intentId === currentIntent)
+      || (!intentId && booking.payment?.milestoneIndex === index);
+    const entry = ledger.find((candidate) => intentId && candidate.paymentIntentId === intentId)
+      || ledger.find((candidate) => candidate.milestoneIndex === index);
+    const row = rows.find((candidate) => intentId && candidate.stripePaymentIntentId === intentId)
+      || rows.find((candidate) => candidate.milestoneIndex === index);
+    const net = Number(isCurrent ? booking.payment?.professionalPayout : (entry?.professionalPayout ?? row?.professionalPayout));
+    const total = Number(isCurrent ? booking.payment?.totalWithVat : (entry?.totalWithVat ?? row?.totalWithVat));
+    if (!Number.isFinite(net) || net <= 0 || !Number.isFinite(total) || total <= 0) {
+      console.error(`[PAYOUT] Booking ${booking._id} milestone ${index} has no recorded payout or charge; it is not paid out.`);
+      return;
+    }
+    entries.push({
+      index,
+      intentId: intentId || String(currentIntent || ''),
+      net,
+      total,
+      isCurrent,
+      transferred: Boolean(milestone.payoutTransferId),
+      gross: Number.isFinite(Number(milestone.payoutGross)) ? Number(milestone.payoutGross) : undefined,
+    });
+  });
+  return entries;
+};
+
+/** Transfer one earlier milestone's payout from its own charge; idempotent per intent. */
+const transferEarlierMilestonePayout = async (
+  booking: any,
+  entry: MilestonePayoutEntry,
+  gross: number,
+  vat: number,
+  destination: string,
+): Promise<void> => {
+  const intent: any = await stripe.paymentIntents.retrieve(entry.intentId, { expand: ['latest_charge'] });
+  const latest = intent?.latest_charge;
+  const chargeId = typeof latest === 'string' ? latest : latest?.id;
+  if (!chargeId) throw new Error(`Milestone ${entry.index} charge is not available`);
+  const charge: any = await stripe.charges.retrieve(chargeId, { expand: ['balance_transaction'] });
+  const balance: any = typeof charge?.balance_transaction === 'string'
+    ? await stripe.balanceTransactions.retrieve(charge.balance_transaction)
+    : charge?.balance_transaction;
+  const currency = String(balance?.currency || charge?.currency || booking.payment?.currency || 'EUR').toLowerCase();
+  const settled = Number(balance?.amount);
+  const amount = Number.isFinite(settled) && settled > 0
+    ? Math.round(settled * (gross / entry.total))
+    : convertToStripeAmount(gross, currency);
+  if (!(amount > 0) || (Number.isFinite(settled) && settled > 0 && amount > settled)) {
+    throw new Error(`Milestone ${entry.index} payout does not reconcile to its settled charge`);
+  }
+  const transfer = await stripe.transfers.create({
+    amount,
+    currency,
+    destination,
+    source_transaction: chargeId,
+    metadata: {
+      ...buildTransferMetadata(
+        booking._id.toString(),
+        booking.bookingNumber || '',
+        '',
+        STRIPE_CONFIG.environment as 'production' | 'test'
+      ),
+      type: 'milestone_payout',
+      milestoneIndex: String(entry.index),
+      paymentIntentId: entry.intentId,
+    },
+    description: `Payout for Booking #${booking.bookingNumber} (milestone ${entry.index + 1})`,
+  }, {
+    idempotencyKey: `milestone-payout:${booking._id}:${entry.intentId}:${amount}`,
+  });
+  const now = new Date();
+  booking.set(`milestonePayments.${entry.index}.payoutTransferId`, transfer.id);
+  booking.set(`milestonePayments.${entry.index}.payoutTransferAmount`, amount);
+  booking.set(`milestonePayments.${entry.index}.payoutTransferCurrency`, currency.toUpperCase());
+  booking.set(`milestonePayments.${entry.index}.payoutGross`, gross);
+  booking.set(`milestonePayments.${entry.index}.payoutVat`, vat);
+  booking.set(`milestonePayments.${entry.index}.payoutTransferredAt`, now);
+  await booking.save();
+  await Payment.updateOne(
+    { booking: booking._id, milestoneIndex: entry.index },
+    { $set: {
+      status: 'completed',
+      stripeChargeId: chargeId,
+      stripeTransferId: transfer.id,
+      transferStatus: 'succeeded',
+      transferAmount: amount,
+      transferCurrency: currency.toUpperCase(),
+      transferredAt: now,
+    } },
+  );
 };
 
 /**
@@ -1329,8 +1498,60 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
       };
     }
 
+    // 13B / 25a round 3b: the professional is paid what the self-bill states,
+    // i.e. their price plus their VAT (0 under reverse charge). The transfer
+    // used to carry the price only, so every SUP invoice kept the VAT due.
+    let supplierVat: SupplierPayoutVatRate;
+    try {
+      supplierVat = await resolveSupplierPayoutVatRate(booking._id);
+    } catch (vatError: any) {
+      // Never block the payout itself: pay the price as before and leave the
+      // VAT visible as due on the self-bill for a manual follow-up.
+      console.error(`[PAYOUT] Supplier VAT could not be resolved for booking ${booking._id}; paying out without VAT:`, vatError?.message || vatError);
+      supplierVat = { rate: 0, reverseCharge: true };
+    }
+    // 19D round 3b: a milestone booking pays out every paid milestone, each
+    // from its own charge; booking.payment only describes the last one.
+    const milestonePayouts = await paidMilestonePayouts(booking);
+    const earlierMilestones = milestonePayouts.filter((entry) => !entry.isCurrent);
+    // An extra-cost payout already carrying its VAT is part of the same
+    // self-bill: one VAT rounding over the whole self-bill, and the last
+    // transfer takes the remainder, so the transfers add up to its total.
+    const extraNet = booking.payment.extraCostProfessionalPayoutVat != null && Number(booking.extraCostTotal) > 0
+      ? Math.max(0, Number(booking.payment.extraCostProfessionalPayout) || 0)
+      : 0;
+    const extraVat = extraNet > 0 ? Math.max(0, Number(booking.payment.extraCostProfessionalPayoutVat) || 0) : 0;
+    let earlierGross = 0;
+    for (const entry of earlierMilestones) {
+      const vat = supplierVatOn(entry.net, supplierVat);
+      const gross = entry.transferred && entry.gross != null ? entry.gross : roundPayoutMoney(entry.net + vat);
+      if (!entry.transferred) {
+        try {
+          await transferEarlierMilestonePayout(booking, entry, gross, vat, destinationAccountId);
+        } catch (milestoneError: any) {
+          console.error(`[PAYOUT] Milestone ${entry.index} transfer failed for booking ${booking._id}:`, milestoneError?.message || milestoneError);
+          return {
+            success: false,
+            error: {
+              code: 'TRANSFER_FAILED',
+              message: 'Payment captured but the transfer of an earlier milestone to the professional failed. Retry the transfer after correcting the issue.',
+            },
+          };
+        }
+      }
+      earlierGross = roundPayoutMoney(earlierGross + gross);
+    }
+    const selfBillNet = roundPayoutMoney(
+      earlierMilestones.reduce((sum, entry) => sum + entry.net, 0) + payoutMajorAmount + extraNet,
+    );
+    const selfBillGross = roundPayoutMoney(selfBillNet + supplierVatOn(selfBillNet, supplierVat));
+    const payoutVat = supplierVat.reverseCharge
+      ? 0
+      : Math.max(0, roundPayoutMoney(selfBillGross - earlierGross - extraNet - extraVat - payoutMajorAmount));
+    const payoutGrossAmount = roundPayoutMoney(payoutMajorAmount + payoutVat);
+
     let transferCurrency = bookingCurrency;
-    let transferAmount = convertToStripeAmount(payoutMajorAmount, transferCurrency);
+    let transferAmount = convertToStripeAmount(payoutGrossAmount, transferCurrency);
     let sourceTransaction = latestChargeId;
 
     // If Stripe settled the charge in another currency (e.g., USD), source_transaction transfers
@@ -1360,7 +1581,7 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
         if (!Number.isFinite(bookingTotal) || bookingTotal <= 0) {
           throw new Error('Reconciled booking total is missing or invalid');
         }
-        const payoutRatio = payoutMajorAmount / bookingTotal;
+        const payoutRatio = payoutGrossAmount / bookingTotal;
         transferAmount = Math.round(balanceTransaction.amount * payoutRatio);
         if (transferAmount <= 0 || transferAmount > balanceTransaction.amount) {
           throw new Error('Professional payout does not reconcile to a valid settled Stripe amount');
@@ -1445,7 +1666,7 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
       await booking.save();
 
       await Payment.findOneAndUpdate(
-        { booking: booking._id },
+        paymentRowFilter(booking),
         buildPaymentUpsertBase(booking, {
           status: 'completed',
           transferStatus: 'failed',
@@ -1484,6 +1705,12 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
     booking.payment.stripeDestinationPayment = transfer.destination_payment as string;
     booking.payment.transferCurrency = transferCurrency.toUpperCase();
     booking.payment.transferAmount = transferAmount;
+    booking.payment.professionalPayoutVat = payoutVat;
+    booking.payment.payoutTransferredGross = roundPayoutMoney(earlierGross + payoutGrossAmount);
+    booking.payment.payoutTransferredVat = roundPayoutMoney(
+      payoutVat + milestonePayouts.filter((entry) => !entry.isCurrent)
+        .reduce((sum, entry) => sum + (Number((booking.milestonePayments as any)?.[entry.index]?.payoutVat) || 0), 0),
+    );
     booking.payment.transferStatus = 'succeeded';
     booking.payment.transferFailureReason = undefined;
     booking.payment.transferAttemptedAt = new Date();
@@ -1491,7 +1718,7 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
     await booking.save();
 
     await Payment.findOneAndUpdate(
-      { booking: booking._id },
+      paymentRowFilter(booking),
       buildPaymentUpsertBase(booking, {
         status: 'completed',
         stripePaymentIntentId: booking.payment.stripePaymentIntentId,

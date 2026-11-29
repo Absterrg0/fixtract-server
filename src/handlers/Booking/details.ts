@@ -103,6 +103,13 @@ export const buildDetailsForBookingDocument = async (params: {
         paymentIntentId: entry.paymentIntentId,
         currency: entry.currency,
         totalWithVat: entry.totalWithVat,
+        // 19D round 3b: the milestone's own record in the payment records.
+        netAmount: entry.netAmount,
+        vatAmount: entry.vatAmount,
+        vatRate: entry.vatRate,
+        reverseCharge: entry.reverseCharge,
+        ...(viewerRole !== 'customer' ? { professionalPayout: entry.professionalPayout } : {}),
+        ...(viewerRole === 'admin' ? { platformCommission: entry.platformCommission } : {}),
       })),
     __cancellationRequests: adminAccess && !adminAccess.cancellations ? [] : cancellations,
     // Append-only status archive (models/bookingEvent), merged into the activity timeline.

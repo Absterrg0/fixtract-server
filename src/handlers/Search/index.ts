@@ -57,7 +57,7 @@ import { contentLocaleOf, loadContentTranslations } from "../../utils/contentTra
 import { collectProjectCardTexts } from "../../utils/contentTranslation/texts";
 import PlatformSettings from "../../models/platformSettings";
 import LoyaltyConfig from "../../models/loyaltyConfig";
-import { getCurrentTier } from "../../utils/loyaltySystem";
+import { getCurrentTier, preferredCustomerLevelName } from "../../utils/loyaltySystem";
 import { withSignedProjectMediaList } from "../../utils/projectMedia";
 import { getCountryCode } from "../../utils/geocoding";
 import { getCheckoutCommissionPercent } from "../../utils/checkoutCommission";
@@ -155,7 +155,7 @@ export const search = async (req: Request, res: Response) => {
       // Match checkout: a disabled program or a missing tier list grants no
       // discount, and a missing config must not 500 the public route.
       if (config.globalSettings?.isEnabled && tiers.length > 0) {
-        const preferred = req.user.manualCustomerLevelOverride || req.user.loyaltyLevel;
+        const preferred = preferredCustomerLevelName(req.user);
         const tier = tiers.find(tier => tier.name === preferred) || getCurrentTier(tiers, req.user.totalSpent || 0);
         // `getCurrentTier` can return nothing for an unmatched or inactive
         // lowest tier; that must not 500 the public route.

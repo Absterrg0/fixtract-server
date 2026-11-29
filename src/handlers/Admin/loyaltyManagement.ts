@@ -7,7 +7,7 @@ import ProfessionalLevelConfig from "../../models/professionalLevelConfig";
 import Payment from "../../models/payment";
 import Booking from "../../models/booking";
 import Project from "../../models/project";
-import { calculateLoyaltyStatus } from "../../utils/loyaltySystem";
+import { calculateLoyaltyStatus, higherLoyaltyLevel } from "../../utils/loyaltySystem";
 import { buildSettledTransferExpression } from "../../utils/paymentSafety";
 import { addPoints, deductPoints } from "../../utils/pointsSystem";
 import { updateProfessionalLevel } from "../../utils/professionalLevelSystem";
@@ -158,7 +158,7 @@ export const recalculateCustomerTiers = async (req: Request, res: Response, next
 
         const VALID_LEVELS = new Set(['Bronze', 'Silver', 'Gold', 'Platinum', 'Diamond']);
         const computedLevel = (VALID_LEVELS.has(loyaltyStatus.level) ? loyaltyStatus.level : 'Bronze') as any;
-        customer.loyaltyLevel = customer.manualCustomerLevelOverride || computedLevel;
+        customer.loyaltyLevel = (higherLoyaltyLevel(customer.manualCustomerLevelOverride, computedLevel) || computedLevel) as any;
         customer.lastLoyaltyUpdate = new Date();
 
         await customer.save();
