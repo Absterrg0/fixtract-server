@@ -2531,6 +2531,65 @@ const calculateBufferEnd = (
 };
 
 /**
+ * The day-mode buffer that follows an execution ending on `executionEndDayKey`
+ * (YYYY-MM-DD in the schedule zone), computed exactly like a new booking's
+ * window (buildProjectScheduleWindow): the buffer starts the next day and runs
+ * for the project's buffer duration in working days. Used when the planning
+ * board moves the last execution day, so the execution end never absorbs the
+ * buffer and the buffer is kept in its own fields (FT3.2 #22c round 3b).
+ * Returns null for hour-mode executions or a project without a buffer.
+ */
+export const buildDayModeBufferAfterExecution = async ({
+  project,
+  professional,
+  subprojectIndex,
+  executionEndDayKey,
+  timeZone,
+  durationOverride,
+  quantity = 1,
+  excludeBookingId,
+}: {
+  project: any;
+  professional: any;
+  subprojectIndex?: number;
+  executionEndDayKey: string;
+  timeZone: string;
+  durationOverride?: DurationOverride;
+  quantity?: number;
+  excludeBookingId?: string;
+}): Promise<{ scheduledBufferStartDate: Date; scheduledBufferEndDate: Date; scheduledBufferUnit: DurationUnit } | null> => {
+  const parts = executionEndDayKey.split("-").map(Number);
+  if (parts.length !== 3 || parts.some((part) => !Number.isFinite(part))) return null;
+  const availability = resolveAvailability(professional?.companyAvailability);
+  const durations = resolveScheduleDurations(project, subprojectIndex, durationOverride, quantity, availability);
+  if (!durations?.execution?.value || durations.execution.unit === "hours") return null;
+  if (!durations.buffer?.value || durations.buffer.value <= 0) return null;
+  const blocked = await buildBlockedData(project, professional, timeZone, undefined, excludeBookingId);
+  const executionEndDay = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+  const executionEndMinutes =
+    getWorkingHoursForDate(availability, executionEndDay).endMinutes ??
+    parseTimeToMinutes(DEFAULT_AVAILABILITY.monday.endTime) ??
+    1020;
+  const executionEndZoned = buildZonedTime(executionEndDay, executionEndMinutes);
+  const bufferStartZoned = getBufferStartZoned(executionEndZoned, durations.execution.unit, durations.buffer);
+  if (!bufferStartZoned) return null;
+  const bufferEndZoned = calculateBufferEnd(
+    executionEndZoned,
+    durations.buffer,
+    durations.execution.unit,
+    availability,
+    blocked.blockedDates,
+    blocked.blockedRanges,
+    timeZone,
+  );
+  return {
+    scheduledBufferStartDate: fromZonedTime(bufferStartZoned, timeZone),
+    scheduledBufferEndDate: fromZonedTime(bufferEndZoned, timeZone),
+    scheduledBufferUnit: durations.buffer.unit,
+  };
+};
+
+/**
  * Cooperative cancellation and a wall-clock budget for a schedule search.
  * The day search is synchronous CPU work, so a caller's timer alone
  * (Promise.race) cannot stop it.
