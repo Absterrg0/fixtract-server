@@ -265,6 +265,19 @@ describeDb('FT3 #12 round 3b: points redeemed at checkout (disposable Mongo)', (
     expect(summary.groups[0].byType.points).toBe(135);
   });
 
+  // Staging finding: clamping to the EUR 0.50 Stripe minimum scaled the points
+  // discount to EUR 99.50 while only 99 whole points were taken.
+  it('the points discount always equals the whole points spent when clamped to the Stripe minimum', async () => {
+    await setWallet(135);
+    const booking = await seedBooking({ quote: { amount: 100, currency: 'EUR', description: 'Quote' } });
+    const intent = await createPaymentIntent(String(booking._id), String(customerId), 135);
+    expect(intent.success).toBe(true);
+    const stored = await storedDiscount(booking._id);
+    expect(Number.isInteger(stored.pointsRedeemed)).toBe(true);
+    expect(stored.pointsDiscountAmount).toBe(stored.pointsRedeemed);
+    expect(await walletOf()).toBe(135 - stored.pointsRedeemed);
+  });
+
   it('concurrent checkouts reserve at most the balance', async () => {
     await setWallet(135);
     const [a, b] = [await seedBooking(), await seedBooking()];

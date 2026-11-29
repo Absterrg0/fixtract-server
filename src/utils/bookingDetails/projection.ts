@@ -248,6 +248,16 @@ const withCustomerCheckoutTotal = async (
   };
 };
 
+// Mongoose schema defaults (currency, selectedOptions: []) recreate an empty
+// stub after a handler clears an incomplete snapshot (e.g. quotation bookings).
+// A stub carries no pricing data, so it is "no snapshot", not an incomplete one.
+const hasCheckoutSnapshotData = (snapshot: any): boolean => {
+  if (!snapshot) return false;
+  if (snapshot.pricingType) return true;
+  if (['unitAmount', 'quantity', 'baseSubtotal', 'extraOptionsTotal', 'totalAmount'].some((key) => num(snapshot[key]) != null)) return true;
+  return Array.isArray(snapshot.selectedOptions) && snapshot.selectedOptions.length > 0;
+};
+
 const mapCheckoutSnapshot = (snapshot: any): CheckoutSnapshotDto | null => {
   if (!snapshot) return null;
   const hasCore =
@@ -1090,7 +1100,7 @@ const buildPayments = async (params: {
   }));
 
   const checkout = await withCustomerCheckoutTotal(mapCheckoutSnapshot(booking.checkoutSnapshot), booking.checkoutSnapshot, viewerRole);
-  if (!checkout && booking.checkoutSnapshot) {
+  if (!checkout && hasCheckoutSnapshotData(booking.checkoutSnapshot)) {
     notices.push(notice('CHECKOUT_SNAPSHOT_INCOMPLETE', 'warning', 'booking_snapshot'));
   }
   if (!payments.length && !fallbackPayment) {
@@ -1232,7 +1242,7 @@ export const buildBookingDetails = async (params: {
     captured?.checkoutSnapshot || booking.checkoutSnapshot,
     viewerRole,
   );
-  if (!checkout && (captured?.checkoutSnapshot || booking.checkoutSnapshot)) {
+  if (!checkout && hasCheckoutSnapshotData(captured?.checkoutSnapshot || booking.checkoutSnapshot)) {
     snapshotNotices.push(notice('CHECKOUT_SNAPSHOT_INCOMPLETE', 'warning', 'booking_snapshot'));
   }
 

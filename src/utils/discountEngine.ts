@@ -297,6 +297,8 @@ export const calculateAutoDiscount = async (
     if (pointsDiscount.conversionRate > 0) {
       const scaledPoints = Math.floor(pointsDiscount.discountAmount / pointsDiscount.conversionRate);
       pointsDiscount.pointsUsed = Math.min(pointsDiscount.pointsUsed, scaledPoints);
+      // Whole points only: the euro amount must match the points actually spent.
+      pointsDiscount.discountAmount = roundToTwo(pointsDiscount.pointsUsed * pointsDiscount.conversionRate);
     }
     totalDiscount = roundToTwo(
       loyaltyDiscount.amount + repeatBuyerDiscount.amount + pointsDiscount.discountAmount + (codeDiscount?.amount || 0)
