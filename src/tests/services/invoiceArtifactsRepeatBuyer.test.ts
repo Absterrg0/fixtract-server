@@ -246,11 +246,8 @@ describe("25a/25b — repeat-buyer discount in the customer UBL invoice", () => 
 });
 
 describe("25a — repeat-buyer discount on the supplier self-bill", () => {
-  it.each([
-    ["recorded payout", { professionalPayout: 237.5 }],
-    ["legacy row without a recorded payout", {}],
-  ])("%s: full-price line, the supplier share as its own discount, net unchanged", async (_label, payment) => {
-    const booking = supplierBooking(payment);
+  it("payout recorded under the old rule (250 - 13.75 / 1.10): full-price line, the deducted 12.50 as its own discount, net = payout", async () => {
+    const booking = supplierBooking({ professionalPayout: 237.5 });
     const xml = buildUblInvoiceXml(booking, "SUP-2026-000200", new Date("2026-10-15T00:00:00Z"), {
       selfBilling: true,
       platform,
@@ -274,6 +271,34 @@ describe("25a — repeat-buyer discount on the supplier self-bill", () => {
     expect(text).toContain("287.38");
     expect(text).not.toContain("237.50 ");
     expect(text).not.toContain("13.75");
+  });
+
+  it.each([
+    ["recorded payout (current rule)", { professionalPayout: 236.25 }],
+    ["legacy row without a recorded payout", {}],
+  ])("%s: full-price line, the whole customer discount (professional-funded) as its own line", async (_label, payment) => {
+    const booking = supplierBooking(payment);
+    const xml = buildUblInvoiceXml(booking, "SUP-2026-000200", new Date("2026-10-15T00:00:00Z"), {
+      selfBilling: true,
+      platform,
+    });
+    const facts = expectCompliantUbl(xml);
+    expect(facts.lines.map((line) => line.amount)).toEqual([250]);
+    expect(facts.allowances).toEqual([
+      expect.objectContaining({ reason: "Repeat buyer discount", amount: 13.75, rate: 21 }),
+    ]);
+    // FT3.2 #25a: net = 250 - 13.75 = 236.25; VAT 49.61; total 285.86.
+    expect(facts.taxExclusive).toBe(236.25);
+    expect(facts.taxTotal).toBe(49.61);
+    expect(facts.taxInclusive).toBe(285.86);
+
+    const text = await pdfText(booking, "self_bill");
+    expect(text).toContain("250.00");
+    expect(text.split("Repeat buyer discount")).toHaveLength(2);
+    expect(text).toContain("13.75");
+    expect(text).toContain("49.61");
+    expect(text).toContain("285.86");
+    expect(text).not.toContain("12.50");
   });
 
   it("splits a refund-scaled supplier line without moving the net by a cent", async () => {

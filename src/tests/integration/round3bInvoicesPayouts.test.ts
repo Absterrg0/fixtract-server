@@ -7,8 +7,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
  * amounts. Stripe and notifications are stand-ins; Odoo is never called.
  *
  * - 25a: repeat-buyer discount on the SUP invoice of a direct checkout
- *   (25 m2 x EUR 10, commission 11.75 %): full-price first line, the
- *   professional's share of the discount as its own line, paid = total.
+ *   (25 m2 x EUR 10, commission 11.75 %): full-price first line, the whole
+ *   customer repeat-buyer discount (13.98, configured by the professional on
+ *   their project, so professional-funded) as its own line, paid = total.
  * - 25b: the UBL / Odoo vendor-bill lines carry 25 x 10.00 and the discount.
  * - 13A: extra cost reduced 80 -> 50 by an admin; the customer invoice shows
  *   50 + commission = 55.88 (was 34.93).
@@ -150,8 +151,12 @@ const seedRepeatBuyerBooking = async (overrides: Record<string, any> = {}, payme
       vatRate: 21,
       totalWithVat: 307.74,
       reverseCharge: false,
-      platformCommission: 5.65,
-      professionalPayout: 237.49,
+      // FT3.2 #25a (client): the professional bears the whole repeat-buyer
+      // discount: 250 - 13.98 = 236.02. Commission on the undiscounted price
+      // (279.50 - 250 = 29.50) less the platform-funded loyalty 2.80 and code
+      // 8.39 = 18.31. 236.02 + 18.31 = 254.33 = customer net.
+      platformCommission: 18.31,
+      professionalPayout: 236.02,
       transferStatus: 'pending',
       vatBreakdown: [{ description: 'Paint Interior Walls Priced per m²', netAmount: 254.33, vatRate: 21, vatAmount: 53.41, totalAmount: 307.74 }],
       discount: {
@@ -221,24 +226,25 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
 
   // ── 25a / 25b ────────────────────────────────────────────────────────────
   it('25a: the SUP first line is 25 x 10.00 = 250.00 and the repeat-buyer discount its own line', async () => {
-    const id = await seedRepeatBuyerBooking({}, { status: 'completed', transferStatus: 'succeeded', professionalPayoutVat: 49.87, payoutTransferredGross: 287.36 });
+    const id = await seedRepeatBuyerBooking({}, { status: 'completed', transferStatus: 'succeeded', professionalPayoutVat: 49.56, payoutTransferredGross: 285.58 });
     const booking = await loadForInvoice(id);
     const text = pdfText((await generateBookingInvoice(booking, { kind: 'self_bill' })).pdfBuffer);
     // Before: "9.44 236.02" (old) / "10.06 251.47" (commission read as 0).
     expect(text).toMatch(/25 m²\D{0,3}10\.00\D{0,3}250\.00/);
     expect(text).not.toContain('10.06');
-    // The professional's share of the customer's 13.98: 13.98 / 1.1175 = 12.51,
-    // exactly what the payout deducted (250 - 12.51 = 237.49).
-    expect(text).toContain('-12.51');
-    expect(text).not.toContain('13.98');
-    // Net 250 + 10 - 12.51 = 247.49, VAT 51.97, total 299.46; fully paid out.
-    expect(text).toContain('51.97');
-    expect(text).toContain('299.46');
-    expect(getInvoicePayment(booking, 'supplier', 299.46)).toEqual({ paidAmount: 299.46, settled: true });
+    expect(text).not.toContain('236.02');
+    // The client: the discount is the customer's full 13.98, on its own line,
+    // exactly what the payout deducted (250 - 13.98 = 236.02).
+    expect(text).toContain('-13.98');
+    expect(text).not.toContain('12.51');
+    // Net 250 + 10 - 13.98 = 246.02, VAT 51.66, total 297.68; fully paid out.
+    expect(text).toContain('51.66');
+    expect(text).toContain('297.68');
+    expect(getInvoicePayment(booking, 'supplier', 297.68)).toEqual({ paidAmount: 297.68, settled: true });
   });
 
   it('25b: the UBL and the Odoo vendor-bill lines carry the full unit price and the discount', async () => {
-    const id = await seedRepeatBuyerBooking({}, { status: 'completed', transferStatus: 'succeeded', professionalPayoutVat: 49.87, payoutTransferredGross: 287.36 });
+    const id = await seedRepeatBuyerBooking({}, { status: 'completed', transferStatus: 'succeeded', professionalPayoutVat: 49.56, payoutTransferredGross: 285.58 });
     const booking = await loadForInvoice(id);
     const xml = buildUblInvoiceXml(booking, 'SUP-2026-000019', new Date('2026-10-24T00:00:00Z'), { selfBilling: true, platform });
     // Before: one line 25 x 9.4408 = 236.02 and no discount (Odoo screenshot).
@@ -246,17 +252,18 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
       expect.objectContaining({ quantity: 25, price: 10, amount: 250 }),
       expect.objectContaining({ quantity: 1, price: 10, amount: 10 }),
     ]);
-    expect(allowances(xml)).toEqual([{ reason: 'Repeat buyer discount', amount: 12.51 }]);
-    expect(amount(xml, 'TaxExclusiveAmount')).toBe(247.49);
-    expect(amount(xml, 'TaxInclusiveAmount')).toBe(299.46);
-    expect(amount(xml, 'PrepaidAmount')).toBe(299.46);
+    expect(allowances(xml)).toEqual([{ reason: 'Repeat buyer discount', amount: 13.98 }]);
+    expect(amount(xml, 'TaxExclusiveAmount')).toBe(246.02);
+    expect(amount(xml, 'TaxAmount')).toBe(51.66);
+    expect(amount(xml, 'TaxInclusiveAmount')).toBe(297.68);
+    expect(amount(xml, 'PrepaidAmount')).toBe(297.68);
     expect(amount(xml, 'PayableAmount')).toBe(0);
     // The Odoo vendor bill is built from these lines (peppolDispatch).
     const odooLines = getPeppolLineItems(getPricingLinesForUbl(booking, { selfBilling: true, platform }));
     expect(odooLines).toEqual([
       expect.objectContaining({ description: 'Paint Interior Walls Priced per m²', price: 250, quantity: 25, unitPrice: 10 }),
       expect.objectContaining({ description: 'Extra cost: Unit-based adjustment - yes', price: 10, quantity: 1, unitPrice: 10 }),
-      expect.objectContaining({ description: 'Repeat buyer discount', price: -12.51 }),
+      expect.objectContaining({ description: 'Repeat buyer discount', price: -13.98 }),
     ]);
   });
 
@@ -272,21 +279,40 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
     expect(text).toContain('321.13');
   });
 
+  it('25a: a booking paid out under the old rule (250 - 12.51) still shows 25 x 10.00 and total = payout', async () => {
+    const id = await seedRepeatBuyerBooking({}, {
+      status: 'completed', transferStatus: 'succeeded', professionalPayout: 237.49, platformCommission: 5.65,
+      professionalPayoutVat: 49.87, payoutTransferredGross: 287.36,
+    });
+    const booking = await loadForInvoice(id);
+    const text = pdfText((await generateBookingInvoice(booking, { kind: 'self_bill' })).pdfBuffer);
+    expect(text).toMatch(/25 m²\D{0,3}10\.00\D{0,3}250\.00/);
+    expect(text).not.toContain('10.06');
+    expect(text).toContain('-12.51');
+    expect(text).toContain('299.46');
+    const xml = buildUblInvoiceXml(booking, 'SUP-LEGACY', new Date(), { selfBilling: true, platform });
+    expect(invoiceLines(xml)[0]).toMatchObject({ quantity: 25, price: 10, amount: 250 });
+    expect(allowances(xml)).toEqual([{ reason: 'Repeat buyer discount', amount: 12.51 }]);
+    expect(amount(xml, 'TaxInclusiveAmount')).toBe(299.46);
+    expect(amount(xml, 'PayableAmount')).toBe(0);
+  });
+
   it('25a / 13B: the payout carries the supplier VAT, so the self-bill is fully paid', async () => {
     const id = await seedRepeatBuyerBooking();
     stripeMocks.chargeRetrieve.mockResolvedValue(stripeCharge(`ch_${id}`, 30774));
     const result = await captureAndTransferPayment(String(id));
     expect(result).toEqual({ success: true });
-    // 237.49 + 21 % VAT. The extra cost already carried 10.00 + 2.10, so the
+    // 236.02 + 21 % VAT. The extra cost already carried 10.00 + 2.10, so the
     // booking payout takes the remainder of one VAT rounding over the
-    // self-bill: 299.46 - 12.10 - 237.49 = 49.87. Before: 23749 (no VAT).
+    // self-bill (246.02 -> VAT 51.66): 297.68 - 12.10 - 236.02 = 49.56.
+    // Before: 23749 (no VAT, and the old 12.51 share).
     expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(1);
-    expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 28736, currency: 'eur', destination: 'acct_r3b', source_transaction: `ch_${id}` });
+    expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 28558, currency: 'eur', destination: 'acct_r3b', source_transaction: `ch_${id}` });
     const stored: any = await Booking.findById(id).lean();
-    expect(stored.payment).toMatchObject({ transferStatus: 'succeeded', professionalPayoutVat: 49.87, payoutTransferredGross: 287.36 });
+    expect(stored.payment).toMatchObject({ transferStatus: 'succeeded', professionalPayoutVat: 49.56, payoutTransferredGross: 285.58 });
     const booking = await loadForInvoice(id);
     // Before: "Paid via Fixtract 247.49, amount due 50.19".
-    expect(getInvoicePayment(booking, 'supplier', 299.46)).toEqual({ paidAmount: 299.46, settled: true });
+    expect(getInvoicePayment(booking, 'supplier', 297.68)).toEqual({ paidAmount: 297.68, settled: true });
   });
 
   // ── 13B ──────────────────────────────────────────────────────────────────
@@ -307,16 +333,16 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
     );
     stripeMocks.chargeRetrieve.mockResolvedValue(stripeCharge(`ch_${id}`, 30774));
     expect(await captureAndTransferPayment(String(id))).toEqual({ success: true });
-    // 237.49 + 49.87 VAT. Before: 23749.
-    expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 28736 });
+    // 236.02 + 49.56 VAT. Before: 23749.
+    expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 28558 });
     const booking = await loadForInvoice(id);
     const text = pdfText((await generateBookingInvoice(booking, { kind: 'self_bill' })).pdfBuffer);
     expect(text).not.toContain('Extra cost');
     expect(text).toMatch(/25 m²\D{0,3}10\.00\D{0,3}250\.00/);
     expect(text).not.toContain('10.06');
-    // 250 - 12.51 = 237.49, VAT 49.87, total 287.36, paid in full.
-    expect(text).toContain('287.36');
-    expect(getInvoicePayment(booking, 'supplier', 287.36)).toEqual({ paidAmount: 287.36, settled: true });
+    // 250 - 13.98 = 236.02, VAT 49.56, total 285.58, paid in full.
+    expect(text).toContain('285.58');
+    expect(getInvoicePayment(booking, 'supplier', 285.58)).toEqual({ paidAmount: 285.58, settled: true });
     const xml = buildUblInvoiceXml(booking, 'SUP-13B', new Date(), { selfBilling: true, platform });
     expect(invoiceLines(xml)).toEqual([expect.objectContaining({ quantity: 25, price: 10, amount: 250 })]);
     expect(amount(xml, 'PayableAmount')).toBe(0);

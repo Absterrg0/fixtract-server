@@ -28,7 +28,7 @@ import {
   resolveCustomerExtraCostScale,
   apportionCents,
   scaledSupplierRepeatBuyerDiscount,
-  supplierRepeatBuyerDiscount,
+  resolveSupplierRepeatBuyerDiscount,
   type InvoiceAccountingLine,
 } from "../utils/invoiceAccounting";
 import {
@@ -735,7 +735,16 @@ const getRawPricingLinesForUbl = (
     // repeat-buyer share; the loyalty discount is not in it, so a discounted
     // ratio scaled the options down (F1-1: 141.67 instead of 150).
     const fullSupplierNet = basis.supplierServiceNet != null
-      ? supplierNet + supplierRepeatBuyerDiscount(basis.discount?.repeatBuyerAmount, commissionPercent)
+      ? supplierNet + resolveSupplierRepeatBuyerDiscount({
+          repeatBuyerAmount: basis.discount?.repeatBuyerAmount,
+          fullSupplierNet: calculateSupplierInvoiceNet({
+            quoteAmount: booking.quote?.amount,
+            checkoutSnapshot: booking.checkoutSnapshot,
+            selectedExtraOptions: booking.selectedExtraOptions,
+            quoteIncludesSelectedOptions: quoteAmountIncludesSelectedExtras(booking),
+          }),
+          recordedSupplierNet: basis.milestoneActive ? null : basis.supplierServiceNet,
+        })
       : supplierNet;
     const scale = fullSupplierNet > 0 ? fullCustomerNet / fullSupplierNet : 1;
     baseLinesAtFullPrice = true;
@@ -784,11 +793,16 @@ const getRawPricingLinesForUbl = (
     }
     // Same supplier share of the repeat-buyer discount as the PDF and the
     // payout: shown once, as its own allowance after the full-price line.
-    const supplierRepeatDiscount = supplierRepeatBuyerDiscount(
-      basis.discount?.repeatBuyerAmount,
-      // Same commission source as the PDF builder (generateBookingInvoice).
-      resolveInvoiceCommissionPercent(booking),
-    );
+    const supplierRepeatDiscount = resolveSupplierRepeatBuyerDiscount({
+      repeatBuyerAmount: basis.discount?.repeatBuyerAmount,
+      fullSupplierNet: calculateSupplierInvoiceNet({
+        quoteAmount: currentQuote?.totalAmount ?? booking.quote?.amount,
+        checkoutSnapshot: booking.checkoutSnapshot,
+        selectedExtraOptions: booking.selectedExtraOptions,
+        quoteIncludesSelectedOptions: quoteAmountIncludesSelectedExtras(booking),
+      }),
+      recordedSupplierNet: basis.milestoneActive ? null : basis.supplierServiceNet,
+    });
     const supplierNet = basis.supplierServiceNet ?? calculateSupplierInvoiceNet({
       quoteAmount: currentQuote?.totalAmount ?? booking.quote?.amount,
       checkoutSnapshot: booking.checkoutSnapshot,

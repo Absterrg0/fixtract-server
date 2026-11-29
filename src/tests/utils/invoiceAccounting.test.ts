@@ -3,6 +3,7 @@ import {
   calculateInvoiceSideTotals,
   calculateSupplierInvoiceNet,
   getCustomerExtraCostNet,
+  resolveSupplierRepeatBuyerDiscount,
   scaledSupplierRepeatBuyerDiscount,
   supplierRepeatBuyerDiscount,
 } from "../../utils/invoiceAccounting";
@@ -87,5 +88,17 @@ describe("supplier repeat-buyer discount (FT3 #25a)", () => {
     }
     expect(scaledSupplierRepeatBuyerDiscount(237.5, 0, 1)).toBe(0);
     expect(supplierRepeatBuyerDiscount(undefined, 10)).toBe(0);
+  });
+
+  it("FT3.2 #25a: the whole customer discount is the professional's, and the self-bill line follows the recorded payout", () => {
+    expect(supplierRepeatBuyerDiscount(13.98, 11.75)).toBe(13.98);
+    // Current rule: 250 - 13.98 = 236.02 paid out.
+    expect(resolveSupplierRepeatBuyerDiscount({ repeatBuyerAmount: 13.98, fullSupplierNet: 250, recordedSupplierNet: 236.02 })).toBe(13.98);
+    // Payout recorded under the old rule (13.98 / 1.1175 = 12.51): show what was deducted.
+    expect(resolveSupplierRepeatBuyerDiscount({ repeatBuyerAmount: 13.98, fullSupplierNet: 250, recordedSupplierNet: 237.49 })).toBe(12.51);
+    // No recorded payout, or one not explained by the discount: the full amount.
+    expect(resolveSupplierRepeatBuyerDiscount({ repeatBuyerAmount: 13.98, fullSupplierNet: 250, recordedSupplierNet: null })).toBe(13.98);
+    expect(resolveSupplierRepeatBuyerDiscount({ repeatBuyerAmount: 13.98, fullSupplierNet: 250, recordedSupplierNet: 200 })).toBe(13.98);
+    expect(resolveSupplierRepeatBuyerDiscount({ repeatBuyerAmount: 0, fullSupplierNet: 250, recordedSupplierNet: 237.49 })).toBe(0);
   });
 });

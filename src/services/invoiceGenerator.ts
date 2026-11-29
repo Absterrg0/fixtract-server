@@ -21,7 +21,7 @@ import {
   resolveCustomerExtraCostScale,
   apportionCents,
   scaledSupplierRepeatBuyerDiscount,
-  supplierRepeatBuyerDiscount,
+  resolveSupplierRepeatBuyerDiscount,
 } from "../utils/invoiceAccounting";
 import {
   formatVatAnswerWithUnit,
@@ -1008,13 +1008,22 @@ export async function generateBookingInvoice(
     + (Number(discount?.referralDiscountAmount) || 0),
   );
   const customerLoyaltyDiscountTotal = roundInvoiceMoney(serviceLoyaltyDiscount + extraCostLoyaltyDiscount);
-  // The supplier absorbs the repeat-buyer discount on their own (commission-
-  // exclusive) price, exactly as the payout does. The self-bill shows the full
-  // service price and that discount as its own row; the discount is deducted
-  // once, through the totals below, never folded into the line as well.
+  // The supplier bears the repeat-buyer discount they configured, exactly as
+  // the payout does (FT3.2 #25a round 3b: in full). The self-bill shows the
+  // full service price and the deducted discount as its own row; the discount
+  // is deducted once, through the totals below, never folded into the line.
   const supplierRepeatDiscount = manualLines?.length || exactCredit
     ? 0
-    : supplierRepeatBuyerDiscount(discount?.repeatBuyerAmount, commissionPercent);
+    : resolveSupplierRepeatBuyerDiscount({
+        repeatBuyerAmount: discount?.repeatBuyerAmount,
+        fullSupplierNet: calculateSupplierInvoiceNet({
+          quoteAmount: currentQuote?.totalAmount ?? booking.quote?.amount,
+          checkoutSnapshot: booking.checkoutSnapshot,
+          selectedExtraOptions: booking.selectedExtraOptions,
+          quoteIncludesSelectedOptions: quoteAmountIncludesSelectedExtras(booking as any),
+        }),
+        recordedSupplierNet: basis.milestoneActive ? null : basis.supplierServiceNet,
+      });
   const discounts: { label: string; amount: number }[] = manualLines?.length ? [] : selfBilling
     ? [] // Filled once the supplier service line is known (see below).
     : [

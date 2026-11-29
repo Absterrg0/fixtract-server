@@ -33,9 +33,31 @@ describe("calculateDiscountedPayouts", () => {
       20,
     );
 
-    expect(result.professionalPayout).toBe(90);
-    expect(result.platformCommission).toBe(18);
+    // FT3.2 #25a: the professional bears the whole (professional-configured)
+    // repeat-buyer discount; the commission is earned on the undiscounted
+    // price (100 x 20 %).
+    expect(result.professionalPayout).toBe(88);
+    expect(result.platformCommission).toBe(20);
     expect(result.customerPays).toBe(108);
+  });
+
+  it("FT3.2 #25a client case: 25 x 10 at 11.75 %, repeat 13.98 is deducted in full, loyalty/code stay platform-funded", () => {
+    const result = calculateDiscountedPayouts(
+      {
+        originalAmount: 279.5,
+        finalAmount: 254.33,
+        loyaltyDiscount: { amount: 2.8 },
+        repeatBuyerDiscount: { amount: 13.98 },
+        pointsDiscount: { discountAmount: 0 },
+        codeDiscount: { amount: 8.39 },
+      },
+      11.75,
+      250,
+    );
+    expect(result.professionalPayout).toBe(236.02);
+    // 279.50 - 250 = 29.50 commission, less platform-funded 2.80 + 8.39.
+    expect(result.platformCommission).toBe(18.31);
+    expect(Math.round((result.professionalPayout + result.platformCommission) * 100) / 100).toBe(254.33);
   });
 
   it("does not record a negative platform fee when discounts exceed commission", () => {

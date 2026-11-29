@@ -101,18 +101,43 @@ export const calculateSupplierInvoiceNet = (input: SupplierInvoiceBasisInput): n
 };
 
 /**
- * The supplier's share of a customer-facing repeat-buyer discount. The
- * discount is granted on the commission-inclusive customer price, while the
- * professional absorbs it on their own price (see calculateDiscountedPayouts):
- * the payout is reduced by `discount / (1 + commission%)`, rounded to cents.
- * The self-bill shows exactly that reduction, so its net equals the payout.
+ * The supplier's share of a customer-facing repeat-buyer discount: all of it
+ * (FT3.2 #25a round 3b). The professional configures that discount on their
+ * own project, so it is deducted in full from their price, exactly as the
+ * payout does (see calculateDiscountedPayouts); the self-bill shows the full
+ * price on the first line and this amount as its own discount line, so its
+ * net equals the payout. The commission argument is kept for call-site
+ * compatibility and no longer changes the amount.
  */
-export const supplierRepeatBuyerDiscount = (repeatBuyerAmount: unknown, commissionPercent: unknown): number => {
+export const supplierRepeatBuyerDiscount = (repeatBuyerAmount: unknown, _commissionPercent?: unknown): number => {
   const amount = Math.max(0, Number(repeatBuyerAmount) || 0);
   if (!(amount > 0)) return 0;
-  const multiplier = 1 + Math.max(0, Number(commissionPercent) || 0) / 100;
-  // Same rounding as calculateDiscountedPayouts, so the cents always match.
-  return Math.round((amount / multiplier) * 100) / 100;
+  return Math.round(amount * 100) / 100;
+};
+
+/**
+ * The repeat-buyer discount line of a self-bill whose service net is a
+ * recorded payout. The first line always shows the professional's full price
+ * (`fullSupplierNet`, before any discount) and the discount line is what the
+ * payout actually deducted from it, so the self-bill net equals the payout:
+ * the full customer amount for payouts recorded under the current rule, and
+ * the older commission-exclusive share (`amount / (1 + commission%)`) for
+ * bookings checked out before FT3.2 #25a (round 3b). A recorded payout that
+ * deducted more than the customer discount is not explained by it; the full
+ * customer amount is shown then.
+ */
+export const resolveSupplierRepeatBuyerDiscount = (input: {
+  repeatBuyerAmount: unknown;
+  fullSupplierNet?: number | null;
+  recordedSupplierNet?: number | null;
+}): number => {
+  const full = supplierRepeatBuyerDiscount(input.repeatBuyerAmount);
+  if (!(full > 0)) return 0;
+  const fullNet = Number(input.fullSupplierNet);
+  const recorded = input.recordedSupplierNet == null ? Number.NaN : Number(input.recordedSupplierNet);
+  if (!Number.isFinite(fullNet) || !(fullNet > 0) || !Number.isFinite(recorded)) return full;
+  const deducted = money(fullNet - recorded);
+  return deducted > 0 && deducted <= full + 0.005 ? deducted : full;
 };
 
 /**
