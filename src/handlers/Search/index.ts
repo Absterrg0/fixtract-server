@@ -52,7 +52,7 @@ import {
   type ProjectSearchDimensions,
 } from "../../utils/search/projectFilters";
 import { isRelevanceSort, sortProjectsByRelevance } from "../../utils/search/projectRelevance";
-import { earliestRealBookableMillis, isExplicitProjectSort, sortProjectsForSearch } from "../../utils/search/projectSort";
+import { cardScheduleProposal, earliestRealBookableMillis, isExplicitProjectSort, sortProjectsForSearch } from "../../utils/search/projectSort";
 import { CANDIDATE_PROJECTION, toSearchProjectCard, withCardImages } from "../../utils/search/projectCard";
 import { contentLocaleOf, loadContentTranslations } from "../../utils/contentTranslation/localize";
 import { collectProjectCardTexts } from "../../utils/contentTranslation/texts";
@@ -1174,8 +1174,9 @@ async function searchProjects(
           }
 
           // Get availability for each subproject (reuse pre-loaded professional)
-          const subprojectsWithAvailability = await Promise.all(
-            (project.subprojects || []).map(async (subproject: any, index: number) => {
+          const packages: any[] = project.subprojects || [];
+          const subprojectProposalsList = await Promise.all(
+            packages.map(async (subproject: any, index: number) => {
               try {
                 const subprojectProposals = cachedSchedule?.subprojects[index] ?? await buildProjectScheduleProposalsWithData(
                   project,
@@ -1193,26 +1194,38 @@ async function searchProjects(
                     executionDuration: subproject?.executionDuration,
                   });
                 }
-                return {
-                  ...subproject,
-                  firstAvailableDate: subprojectProposals?.earliestBookableDate || null,
-                  firstAvailableWindow: subprojectProposals?.earliestProposal
-                    ? {
-                      start: subprojectProposals.earliestProposal.start,
-                      end: subprojectProposals.earliestProposal.executionEnd || subprojectProposals.earliestProposal.end,
-                    }
-                    : null,
-                  shortestThroughputWindow: subprojectProposals?.shortestThroughputProposal
-                    ? {
-                      start: subprojectProposals.shortestThroughputProposal.start,
-                      end: subprojectProposals.shortestThroughputProposal.executionEnd || subprojectProposals.shortestThroughputProposal.end,
-                    }
-                    : null,
-                };
+                return { ok: true as const, proposals: subprojectProposals };
               } catch {
-                return subproject;
+                return { ok: false as const, proposals: null };
               }
             })
+          );
+          const subprojectsWithAvailability = packages.map((subproject: any, index: number) => {
+            const { ok, proposals: subprojectProposals } = subprojectProposalsList[index];
+            if (!ok) return subproject;
+            return {
+              ...subproject,
+              firstAvailableDate: subprojectProposals?.earliestBookableDate || null,
+              firstAvailableWindow: subprojectProposals?.earliestProposal
+                ? {
+                  start: subprojectProposals.earliestProposal.start,
+                  end: subprojectProposals.earliestProposal.executionEnd || subprojectProposals.earliestProposal.end,
+                }
+                : null,
+              shortestThroughputWindow: subprojectProposals?.shortestThroughputProposal
+                ? {
+                  start: subprojectProposals.shortestThroughputProposal.start,
+                  end: subprojectProposals.shortestThroughputProposal.executionEnd || subprojectProposals.shortestThroughputProposal.end,
+                }
+                : null,
+            };
+          });
+          // O2: the card's own date follows what the wizard books (a package
+          // when there are packages), not the package-less project proposal.
+          const cardProposals = cardScheduleProposal(
+            proposals,
+            subprojectProposalsList.map((entry) => entry.proposals),
+            packages.length > 0
           );
 
           return toSearchProjectCard({
@@ -1221,17 +1234,17 @@ async function searchProjects(
             projectAvgRating: projectRatings.avgRating,
             projectTotalReviews: projectRatings.totalReviews,
             subprojects: subprojectsWithAvailability,
-            firstAvailableDate: proposals?.earliestBookableDate || null,
-            firstAvailableWindow: proposals?.earliestProposal
+            firstAvailableDate: cardProposals?.earliestBookableDate || null,
+            firstAvailableWindow: cardProposals?.earliestProposal
               ? {
-                start: proposals.earliestProposal.start,
-                end: proposals.earliestProposal.executionEnd || proposals.earliestProposal.end,
+                start: cardProposals.earliestProposal.start,
+                end: cardProposals.earliestProposal.executionEnd || cardProposals.earliestProposal.end,
               }
               : null,
-            shortestThroughputWindow: proposals?.shortestThroughputProposal
+            shortestThroughputWindow: cardProposals?.shortestThroughputProposal
               ? {
-                start: proposals.shortestThroughputProposal.start,
-                end: proposals.shortestThroughputProposal.executionEnd || proposals.shortestThroughputProposal.end,
+                start: cardProposals.shortestThroughputProposal.start,
+                end: cardProposals.shortestThroughputProposal.executionEnd || cardProposals.shortestThroughputProposal.end,
               }
               : null,
           });

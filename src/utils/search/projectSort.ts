@@ -60,3 +60,26 @@ export function earliestRealBookableMillis(proposals: any[]): number | null {
   }
   return earliest;
 }
+
+/**
+ * The proposal behind a search card's "Available:" date and windows (round 4
+ * staging O2). The booking wizard always books a package when the project has
+ * packages, and only a package carries the preparation time, so the card uses
+ * the package proposal with the earliest real bookable date — the same rule
+ * the availability sort and date filter use. The project-level proposal is
+ * used only for a project without packages (what the wizard books then).
+ */
+export function cardScheduleProposal(main: any, subprojectProposals: any[], hasPackages: boolean): any | null {
+  const candidates = hasPackages ? subprojectProposals : [main];
+  const earliest = earliestRealBookableMillis(candidates);
+  if (earliest !== null) {
+    return candidates.find((proposal) =>
+      proposal?.earliestBookableDate &&
+      !proposal?._debug?.usedFallback &&
+      new Date(proposal.earliestBookableDate).getTime() === earliest
+    ) ?? null;
+  }
+  // Nothing bookable in the scan window: keep the (fallback) date it reports.
+  return candidates.find((proposal) => proposal?.earliestBookableDate) ?? null;
+}
+
