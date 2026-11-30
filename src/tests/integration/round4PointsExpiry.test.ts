@@ -187,4 +187,33 @@ describeDb('round 4 #4.3/#4.4: points expire per Loyalty & Points → Expiry Mon
     expect(shorter).toMatchObject({ skippedWouldExpire: 1, rebased: 0 });
     expect(await expiryOf(pro)).toBe('2027-04-19T09:00:00.000Z');
   });
+
+  // CodeRabbit (round 4): the repair wrote by _id only, so an earning that
+  // committed between its read and its write got its newer expiry replaced
+  // by the older target.
+  it('4.3 repair: a concurrent earning wins over the older re-based target', async () => {
+    const config = await PointsConfig.getCurrentConfig();
+    config.expiryMonths = 6;
+    await config.save();
+    await User.updateOne({ _id: pro }, { $set: { pointsExpiry: LEGACY_TWELVE_MONTHS } });
+    const concurrentExpiry = new Date('2027-05-30T10:00:00.000Z');
+    const realFindOne = PointTransaction.findOne.bind(PointTransaction);
+    const spy = vi.spyOn(PointTransaction, 'findOne').mockImplementation(((...args: any[]) => {
+      const query = (realFindOne as any)(...args);
+      const exec = query.exec.bind(query);
+      // addPoints commits a newer expiry while the repair is reading.
+      query.exec = async () => {
+        await User.updateOne({ _id: pro }, { $set: { pointsExpiry: concurrentExpiry } });
+        return exec();
+      };
+      return query;
+    }) as any);
+    try {
+      const report = await rebasePointsExpiries({ apply: true });
+      expect(report).toMatchObject({ rebased: 0, skippedChanged: 1 });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await expiryOf(pro)).toBe(concurrentExpiry.toISOString());
+  });
 });

@@ -130,7 +130,7 @@ export const rebasePointsExpiries = async ({ apply = false, now = new Date() }: 
   const config = await PointsConfig.getCurrentConfig();
   const months = resolvePointsExpiryMonths(config);
   const users = await User.find({ points: { $gt: 0 }, role: { $ne: 'employee' } }).select('_id points pointsExpiry').lean();
-  const report = { expiryMonths: months, scanned: users.length, unchanged: 0, rebased: 0, skippedNoEarning: 0, skippedWouldExpire: 0 };
+  const report = { expiryMonths: months, scanned: users.length, unchanged: 0, rebased: 0, skippedNoEarning: 0, skippedWouldExpire: 0, skippedChanged: 0 };
   for (const user of users) {
     const lastEarn = await PointTransaction.findOne({ userId: user._id, type: 'earn', source: { $ne: 'redemption' } })
       .sort({ createdAt: -1 }).select('createdAt').lean();
@@ -138,7 +138,16 @@ export const rebasePointsExpiries = async ({ apply = false, now = new Date() }: 
     const target = computePointsExpiry(new Date(lastEarn.createdAt), months);
     if (user.pointsExpiry && new Date(user.pointsExpiry).getTime() === target.getTime()) { report.unchanged++; continue; }
     if (target.getTime() <= now.getTime()) { report.skippedWouldExpire++; continue; }
-    if (apply) await User.updateOne({ _id: user._id }, { $set: { pointsExpiry: target } });
+    if (apply) {
+      // Only over the expiry that was read: a concurrent earning (addPoints)
+      // set a newer date that this older target must not overwrite. The next
+      // run recomputes from that earning.
+      const written = await User.updateOne(
+        { _id: user._id, pointsExpiry: user.pointsExpiry ?? null },
+        { $set: { pointsExpiry: target } },
+      );
+      if (written.matchedCount === 0) { report.skippedChanged++; continue; }
+    }
     report.rebased++;
   }
   return report;
