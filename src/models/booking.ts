@@ -475,6 +475,10 @@ export interface IBooking extends Document {
     refundAmount?: number;
     refundReason?: string;
     refundOperationKey?: string;
+    /** A refund attempt of this operation whose outcome is unknown (see executeRefund). */
+    unresolvedRefundOperationKey?: string;
+    unresolvedRefundVersion?: string;
+    unresolvedRefundAmount?: number;
     refundSource?: 'professional' | 'platform' | 'mixed';
     refundNotes?: string;
     disputeId?: string;
@@ -1372,6 +1376,9 @@ const BookingSchema = new Schema({
     refundAmount: { type: Number, min: 0 },
     refundReason: { type: String, maxlength: 500 },
     refundOperationKey: { type: String, maxlength: 200 },
+    unresolvedRefundOperationKey: { type: String, maxlength: 200 },
+    unresolvedRefundVersion: { type: String, maxlength: 260 },
+    unresolvedRefundAmount: { type: Number, min: 0 },
     refundSource: {
       type: String,
       enum: ['professional', 'platform', 'mixed']

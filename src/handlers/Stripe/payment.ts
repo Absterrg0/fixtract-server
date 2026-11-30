@@ -2096,13 +2096,30 @@ export const executeRefund = async (
     // about (besides the replayed operation): an unrecorded refund that
     // cannot be linked to this operation by key. Issuing another one could
     // refund the same money twice, so an operator must reconcile it first.
-    const providerRefundedTotal = roundMoneyLocal(providerRefunds
-      .filter(refund => refund.id !== priorProviderRefund?.id
-        && !['failed', 'canceled'].includes(String(refund.status)))
-      .reduce((sum, refund) => sum + convertFromStripeAmount(refund.amount, booking.payment!.currency || 'EUR'), 0));
+    const liveProviderRefunds = providerRefunds.filter(refund => refund.id !== priorProviderRefund?.id
+      && !['failed', 'canceled'].includes(String(refund.status)));
+    const providerAmount = (refund: Stripe.Refund) => convertFromStripeAmount(refund.amount, booking.payment!.currency || 'EUR');
+    const providerRefundedTotal = roundMoneyLocal(liveProviderRefunds.reduce((sum, refund) => sum + providerAmount(refund), 0));
     if (providerRefundedTotal > previousRefundTotal + 0.005) {
       throw new RefundError('REFUND_RECONCILIATION_REQUIRED',
         `Stripe shows ${providerRefundedTotal} refunded on this payment but only ${previousRefundTotal} is recorded; reconcile the unrecorded refund before issuing another one`, 409);
+    }
+    // Totals alone can match by accident: a recorded refund Stripe later
+    // cancelled plus an unrecorded replacement of the same amount. Match live
+    // Stripe refunds to recorded ones by refund id; only ledger facts without
+    // an id (legacy rows, the booking aggregate beyond the ledger) may cover
+    // the unmatched rest.
+    const recordedRefundIds = new Set(baseRefunds.refunds
+      .map((refund: any) => refund?.refundId).filter(Boolean).map(String));
+    const unmatchedProviderTotal = roundMoneyLocal(liveProviderRefunds
+      .filter(refund => !recordedRefundIds.has(refund.id))
+      .reduce((sum, refund) => sum + providerAmount(refund), 0));
+    const unattributedRecordedTotal = roundMoneyLocal(baseRefunds.refunds
+      .filter((refund: any) => !refund?.refundId)
+      .reduce((sum: number, refund: any) => sum + (Number(refund.amount) || 0), 0) + aggregateResidual);
+    if (unmatchedProviderTotal > unattributedRecordedTotal + 0.005) {
+      throw new RefundError('REFUND_RECONCILIATION_REQUIRED',
+        `Stripe shows ${unmatchedProviderTotal} refunded on this payment that no recorded refund accounts for; reconcile it before issuing another one`, 409);
     }
   }
   const remainingRefundable = Math.max(0, roundMoneyLocal(totalWithVat - previousRefundTotal));
@@ -2127,6 +2144,49 @@ export const executeRefund = async (
     : (normalizedAmount
     ? `partial-${booking.payment.stripePaymentIntentId}-${previousRefundTotal}-${normalizedAmount}`
     : `full-${booking.payment.stripePaymentIntentId}-${previousRefundTotal}`);
+  // An earlier attempt of this operation ended without a definitive answer
+  // (e.g. a Stripe 500) and is not visible in Stripe's refund list (yet). A
+  // retry with another amount would use another idempotency key and could
+  // refund a second time: only the same attempt may be retried until it is
+  // reconciled. A definitive refusal clears this, so a corrected amount works.
+  const unresolvedAttempt = opts.operationKey && !priorProviderRefund
+    && booking.payment.unresolvedRefundOperationKey === opts.operationKey
+    ? booking.payment.unresolvedRefundVersion
+    : undefined;
+  if (unresolvedAttempt && unresolvedAttempt !== refundIntentVersion) {
+    throw new RefundError('REFUND_RECONCILIATION_REQUIRED',
+      `An earlier refund attempt of ${booking.payment.unresolvedRefundAmount ?? 'another amount'} for this request has no confirmed outcome yet; retry with that amount or reconcile it in Stripe before refunding a different amount`, 409);
+  }
+  const issueProviderRefund = async (params: Stripe.RefundCreateParams): Promise<Stripe.Refund> => {
+    try {
+      return await createProviderRefund(params, {
+        idempotencyKey: generateIdempotencyKey({
+          bookingId: booking._id.toString(),
+          operation: 'refund',
+          version: refundIntentVersion,
+        }),
+      });
+    } catch (error) {
+      if (opts.operationKey) {
+        const definitive = error instanceof RefundError;
+        await Booking.updateOne({ _id: booking._id }, definitive
+          ? { $unset: { 'payment.unresolvedRefundOperationKey': '', 'payment.unresolvedRefundVersion': '', 'payment.unresolvedRefundAmount': '' } }
+          : { $set: {
+            'payment.unresolvedRefundOperationKey': opts.operationKey,
+            'payment.unresolvedRefundVersion': refundIntentVersion,
+            'payment.unresolvedRefundAmount': refundAmount,
+          } }).catch((markError: any) => console.error('Could not record the refund attempt state:', markError?.message || markError));
+      }
+      throw error;
+    }
+  };
+  const clearUnresolvedAttempt = () => {
+    const payment = booking.payment;
+    if (!payment || !opts.operationKey || payment.unresolvedRefundOperationKey !== opts.operationKey) return;
+    payment.unresolvedRefundOperationKey = undefined;
+    payment.unresolvedRefundVersion = undefined;
+    payment.unresolvedRefundAmount = undefined;
+  };
   // The only stored authoritative split is the payment-level net/VAT. When
   // earlier partial refunds each recorded their split, the remaining split is
   // arithmetic over those recorded facts. Never proportionally invent a split
@@ -2168,24 +2228,16 @@ export const executeRefund = async (
   })();
 
   if (booking.payment.status === 'authorized') {
-    const refund = priorProviderRefund || await createProviderRefund(
-      {
-        payment_intent: booking.payment.stripePaymentIntentId,
-        amount: convertToStripeAmount(refundAmount, booking.payment.currency || 'EUR'),
-        metadata: {
-          bookingId: booking._id.toString(),
-          refundKind: 'booking',
-          ...(opts.operationKey ? { operationKey: opts.operationKey } : {}),
-        },
+    const refund = priorProviderRefund || await issueProviderRefund({
+      payment_intent: booking.payment.stripePaymentIntentId,
+      amount: convertToStripeAmount(refundAmount, booking.payment.currency || 'EUR'),
+      metadata: {
+        bookingId: booking._id.toString(),
+        refundKind: 'booking',
+        ...(opts.operationKey ? { operationKey: opts.operationKey } : {}),
       },
-      {
-        idempotencyKey: generateIdempotencyKey({
-          bookingId: booking._id.toString(),
-          operation: 'refund',
-          version: refundIntentVersion,
-        }),
-      }
-    );
+    });
+    clearUnresolvedAttempt();
 
     const isPartial = !!normalizedAmount && normalizedAmount < remainingRefundable;
     const refundCreatedAt = typeof (refund as any).created === 'number'
@@ -2239,24 +2291,16 @@ export const executeRefund = async (
   }
 
   if (priorProviderRefund || ['completed', 'partially_refunded', 'captured'].includes(String(booking.payment.status))) {
-    const refund = priorProviderRefund || await createProviderRefund(
-      {
-        payment_intent: booking.payment.stripePaymentIntentId,
-        amount: convertToStripeAmount(refundAmount, booking.payment.currency || 'EUR'),
-        metadata: {
-          bookingId: booking._id.toString(),
-          refundKind: 'booking',
-          ...(opts.operationKey ? { operationKey: opts.operationKey } : {}),
-        },
+    const refund = priorProviderRefund || await issueProviderRefund({
+      payment_intent: booking.payment.stripePaymentIntentId,
+      amount: convertToStripeAmount(refundAmount, booking.payment.currency || 'EUR'),
+      metadata: {
+        bookingId: booking._id.toString(),
+        refundKind: 'booking',
+        ...(opts.operationKey ? { operationKey: opts.operationKey } : {}),
       },
-      {
-        idempotencyKey: generateIdempotencyKey({
-          bookingId: booking._id.toString(),
-          operation: 'refund',
-          version: refundIntentVersion,
-        }),
-      }
-    );
+    });
+    clearUnresolvedAttempt();
 
     if (booking.payment.stripeTransferId && !priorProviderRefund) {
       try {

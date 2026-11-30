@@ -288,6 +288,82 @@ describeDb('FT3 round 3 #5: partial refunds on a started two-resource project bo
     expect(firstOptions.idempotencyKey).not.toBe(secondOptions.idempotencyKey);
   });
 
+  // CodeRabbit (round 4): after an indeterminate Stripe failure (e.g. a 500)
+  // the request reopens; a retry with another amount used a new idempotency
+  // key and could refund a second time if the first refund was not yet listed.
+  it('admin: after an unresolved attempt a retry with another amount is refused; the same amount replays the same key', async () => {
+    const booking = await seed({ status: 'dispute', statusBeforeDispute: 'in_progress' });
+    const request = await CancellationRequest.create({ booking: booking._id, requestedBy: customerId, requestedRole: 'customer',
+      status: 'escalated', reason: 'Stop' });
+    const approve = async (amount: number) => {
+      const res = response();
+      try {
+        await approveCancellationRequest({ user: { _id: adminId }, params: { id: String(request._id) }, body: { amount } } as any, res as any);
+      } catch (error) {
+        return { statusCode: 500, body: { error } } as any;
+      }
+      return res;
+    };
+    mocks.refund.mockRejectedValueOnce(Object.assign(new Error('An unknown error occurred'), { type: 'StripeAPIError', statusCode: 500 }));
+    expect((await approve(60)).statusCode).toBe(500);
+    expect((await CancellationRequest.findById(request._id))?.status).toBe('escalated');
+
+    const changed = await approve(40);
+    expect(changed.statusCode).toBe(409);
+    expect(changed.body.code).toBe('REFUND_RECONCILIATION_REQUIRED');
+    expect(mocks.refund).toHaveBeenCalledOnce();
+
+    expect((await approve(60)).body).toMatchObject({ success: true });
+    const [[firstParams, firstOptions], [replayParams, replayOptions]] = mocks.refund.mock.calls;
+    expect(replayParams.amount).toBe(firstParams.amount);
+    expect(replayOptions.idempotencyKey).toBe(firstOptions.idempotencyKey);
+    const current: any = await Booking.findById(booking._id).lean();
+    expect(current.payment.refundAmount).toBe(60);
+    expect(current.payment.unresolvedRefundOperationKey).toBeUndefined();
+  });
+
+  // CodeRabbit (round 4): the guard compared totals only. A recorded refund
+  // that Stripe later cancelled plus an unrecorded replacement of the same
+  // amount matched the recorded total, and a new request refunded again.
+  it('admin: Stripe refunds are matched to the ledger by id, not only by total', async () => {
+    const booking = await seed({ status: 'dispute', statusBeforeDispute: 'in_progress' });
+    await Booking.collection.updateOne({ _id: booking._id }, { $set: {
+      'payment.status': 'partially_refunded', 'payment.refundAmount': 50 } });
+    await Payment.collection.updateOne({ booking: booking._id }, { $set: { status: 'partially_refunded', refunds: [{
+      amount: 50, refundId: 're_pending', status: 'pending', kind: 'booking', source: 'platform', refundedAt: utcDay(-2), reason: 'Earlier refund' }] } });
+    const request = await CancellationRequest.create({ booking: booking._id, requestedBy: customerId, requestedRole: 'customer',
+      status: 'escalated', reason: 'Stop' });
+    const created = Math.floor(Date.now() / 1000);
+    mocks.refundList.mockResolvedValue({ data: [
+      { id: 're_pending', amount: 5000, status: 'canceled', created, metadata: { bookingId: String(booking._id), refundKind: 'booking' } },
+      { id: 're_replacement', amount: 5000, status: 'succeeded', created, metadata: { bookingId: String(booking._id) } },
+    ], has_more: false });
+    const res = response();
+    await approveCancellationRequest({ user: { _id: adminId }, params: { id: String(request._id) }, body: { amount: 40 } } as any, res as any);
+    expect(res.statusCode).toBe(409);
+    expect(res.body.code).toBe('REFUND_RECONCILIATION_REQUIRED');
+    expect(mocks.refund).not.toHaveBeenCalled();
+    expect((await CancellationRequest.findById(request._id))?.status).toBe('escalated');
+  });
+
+  it('admin: a recorded refund Stripe lists under the same id does not block a new refund', async () => {
+    const booking = await seed({ status: 'dispute', statusBeforeDispute: 'in_progress' });
+    await Booking.collection.updateOne({ _id: booking._id }, { $set: {
+      'payment.status': 'partially_refunded', 'payment.refundAmount': 50 } });
+    await Payment.collection.updateOne({ booking: booking._id }, { $set: { status: 'partially_refunded', refunds: [{
+      amount: 50, refundId: 're_done', status: 'succeeded', kind: 'booking', source: 'platform', refundedAt: utcDay(-2), reason: 'Earlier refund' }] } });
+    const request = await CancellationRequest.create({ booking: booking._id, requestedBy: customerId, requestedRole: 'customer',
+      status: 'escalated', reason: 'Stop' });
+    mocks.refundList.mockResolvedValue({ data: [
+      { id: 're_done', amount: 5000, status: 'succeeded', created: Math.floor(Date.now() / 1000), metadata: { bookingId: String(booking._id) } },
+    ], has_more: false });
+    const res = response();
+    await approveCancellationRequest({ user: { _id: adminId }, params: { id: String(request._id) }, body: { amount: 40 } } as any, res as any);
+    expect(res.body).toMatchObject({ success: true });
+    expect(mocks.refund).toHaveBeenCalledOnce();
+    expect((await Booking.findById(booking._id).lean())?.payment?.refundAmount).toBe(90);
+  });
+
   it('admin: a refund Stripe holds without a ledger fact or operation key blocks a new refund', async () => {
     // Issued before the request had an operation key: Stripe has it, the
     // booking and the Payment ledger never recorded it.
@@ -311,6 +387,17 @@ describeDb('FT3 round 3 #5: partial refunds on a started two-resource project bo
         currency: 'EUR', amount: 100, reverseCharge: false, authorizedAt: utcDay(-19) } });
     const request = await CancellationRequest.create({ booking: booking._id, requestedBy: customerId, requestedRole: 'customer',
       status: 'escalated', reason: 'Stop' });
+    // Reservation identities per resource, split into past and future days.
+    const reservationIds = async () => {
+      const rows = await CalendarReservation.find({ sourceType: 'booking', sourceId: booking._id }).lean();
+      const ids = (userId: Types.ObjectId, past: boolean) => rows
+        .filter((row: any) => String(row.userId) === String(userId) && (new Date(row.startAt) < utcDay(0)) === past)
+        // The calendar is rewritten (new row ids): a slot's identity is its user and time.
+        .map((row: any) => `${new Date(row.startAt).toISOString()}/${new Date(row.endAt).toISOString()}`).sort();
+      return { proPast: ids(proId, true), proFuture: ids(proId, false), empPast: ids(employeeId, true), empFuture: ids(employeeId, false) };
+    };
+    const before = await reservationIds();
+    expect(before.proPast.length && before.proFuture.length && before.empPast.length && before.empFuture.length).toBeGreaterThan(0);
     const res = response();
     await approveCancellationRequest({ user: { _id: adminId }, params: { id: String(request._id) }, body: { amount: 40 } } as any, res as any);
     expect(res.body).toMatchObject({ success: true });
@@ -320,8 +407,9 @@ describeDb('FT3 round 3 #5: partial refunds on a started two-resource project bo
     // Past planned days and their resources stay; only future days are unplanned.
     expect(current?.resourcePlan?.map((entry: any) => entry.days.length)).toEqual([2, 1]);
     expect(current?.assignedTeamMembers?.map(String).sort()).toEqual([String(proId), String(employeeId)].sort());
-    const reservations = await CalendarReservation.find({ sourceType: 'booking', sourceId: booking._id }).lean();
-    expect(reservations.length).toBeGreaterThan(0);
+    // Exactly the past reservations of both resources survive; every future one is released.
+    const after = await reservationIds();
+    expect(after).toEqual({ proPast: before.proPast, proFuture: [], empPast: before.empPast, empFuture: [] });
     // The remainder is invoiced (in the background; let it finish here).
     await vi.waitFor(async () => {
       const invoiced = await Booking.findById(booking._id).lean();
