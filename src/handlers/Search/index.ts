@@ -891,42 +891,49 @@ async function searchProjects(
       for (let index = 0; index < dimensionCandidates.length; index += 8) chunks.push(dimensionCandidates.slice(index, index + 8));
       for (const chunk of chunks) {
         await Promise.all(chunk.map(async (project: any) => {
-          const professionalId = toObjectIdString(project.professionalId);
-          const professional = professionalId ? professionalMap.get(professionalId) : null;
-          if (!professional) return;
-          const timezone = resolveEffectiveScheduleTimeZone(professional);
-          const lowerDate = startDateFrom ? DateTime.fromISO(startDateFrom.toISOString().slice(0, 10), { zone: timezone }).startOf("day") : null;
-          const boundedProfessional = lowerDate && lowerDate.toMillis() > DateTime.now().setZone(timezone).startOf("day").toMillis()
-            ? { ...professional, companyBlockedRanges: [...(professional.companyBlockedRanges || []), { startDate: new Date(), endDate: lowerDate.minus({ milliseconds: 1 }).toUTC().toJSDate(), reason: "search-date-lower-bound" }] }
-            : professional;
-          const packages = Array.isArray(project.subprojects) ? project.subprojects : [];
-          const proposalsFor = async (subprojectIndex?: number) => {
-            const subproject = typeof subprojectIndex === "number" ? packages[subprojectIndex] : null;
-            const minQuantity = Math.max(1, Number(subproject?.pricing?.minOrderQuantity) || 1);
-            const quantity = isQuantityDerivedExecution(project, subprojectIndex) ? minQuantity : 1;
-            return buildProjectScheduleProposalsWithData(project, boundedProfessional, subprojectIndex, undefined, undefined, quantity);
-          };
-          const mainIndex = !project.executionDuration?.value && packages.length > 0 ? 0 : undefined;
-          const subprojectProposals = await Promise.all(packages.map((_subproject: any, index: number) => proposalsFor(index)));
-          // Reuse the subproject proposal for `main` when it is the same call.
-          const main = typeof mainIndex === "number"
-            ? subprojectProposals[mainIndex]
-            : await proposalsFor(mainIndex);
-          const availableDates = packages.length ? subprojectProposals : [main];
-          const earliestBookable = earliestRealBookableMillis(availableDates);
-          if (earliestBookable !== null) earliestBookableByProject.set(project._id.toString(), earliestBookable);
-          const matchesDate = !hasDateWindow || availableDates.some((proposal: any) => {
-            if (!proposal?.earliestBookableDate) return false;
-            // A fallback date means the 180-day scan found nothing bookable; it
-            // must not satisfy the requested window.
-            if (proposal?._debug?.usedFallback) return false;
-            const localDay = DateTime.fromJSDate(new Date(proposal.earliestBookableDate), { zone: timezone }).toISODate();
-            if (!localDay) return false;
-            const lower = startDateFrom?.toISOString().slice(0, 10);
-            const upper = startDateTo?.toISOString().slice(0, 10);
-            return (!lower || localDay >= lower) && (!upper || localDay <= upper);
-          });
-          scheduleResults.set(project._id.toString(), { main, subprojects: subprojectProposals, matchesWindow: matchesDate });
+          // One project's schedule failure must not fail the whole search: it
+          // gets no earliest date (sorted last) and no scheduleResults entry,
+          // so a date window filters it out; the card path retries it.
+          try {
+            const professionalId = toObjectIdString(project.professionalId);
+            const professional = professionalId ? professionalMap.get(professionalId) : null;
+            if (!professional) return;
+            const timezone = resolveEffectiveScheduleTimeZone(professional);
+            const lowerDate = startDateFrom ? DateTime.fromISO(startDateFrom.toISOString().slice(0, 10), { zone: timezone }).startOf("day") : null;
+            const boundedProfessional = lowerDate && lowerDate.toMillis() > DateTime.now().setZone(timezone).startOf("day").toMillis()
+              ? { ...professional, companyBlockedRanges: [...(professional.companyBlockedRanges || []), { startDate: new Date(), endDate: lowerDate.minus({ milliseconds: 1 }).toUTC().toJSDate(), reason: "search-date-lower-bound" }] }
+              : professional;
+            const packages = Array.isArray(project.subprojects) ? project.subprojects : [];
+            const proposalsFor = async (subprojectIndex?: number) => {
+              const subproject = typeof subprojectIndex === "number" ? packages[subprojectIndex] : null;
+              const minQuantity = Math.max(1, Number(subproject?.pricing?.minOrderQuantity) || 1);
+              const quantity = isQuantityDerivedExecution(project, subprojectIndex) ? minQuantity : 1;
+              return buildProjectScheduleProposalsWithData(project, boundedProfessional, subprojectIndex, undefined, undefined, quantity);
+            };
+            const mainIndex = !project.executionDuration?.value && packages.length > 0 ? 0 : undefined;
+            const subprojectProposals = await Promise.all(packages.map((_subproject: any, index: number) => proposalsFor(index)));
+            // Reuse the subproject proposal for `main` when it is the same call.
+            const main = typeof mainIndex === "number"
+              ? subprojectProposals[mainIndex]
+              : await proposalsFor(mainIndex);
+            const availableDates = packages.length ? subprojectProposals : [main];
+            const earliestBookable = earliestRealBookableMillis(availableDates);
+            if (earliestBookable !== null) earliestBookableByProject.set(project._id.toString(), earliestBookable);
+            const matchesDate = !hasDateWindow || availableDates.some((proposal: any) => {
+              if (!proposal?.earliestBookableDate) return false;
+              // A fallback date means the 180-day scan found nothing bookable; it
+              // must not satisfy the requested window.
+              if (proposal?._debug?.usedFallback) return false;
+              const localDay = DateTime.fromJSDate(new Date(proposal.earliestBookableDate), { zone: timezone }).toISODate();
+              if (!localDay) return false;
+              const lower = startDateFrom?.toISOString().slice(0, 10);
+              const upper = startDateTo?.toISOString().slice(0, 10);
+              return (!lower || localDay >= lower) && (!upper || localDay <= upper);
+            });
+            scheduleResults.set(project._id.toString(), { main, subprojects: subprojectProposals, matchesWindow: matchesDate });
+          } catch (error) {
+            if (process.env.NODE_ENV !== "production") console.warn("[SEARCH] Availability pre-pass failed", { projectId: project?._id?.toString?.(), error });
+          }
         }));
       }
       if (hasDateWindow) {
