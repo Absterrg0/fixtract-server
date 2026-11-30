@@ -1,12 +1,43 @@
 import mongoose from 'mongoose';
 import User from '../models/user';
 import PointTransaction from '../models/pointTransaction';
-import PointsConfig from '../models/pointsConfig';
+import PointsConfig, { DEFAULT_POINTS_CONFIG } from '../models/pointsConfig';
 import type { PointSource } from '../models/pointTransaction';
 import { UserFacingError } from './appErrors';
 
 /**
+ * Client remark 4.3: the expiry of earned points follows the admin setting
+ * "Loyalty & Points → Expiry Months" (PointsConfig.expiryMonths). Referral
+ * rewards follow the same setting (remark 4.4: the referral page's own expiry
+ * field is retired). Adding months clamps to the month's last day
+ * (31 Aug + 6 months = 28/29 Feb, never 2/3 Mar).
+ */
+export const resolvePointsExpiryMonths = (config: { expiryMonths?: unknown } | null | undefined): number => {
+  const months = Number(config?.expiryMonths);
+  return Number.isInteger(months) && months >= 1 ? months : DEFAULT_POINTS_CONFIG.expiryMonths;
+};
+
+export const computePointsExpiry = (earnedAt: Date, expiryMonths: number): Date => {
+  const result = new Date(earnedAt.getTime());
+  const day = result.getUTCDate();
+  result.setUTCDate(1);
+  result.setUTCMonth(result.getUTCMonth() + expiryMonths);
+  const lastDay = new Date(Date.UTC(result.getUTCFullYear(), result.getUTCMonth() + 1, 0)).getUTCDate();
+  result.setUTCDate(Math.min(day, lastDay));
+  return result;
+};
+
+/**
  * Add points to a user's balance with transaction logging.
+ *
+ * The balance is one pool with one expiry date (`user.pointsExpiry`). Every
+ * earning restarts that date at "now + the configured expiry months": the
+ * date shown is always the last earning plus the setting in force. It used to
+ * keep the later of the old and new date (`$max`), so a balance earned while
+ * the setting was 12 months kept its 12-month date after the setting was
+ * lowered to 6 months, and new points never showed the configured expiry.
+ * A balance that earns nothing new keeps its stored date (a settings change
+ * alone never moves an existing balance's expiry).
  */
 export const addPoints = async (
   userId: mongoose.Types.ObjectId | string,
@@ -26,9 +57,7 @@ export const addPoints = async (
 
   const config = await PointsConfig.getCurrentConfig();
 
-  // Calculate expiry
-  const expiresAt = new Date();
-  expiresAt.setMonth(expiresAt.getMonth() + config.expiryMonths);
+  const expiresAt = computePointsExpiry(new Date(), resolvePointsExpiryMonths(config));
 
   const ownedSession = !opts?.session;
   const session = opts?.session || await mongoose.startSession();
@@ -41,7 +70,7 @@ export const addPoints = async (
 
     const prevUser = await User.findOneAndUpdate(
       { _id: userId, role: { $ne: 'employee' } },
-      { $inc: { points: amount }, $max: { pointsExpiry: expiresAt } },
+      { $inc: { points: amount }, $set: { pointsExpiry: expiresAt } },
       { returnDocument: 'before' as const, session }
     );
     if (!prevUser) {
@@ -87,6 +116,32 @@ export const addPoints = async (
       await session.endSession();
     }
   }
+};
+
+/**
+ * Opt-in repair for balances whose stored expiry predates the current
+ * setting (client remark 4.3: a balance earned under a 12-month setting keeps
+ * its 12-month date until the next earning). Re-bases each balance to
+ * "last earning + current Expiry Months". Read-only unless `apply`. A balance
+ * the new date would expire immediately is left alone and reported, so a
+ * repair never wipes points without notice.
+ */
+export const rebasePointsExpiries = async ({ apply = false, now = new Date() }: { apply?: boolean; now?: Date } = {}) => {
+  const config = await PointsConfig.getCurrentConfig();
+  const months = resolvePointsExpiryMonths(config);
+  const users = await User.find({ points: { $gt: 0 }, role: { $ne: 'employee' } }).select('_id points pointsExpiry').lean();
+  const report = { expiryMonths: months, scanned: users.length, unchanged: 0, rebased: 0, skippedNoEarning: 0, skippedWouldExpire: 0 };
+  for (const user of users) {
+    const lastEarn = await PointTransaction.findOne({ userId: user._id, type: 'earn', source: { $ne: 'redemption' } })
+      .sort({ createdAt: -1 }).select('createdAt').lean();
+    if (!lastEarn?.createdAt) { report.skippedNoEarning++; continue; }
+    const target = computePointsExpiry(new Date(lastEarn.createdAt), months);
+    if (user.pointsExpiry && new Date(user.pointsExpiry).getTime() === target.getTime()) { report.unchanged++; continue; }
+    if (target.getTime() <= now.getTime()) { report.skippedWouldExpire++; continue; }
+    if (apply) await User.updateOne({ _id: user._id }, { $set: { pointsExpiry: target } });
+    report.rebased++;
+  }
+  return report;
 };
 
 /**
@@ -279,6 +334,12 @@ export const getPointsBalance = async (
 ): Promise<{
   points: number;
   pointsExpiry: Date | null;
+  /**
+   * Same date as pointsExpiry, under the name the Benefits Program card reads
+   * (`points.expiryDate`, client remark 4.3). Without it the card fell back
+   * to the possibly stale user record from login.
+   */
+  expiryDate: Date | null;
   conversionRate: number;
   euroValue: number;
   isExpired: boolean;
@@ -302,6 +363,7 @@ export const getPointsBalance = async (
   return {
     points: activePoints,
     pointsExpiry: user.pointsExpiry || null,
+    expiryDate: user.pointsExpiry || null,
     conversionRate: config.conversionRate,
     euroValue: Math.round(activePoints * config.conversionRate * 100) / 100,
     isExpired,
