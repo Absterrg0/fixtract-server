@@ -1892,9 +1892,13 @@ export const clampRefundReason = (value: unknown): string | undefined => {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   if (!trimmed) return undefined;
-  return trimmed.length > REFUND_REASON_MAX_LENGTH
-    ? `${trimmed.slice(0, REFUND_REASON_MAX_LENGTH - 1).trimEnd()}…`
-    : trimmed;
+  if (trimmed.length <= REFUND_REASON_MAX_LENGTH) return trimmed;
+  // Cut on a code-point boundary: a lone surrogate (half an emoji) would
+  // render as a replacement character. Stays within the limit in UTF-16 units.
+  let cut = REFUND_REASON_MAX_LENGTH - 1;
+  const last = trimmed.charCodeAt(cut - 1);
+  if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+  return `${trimmed.slice(0, cut).trimEnd()}…`;
 };
 
 /**
