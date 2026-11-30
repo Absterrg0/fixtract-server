@@ -1529,6 +1529,56 @@ const recordMilestonePayoutOnPaymentRow = async (booking: any, index: number, ch
   );
 };
 
+type EarlierMilestonePayoutResult =
+  | { ok: true; earlierGross: number }
+  | { ok: false; error: { code: string; message: string } };
+
+/**
+ * Pay out every earlier milestone (each from its own charge) that is not, or
+ * no longer, transferred; a recorded transfer only gets its Payment row.
+ */
+const payEarlierMilestonePayouts = async (
+  booking: any,
+  earlierMilestones: MilestonePayoutEntry[],
+  supplierVat: SupplierPayoutVatRate,
+  destinationAccountId: string,
+): Promise<EarlierMilestonePayoutResult> => {
+  let earlierGross = 0;
+  for (const entry of earlierMilestones) {
+    const vat = supplierVatOn(entry.net, supplierVat);
+    let gross = entry.transferred && entry.gross != null ? entry.gross : roundPayoutMoney(entry.net + vat);
+    try {
+      // A recorded transfer only needs its Payment row (a failed row write
+      // used to be skipped forever on retry); otherwise transfer it.
+      if (entry.transferred) await recordMilestonePayoutOnPaymentRow(booking, entry.index);
+      else gross = await transferEarlierMilestonePayout(booking, entry, gross, vat, destinationAccountId);
+    } catch (milestoneError: any) {
+      console.error(`[PAYOUT] Milestone ${entry.index} transfer failed for booking ${booking._id}:`, milestoneError?.message || milestoneError);
+      return {
+        ok: false,
+        error: {
+          code: 'TRANSFER_FAILED',
+          message: 'Payment captured but the transfer of an earlier milestone to the professional failed. Retry the transfer after correcting the issue.',
+        },
+      };
+    }
+    earlierGross = roundPayoutMoney(earlierGross + gross);
+  }
+  return { ok: true, earlierGross };
+};
+
+/** Supplier VAT for a payout; a lookup failure pays without VAT (see below). */
+const supplierVatForPayout = async (bookingId: any): Promise<SupplierPayoutVatRate> => {
+  try {
+    return await resolveSupplierPayoutVatRate(bookingId);
+  } catch (vatError: any) {
+    // Never block the payout itself: pay the price as before and leave the
+    // VAT visible as due on the self-bill for a manual follow-up.
+    console.error(`[PAYOUT] Supplier VAT could not be resolved for booking ${bookingId}; paying out without VAT:`, vatError?.message || vatError);
+    return { rate: 0, reverseCharge: true };
+  }
+};
+
 /**
  * Capture payment and transfer to professional on booking completion
  */
@@ -1554,6 +1604,23 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
       stripeTransferId: booking.payment.stripeTransferId,
       metadata: (booking.payment as any).metadata,
     });
+    // CodeRabbit (round 4): once the payout completed, a reversal of an
+    // EARLIER milestone's transfer (recorded on that milestone only) left the
+    // retry returning success or INVALID_STATUS and the milestone unpaid.
+    // Pay such milestones again (under their new attempt identity).
+    if (booking.payment.status === 'completed' && booking.payment.stripeTransferId && transferStatus === 'succeeded') {
+      const reversed = (await paidMilestonePayouts(booking))
+        .filter((entry) => !entry.isCurrent && !entry.transferred);
+      if (reversed.length > 0) {
+        const destination = (booking.professional as any)?.stripe?.accountId;
+        if (!destination) {
+          return { success: false, error: { code: 'PROFESSIONAL_STRIPE_ACCOUNT_MISSING', message: 'Professional Stripe account missing or deauthorized' } };
+        }
+        const repaid = await payEarlierMilestonePayouts(booking, reversed, await supplierVatForPayout(booking._id), destination);
+        return repaid.ok ? { success: true } : { success: false, error: repaid.error };
+      }
+    }
+
     if (booking.payment.status !== 'authorized' && !isTransferRetry) {
       return { success: false, error: { code: 'INVALID_STATUS', message: 'Payment not authorized' } };
     }
@@ -1626,15 +1693,7 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
     // 13B / 25a round 3b: the professional is paid what the self-bill states,
     // i.e. their price plus their VAT (0 under reverse charge). The transfer
     // used to carry the price only, so every SUP invoice kept the VAT due.
-    let supplierVat: SupplierPayoutVatRate;
-    try {
-      supplierVat = await resolveSupplierPayoutVatRate(booking._id);
-    } catch (vatError: any) {
-      // Never block the payout itself: pay the price as before and leave the
-      // VAT visible as due on the self-bill for a manual follow-up.
-      console.error(`[PAYOUT] Supplier VAT could not be resolved for booking ${booking._id}; paying out without VAT:`, vatError?.message || vatError);
-      supplierVat = { rate: 0, reverseCharge: true };
-    }
+    const supplierVat = await supplierVatForPayout(booking._id);
     // 19D round 3b: a milestone booking pays out every paid milestone, each
     // from its own charge; booking.payment only describes the last one.
     const milestonePayouts = await paidMilestonePayouts(booking);
@@ -1646,27 +1705,9 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
       ? Math.max(0, Number(booking.payment.extraCostProfessionalPayout) || 0)
       : 0;
     const extraVat = extraNet > 0 ? Math.max(0, Number(booking.payment.extraCostProfessionalPayoutVat) || 0) : 0;
-    let earlierGross = 0;
-    for (const entry of earlierMilestones) {
-      const vat = supplierVatOn(entry.net, supplierVat);
-      let gross = entry.transferred && entry.gross != null ? entry.gross : roundPayoutMoney(entry.net + vat);
-      try {
-        // A recorded transfer only needs its Payment row (a failed row write
-        // used to be skipped forever on retry); otherwise transfer it.
-        if (entry.transferred) await recordMilestonePayoutOnPaymentRow(booking, entry.index);
-        else gross = await transferEarlierMilestonePayout(booking, entry, gross, vat, destinationAccountId);
-      } catch (milestoneError: any) {
-        console.error(`[PAYOUT] Milestone ${entry.index} transfer failed for booking ${booking._id}:`, milestoneError?.message || milestoneError);
-        return {
-          success: false,
-          error: {
-            code: 'TRANSFER_FAILED',
-            message: 'Payment captured but the transfer of an earlier milestone to the professional failed. Retry the transfer after correcting the issue.',
-          },
-        };
-      }
-      earlierGross = roundPayoutMoney(earlierGross + gross);
-    }
+    const earlierPayouts = await payEarlierMilestonePayouts(booking, earlierMilestones, supplierVat, destinationAccountId);
+    if (!earlierPayouts.ok) return { success: false, error: earlierPayouts.error };
+    const earlierGross = earlierPayouts.earlierGross;
     const selfBillNet = roundPayoutMoney(
       earlierMilestones.reduce((sum, entry) => sum + entry.net, 0) + payoutMajorAmount + extraNet,
     );

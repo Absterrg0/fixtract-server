@@ -601,6 +601,42 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
     expect(await transferStatusOfMilestone0()).toBe('succeeded');
   });
 
+  // CodeRabbit (round 4): after a COMPLETED payout (current transfer
+  // succeeded), a reversal of milestone 0 is recorded on that milestone only;
+  // the retry returned before the earlier-milestone loop, so milestone 0 stayed
+  // reversed and unpaid while the caller saw success / INVALID_STATUS.
+  it('19D: after a completed payout, a reversed earlier milestone is paid again on retry', async () => {
+    const id = await seedMilestoneQuotation();
+    mockMilestoneCharges();
+    expect(await captureAndTransferPayment(String(id))).toEqual({ success: true });
+    const completed: any = await Booking.findById(id).lean();
+    expect(completed.payment).toMatchObject({ status: 'completed', transferStatus: 'succeeded' });
+    const milestone0Transfer = completed.milestonePayments[0].payoutTransferId;
+    vi.mocked(stripe.webhooks.constructEvent).mockReturnValue({
+      id: 'evt_reversed_after_complete', type: 'transfer.reversed', created: Math.floor(Date.now() / 1000),
+      data: { object: { id: milestone0Transfer, object: 'transfer', amount: 12100, amount_reversed: 12100, reversed: true,
+        metadata: { bookingId: String(id), type: 'milestone_payout', milestoneIndex: '0', paymentIntentId: 'pi_m0' } } },
+    } as any);
+    const res: any = { statusCode: 200, status(code: number) { this.statusCode = code; return this; }, json() { return this; }, send() { return this; } };
+    await handleWebhook({ headers: { 'stripe-signature': 'sig' }, body: Buffer.from('{}') } as any, res);
+    expect((await Booking.findById(id).lean() as any).milestonePayments[0].payoutReversedAt).toBeTruthy();
+    stripeMocks.transferCreate.mockClear();
+
+    expect(await captureAndTransferPayment(String(id))).toEqual({ success: true });
+    // Only milestone 0 is paid again, under its new attempt identity; the
+    // current (succeeded) transfer is not repeated.
+    expect(stripeMocks.transferCreate.mock.calls.map(([params, options]) => [params.metadata?.type, params.amount, options.idempotencyKey]))
+      .toEqual([['milestone_payout', 12100, `milestone-payout:${id}:pi_m0:attempt-1`]]);
+    const repaid: any = await Booking.findById(id).lean();
+    expect(repaid.milestonePayments[0].payoutReversedAt).toBeUndefined();
+    expect(repaid.milestonePayments[0].payoutTransferId).not.toBe(milestone0Transfer);
+    expect(repaid.milestonePayments[0].payoutReversedTransferIds).toEqual([milestone0Transfer]);
+    // A further call has nothing left to pay (and keeps its old answer).
+    stripeMocks.transferCreate.mockClear();
+    await captureAndTransferPayment(String(id));
+    expect(stripeMocks.transferCreate).not.toHaveBeenCalled();
+  });
+
   it('19D: both invoices cover all milestones; the SUP invoice is fully paid', async () => {
     const id = await seedMilestoneQuotation();
     stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => ({ id: intentId, latest_charge: { id: 'ch_m0' } }));
