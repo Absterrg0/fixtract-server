@@ -36,6 +36,11 @@ export const GetCurrentUser = async (req: Request, res: Response, next: NextFunc
         name: user.name,
         email: user.email,
         phone: user.phone,
+        // FT4-4.2: profile settings, the header avatar and the chat widget read
+        // the picture from /me; it was never returned, so every upload looked
+        // like it had failed (letter placeholder). Signed on the way out by
+        // middlewares/signProfileImages.ts.
+        profileImage: user.profileImage || null,
         role: user.role,
         adminRole: user.adminRole,
         adminPermissions,
