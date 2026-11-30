@@ -445,15 +445,13 @@ export const prepareExtraCostPaymentIntent = async (booking: any) => {
   // was created; a stale unpaid intent is cancelled and replaced.
   const storedNet = booking.payment?.extraCostNetAmount;
   const intentMatchesAmount = storedNet == null || roundToTwo(Number(storedNet)) === roundToTwo(extraCostTotal);
-  if (existingExtraCostPiId && existingExtraCostSecret && !intentMatchesAmount
-    && booking.payment?.extraCostPaymentSucceeded !== true) {
-    try {
-      await stripe.paymentIntents.cancel(existingExtraCostPiId);
-    } catch (cancelError) {
-      console.error(`Failed to cancel stale extra-cost PaymentIntent ${existingExtraCostPiId}:`, cancelError);
-      throw new ExtraCostPaymentError(409, 'EXTRA_COST_PAYMENT_CONFLICT', 'The previous extra-cost payment could not be replaced. Please try again.');
-    }
-  }
+  // Cancelled only once the replacement's terms (incl. the supplier VAT) are
+  // known: cancelling first and then failing the VAT lookup left the booking
+  // pointing at a cancelled intent that every retry failed to cancel again.
+  const staleIntentToCancel = existingExtraCostPiId && existingExtraCostSecret && !intentMatchesAmount
+    && booking.payment?.extraCostPaymentSucceeded !== true
+    ? existingExtraCostPiId
+    : null;
   if (existingExtraCostPiId && existingExtraCostSecret && intentMatchesAmount) {
     const storedCustomerCharge = booking.payment?.extraCostAmount;
     const storedCustomerNet = booking.payment?.extraCostCustomerNetAmount;
@@ -511,6 +509,20 @@ export const prepareExtraCostPaymentIntent = async (booking: any) => {
     });
   const retainedPlatformFee = roundToTwo(Math.max(0, platformFeeAmount - supplierExtraVat));
   const applicationFeeAmount = convertToStripeAmount(retainedPlatformFee, currency);
+
+  if (staleIntentToCancel) {
+    try {
+      await stripe.paymentIntents.cancel(staleIntentToCancel);
+    } catch (cancelError) {
+      // A retry after a failure between this cancel and the save below finds
+      // the intent already cancelled: that is the state we want.
+      const current = await stripe.paymentIntents.retrieve(staleIntentToCancel).catch(() => null);
+      if (current?.status !== 'canceled') {
+        console.error(`Failed to cancel stale extra-cost PaymentIntent ${staleIntentToCancel}:`, cancelError);
+        throw new ExtraCostPaymentError(409, 'EXTRA_COST_PAYMENT_CONFLICT', 'The previous extra-cost payment could not be replaced. Please try again.');
+      }
+    }
+  }
 
   const paymentIntent = await stripe.paymentIntents.create({
     amount: convertToStripeAmount(customerChargeAmount, currency),

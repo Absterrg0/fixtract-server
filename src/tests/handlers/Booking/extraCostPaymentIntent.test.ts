@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   paymentFindOneAndUpdate: vi.fn(),
   stripeCreate: vi.fn(),
   stripeCancel: vi.fn(),
+  stripeRetrieve: vi.fn(),
   platformConfig: vi.fn(),
   loyaltyConfig: vi.fn(),
   startSession: vi.fn(),
@@ -20,7 +21,7 @@ vi.mock('../../../models/platformSettings', () => ({ default: { getCurrentConfig
 vi.mock('../../../models/loyaltyConfig', () => ({ default: { getCurrentConfig: mocks.loyaltyConfig } }));
 vi.mock('../../../models/payment', () => ({ default: { findOneAndUpdate: mocks.paymentFindOneAndUpdate } }));
 vi.mock('../../../services/stripe', () => ({
-  stripe: { paymentIntents: { create: mocks.stripeCreate, cancel: mocks.stripeCancel, retrieve: vi.fn() } },
+  stripe: { paymentIntents: { create: mocks.stripeCreate, cancel: mocks.stripeCancel, retrieve: mocks.stripeRetrieve } },
   STRIPE_CONFIG: { environment: 'test' },
 }));
 vi.mock('../../../utils/payment', () => ({
@@ -185,4 +186,61 @@ describe('createExtraCostPaymentIntent response terms', () => {
     }));
     expect(mocks.stripeCreate).not.toHaveBeenCalled();
   });
+
+  // CodeRabbit (round 4): an admin-changed amount cancelled the old intent
+  // BEFORE the supplier VAT lookup; a lookup failure then left the booking on a
+  // cancelled intent and every retry failed with 409 trying to cancel it again.
+  const staleBooking = () => createBooking({
+    extraCostTotal: 30,
+    extraCosts: [{ amount: 30 }],
+    payment: {
+      ...paymentTerms,
+      extraCostStripePaymentIntentId: 'pi_stale',
+      extraCostClientSecret: 'secret_stale',
+      extraCostNetAmount: 21.9,
+    },
+  });
+  const serve = (booking: any) => mocks.bookingFindById.mockImplementation(() => {
+    const query: any = { populate: vi.fn(() => query) };
+    query.then = (resolve: (value: unknown) => unknown) => Promise.resolve(booking).then(resolve);
+    return query;
+  });
+
+  it('a supplier VAT failure leaves the stale intent untouched, and the retry replaces it', async () => {
+    const booking = staleBooking();
+    serve(booking);
+    mocks.supplierVat.mockRejectedValueOnce(new Error('vat lookup timed out'));
+    const failed = await callEndpoint();
+    expect(failed.status).toHaveBeenCalledWith(503);
+    expect(mocks.stripeCancel).not.toHaveBeenCalled();
+    expect(mocks.stripeCreate).not.toHaveBeenCalled();
+
+    mocks.stripeCancel.mockResolvedValueOnce({ id: 'pi_stale', status: 'canceled' });
+    const retried = await callEndpoint();
+    expect(retried.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+    expect(mocks.stripeCancel).toHaveBeenCalledWith('pi_stale');
+    expect(mocks.stripeCancel.mock.invocationCallOrder[0]).toBeLessThan(mocks.stripeCreate.mock.invocationCallOrder[0]);
+    expect(booking.payment.extraCostStripePaymentIntentId).toBe('pi_extra');
+  });
+
+  it('a retry finding the stale intent already cancelled creates the replacement instead of a 409', async () => {
+    const booking = staleBooking();
+    serve(booking);
+    mocks.stripeCancel.mockRejectedValueOnce(Object.assign(new Error('This PaymentIntent has already been canceled'),
+      { type: 'StripeInvalidRequestError', code: 'payment_intent_unexpected_state' }));
+    mocks.stripeRetrieve.mockResolvedValueOnce({ id: 'pi_stale', status: 'canceled' });
+    const { json } = await callEndpoint();
+    expect(json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+    expect(booking.payment.extraCostStripePaymentIntentId).toBe('pi_extra');
+  });
+
+  it('a stale intent that could not be cancelled still blocks a second live intent', async () => {
+    serve(staleBooking());
+    mocks.stripeCancel.mockRejectedValueOnce(new Error('network'));
+    mocks.stripeRetrieve.mockResolvedValueOnce({ id: 'pi_stale', status: 'requires_payment_method' });
+    const { status } = await callEndpoint();
+    expect(status).toHaveBeenCalledWith(409);
+    expect(mocks.stripeCreate).not.toHaveBeenCalled();
+  });
 });
+
