@@ -875,7 +875,9 @@ const buildPayments = async (params: {
       transfer: viewerRole === 'customer' || !(str(milestone.payoutTransferId) || transferAmount != null)
         ? null
         : {
-            status: str(milestone.payoutTransferId) ? 'succeeded' : null,
+            // A reversed payout keeps its transfer id for reconciliation; it is
+            // due again, not paid (a successful retry clears payoutReversedAt).
+            status: milestone.payoutReversedAt ? 'failed' : str(milestone.payoutTransferId) ? 'succeeded' : null,
             currency: transferCurrency,
             amount: transferAmountInMajorUnits(transferAmount, transferCurrency),
             attemptedAt: iso(milestone.payoutTransferredAt),

@@ -559,6 +559,12 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
     const reversed: any = await Booking.findById(id).lean();
     expect(reversed.milestonePayments[0]).toMatchObject({ payoutTransferId: 'tr_old', payoutAttempt: 1, payoutReversedTransferIds: ['tr_old'] });
     expect(reversed.milestonePayments[0].payoutReversedAt).toBeTruthy();
+    // The booking details must not report the reversed payout as paid.
+    const transferStatusOfMilestone0 = async () => {
+      const details: any = await buildDetailsForBookingDocument({ booking: await Booking.findById(id), viewerRole: 'professional', user: { _id: professionalId } } as any);
+      return details.payments.records.find((record: any) => record.kind === 'milestone' && record.milestoneIndex === 0)?.transfer?.status;
+    };
+    expect(await transferStatusOfMilestone0()).toBe('failed');
     mockMilestoneCharges();
     expect((await captureAndTransferPayment(String(id))).success).toBe(true);
     // Before: the reversed milestone counted as paid and was skipped.
@@ -566,6 +572,7 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
     const paid: any = await Booking.findById(id).lean();
     expect(paid.milestonePayments[0]).toMatchObject({ payoutTransferId: 'tr_1', payoutReversedTransferIds: ['tr_old'] });
     expect(paid.milestonePayments[0].payoutReversedAt).toBeUndefined();
+    expect(await transferStatusOfMilestone0()).toBe('succeeded');
   });
 
   it('19D: both invoices cover all milestones; the SUP invoice is fully paid', async () => {
