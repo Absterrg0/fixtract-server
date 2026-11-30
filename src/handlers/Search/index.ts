@@ -52,6 +52,7 @@ import {
   type ProjectSearchDimensions,
 } from "../../utils/search/projectFilters";
 import { isRelevanceSort, sortProjectsByRelevance } from "../../utils/search/projectRelevance";
+import { earliestRealBookableMillis, isExplicitProjectSort, sortProjectsForSearch } from "../../utils/search/projectSort";
 import { CANDIDATE_PROJECTION, toSearchProjectCard, withCardImages } from "../../utils/search/projectCard";
 import { contentLocaleOf, loadContentTranslations } from "../../utils/contentTranslation/localize";
 import { collectProjectCardTexts } from "../../utils/contentTranslation/texts";
@@ -329,6 +330,8 @@ async function searchProfessionals(
         rankingBoost: {
           $switch: { branches: boostBranches, default: defaultBoost },
         },
+        hourlyRateMissing: { $cond: [{ $and: [{ $isNumber: "$hourlyRate" }, { $gt: ["$hourlyRate", 0] }] }, 0, 1] },
+        hourlyRateSortKey: { $cond: [{ $isNumber: "$hourlyRate" }, "$hourlyRate", 0] },
         locationExactMatch: locationLower
           ? {
               $cond: [
@@ -346,10 +349,19 @@ async function searchProfessionals(
       },
     };
 
+    // FT4-4.1: the selected sort is applied in the DB before $skip/$limit,
+    // and every order ends on _id so consecutive pages never overlap or skip
+    // (ties on boost/createdAt used to be unordered between page requests).
+    // Price sorts use the recorded hourly rate; professionals without one go last.
+    const priceDirection = sortBy === "price_low" ? 1 : sortBy === "price_high" ? -1 : 0;
     const rankingSort = {
-      $sort: locationLower
-        ? { locationExactMatch: -1, rankingBoost: -1, createdAt: -1 }
-        : { rankingBoost: -1, createdAt: -1 },
+      $sort: priceDirection
+        ? { hourlyRateMissing: 1, hourlyRateSortKey: priceDirection, rankingBoost: -1, createdAt: -1, _id: 1 }
+        : sortBy === "newest"
+          ? { createdAt: -1, _id: 1 }
+          : locationLower
+            ? { locationExactMatch: -1, rankingBoost: -1, createdAt: -1, _id: 1 }
+            : { rankingBoost: -1, createdAt: -1, _id: 1 },
     };
 
     const projectStage = {
@@ -870,8 +882,11 @@ async function searchProjects(
     const professionalMap = new Map(professionalsData.map((person: any) => [person._id.toString(), person]));
     const scheduleResults = new Map<string, { main: any; subprojects: any[]; matchesWindow: boolean }>();
 
-    if (startDateFrom || startDateTo) {
-      const hasDateWindow = true;
+    // The availability sort needs every candidate's earliest bookable date
+    // BEFORE the page slice (FT4-4.1), the same computation as a date window.
+    const hasDateWindow = Boolean(startDateFrom || startDateTo);
+    const earliestBookableByProject = new Map<string, number>();
+    if (hasDateWindow || sortBy === "availability") {
       const chunks: any[][] = [];
       for (let index = 0; index < dimensionCandidates.length; index += 8) chunks.push(dimensionCandidates.slice(index, index + 8));
       for (const chunk of chunks) {
@@ -898,7 +913,9 @@ async function searchProjects(
             ? subprojectProposals[mainIndex]
             : await proposalsFor(mainIndex);
           const availableDates = packages.length ? subprojectProposals : [main];
-          const matchesDate = availableDates.some((proposal: any) => {
+          const earliestBookable = earliestRealBookableMillis(availableDates);
+          if (earliestBookable !== null) earliestBookableByProject.set(project._id.toString(), earliestBookable);
+          const matchesDate = !hasDateWindow || availableDates.some((proposal: any) => {
             if (!proposal?.earliestBookableDate) return false;
             // A fallback date means the 180-day scan found nothing bookable; it
             // must not satisfy the requested window.
@@ -909,16 +926,14 @@ async function searchProjects(
             const upper = startDateTo?.toISOString().slice(0, 10);
             return (!lower || localDay >= lower) && (!upper || localDay <= upper);
           });
-          if (hasDateWindow && matchesDate) {
-            scheduleResults.set(project._id.toString(), { main, subprojects: subprojectProposals, matchesWindow: true });
-          } else if (hasDateWindow) {
-            scheduleResults.set(project._id.toString(), { main, subprojects: subprojectProposals, matchesWindow: false });
-          }
+          scheduleResults.set(project._id.toString(), { main, subprojects: subprojectProposals, matchesWindow: matchesDate });
         }));
       }
-      dimensionCandidates = dimensionCandidates.filter(
-        (project: any) => scheduleResults.get(project._id.toString())?.matchesWindow
-      );
+      if (hasDateWindow) {
+        dimensionCandidates = dimensionCandidates.filter(
+          (project: any) => scheduleResults.get(project._id.toString())?.matchesWindow
+        );
+      }
     }
 
     const candidateResults = dimensionCandidates;
@@ -1065,6 +1080,13 @@ async function searchProjects(
           },
         );
         baseResults = ranked.map(({ project }) => project);
+      } else if (isExplicitProjectSort(sortBy)) {
+        // Price / availability / newest over the full candidate set, then
+        // the page slice below (FT4-4.1).
+        baseResults = sortProjectsForSearch(baseResults, sortBy, {
+          priceModels,
+          earliestBookableMillis: (project: any) => earliestBookableByProject.get(project._id.toString()) ?? null,
+        });
       } else if (usedGeoSearch && sortBy === 'distance') {
         baseResults.sort((a: any, b: any) =>
           (a.geoDistanceMeters ?? Infinity) - (b.geoDistanceMeters ?? Infinity)

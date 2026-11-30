@@ -66,6 +66,46 @@ export const projectMatchesPrice = (
   });
 };
 
+const finiteNonNegative = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+
+/**
+ * The lowest recorded (base) price a project is offered from — the "From"
+ * price on its search card before commission/loyalty, which are monotonic,
+ * so ordering by it orders by the customer price too (FT4-4.1 price sorts).
+ * Selected price models restrict the packages considered. Null when no
+ * package records a price.
+ */
+export const projectStartingPrice = (project: any, priceModels?: string[]): number | null => {
+  const packages = Array.isArray(project?.subprojects) ? project.subprojects : [];
+  const legacyPricing = project?.pricing;
+  const candidates = packages.length > 0 ? packages : legacyPricing ? [{ pricing: legacyPricing }] : [];
+  let lowest: number | null = null;
+  for (const { pricing } of candidates as any[]) {
+    const type = normalizeSearchValue(pricing?.type);
+    if (priceModels?.length && !priceModels.some((value) => normalizeSearchValue(value) === type)) continue;
+    const amount = type === "fixed"
+      ? finiteNonNegative(pricing?.amount)
+      : type === "unit"
+        ? finiteNonNegative(pricing?.priceRange?.min) ?? finiteNonNegative(pricing?.amount)
+        : type === "rfq"
+          ? finiteNonNegative(pricing?.priceRange?.min)
+          : null;
+    if (amount !== null && (lowest === null || amount < lowest)) lowest = amount;
+  }
+  return lowest;
+};
+
+export type SearchSortKey = "relevant" | "price_low" | "price_high" | "newest" | "availability" | "popularity" | "distance";
+
+/** Ordering on a nullable numeric key: missing values always sort last. */
+export const compareNullableNumbers = (a: number | null | undefined, b: number | null | undefined, direction: 1 | -1) => {
+  const aMissing = a === null || a === undefined || !Number.isFinite(a);
+  const bMissing = b === null || b === undefined || !Number.isFinite(b);
+  if (aMissing || bMissing) return aMissing === bMissing ? 0 : aMissing ? 1 : -1;
+  return ((a as number) - (b as number)) * direction;
+};
+
 /** Different package dimensions intersect at project level; values within a dimension are ORed. */
 export const projectMatchesDimensions = (
   project: any,
