@@ -42,6 +42,7 @@ const pick = (source: Obj | null | undefined, keys: readonly string[]): Obj | un
 };
 
 const PROJECT_CARD_FIELDS = [
+  "scheduleTimeZone",
   "_id",
   "title",
   "description",

@@ -1241,6 +1241,9 @@ async function searchProjects(
             projectAvgRating: projectRatings.avgRating,
             projectTotalReviews: projectRatings.totalReviews,
             subprojects: subprojectsWithAvailability,
+            // Cards show the bookable day in the professional's schedule zone,
+            // the zone the booking wizard uses, not the viewer's zone.
+            scheduleTimeZone: resolveEffectiveScheduleTimeZone(professional),
             firstAvailableDate: cardProposals?.earliestBookableDate || null,
             firstAvailableWindow: cardProposals?.earliestProposal
               ? {
