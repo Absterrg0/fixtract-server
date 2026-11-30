@@ -174,6 +174,16 @@ describeDb('round 3b #22c: the stored execution end is the last execution day', 
     expect(localKey(saved.scheduledBufferStartDate)).toBe('2026-11-21');
     expect(saved.scheduledBufferEndDate.toISOString()).toBe(localTime('2026-11-24', '17:00').toISOString());
     expectExecutionThenBuffer(saved);
+    // CodeRabbit (round 4): the calendar is written from the saved buffer
+    // window, which starts the day after the last execution day. Without the
+    // buffer start the reservation ran from the execution end, blocking the
+    // resources for the rest of 20 Nov although only Farouk works that day.
+    // Michal is planned up to 16 Nov only; 20 Nov is Farouk's alone.
+    const michalRows = await CalendarReservation.find({ sourceType: 'booking', sourceId: bookingId, userId: michal }).lean();
+    const onTwentieth = michalRows.filter((row: any) => localKey(row.startAt) === '2026-11-20');
+    expect(onTwentieth).toEqual([]);
+    const michalBuffer = michalRows.filter((row: any) => new Date(row.startAt) >= saved.scheduledBufferStartDate);
+    expect(michalBuffer.length).toBeGreaterThan(0);
   });
 
   it('planning save: a failed buffer lookup aborts the save instead of dropping the buffer', async () => {

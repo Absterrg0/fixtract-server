@@ -586,6 +586,7 @@ export const updateBookingPlanning = async (req: Request, res: Response) => {
         resourcePlan: [],
         scheduledStartDate: hourWindowStart,
         scheduledExecutionEndDate: booking.scheduledExecutionEndDate,
+        scheduledBufferStartDate: booking.scheduledBufferStartDate,
         scheduledBufferEndDate: booking.scheduledBufferEndDate,
       };
       const bookingConflicts = await findTeamConflicts(
@@ -698,6 +699,7 @@ export const updateBookingPlanning = async (req: Request, res: Response) => {
         resourcePlan: planWithDays,
         scheduledStartDate: booking.scheduledStartDate,
         scheduledExecutionEndDate: newExecutionEnd,
+        scheduledBufferStartDate: booking.scheduledBufferStartDate,
         scheduledBufferEndDate: booking.scheduledBufferEndDate,
       };
       const conflicts = await findBookingCalendarConflictsForSchedule({

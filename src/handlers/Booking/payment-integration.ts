@@ -1324,6 +1324,7 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
       resourcePlan: booking.resourcePlan || [],
       scheduledStartDate: scheduleUpdate.data.scheduledStartDate,
       scheduledExecutionEndDate: scheduleUpdate.data.scheduledExecutionEndDate,
+      scheduledBufferStartDate: scheduleUpdate.data.scheduledBufferStartDate,
       scheduledBufferEndDate: scheduleUpdate.data.scheduledBufferEndDate,
     };
     const proposedConflicts = await findBookingCalendarConflictsForSchedule({
@@ -1696,6 +1697,7 @@ export const respondToBookingReschedule = async (req: Request, res: Response) =>
             resourcePlan: booking.rescheduleRequest.proposedSchedule?.resourcePlan || [],
             scheduledStartDate: proposedStart as Date,
             scheduledExecutionEndDate: booking.rescheduleRequest.proposedSchedule?.scheduledExecutionEndDate,
+            scheduledBufferStartDate: booking.rescheduleRequest.proposedSchedule?.scheduledBufferStartDate,
             scheduledBufferEndDate: booking.rescheduleRequest.proposedSchedule?.scheduledBufferEndDate,
           },
         });
@@ -1733,6 +1735,7 @@ export const respondToBookingReschedule = async (req: Request, res: Response) =>
         resourcePlan: booking.resourcePlan || [],
         scheduledStartDate: proposedSchedule.scheduledStartDate,
         scheduledExecutionEndDate: booking.scheduledExecutionEndDate,
+        scheduledBufferStartDate: booking.scheduledBufferStartDate,
         scheduledBufferEndDate: booking.scheduledBufferEndDate,
       };
       booking.status = 'booked';
@@ -1996,6 +1999,7 @@ export const extendBookingExecution = async (req: Request, res: Response) => {
       resourcePlan: booking.resourcePlan || [],
       scheduledStartDate: booking.scheduledStartDate,
       scheduledExecutionEndDate: nextExecutionEndDate,
+      scheduledBufferStartDate: nextBufferStart,
       scheduledBufferEndDate: nextBufferEnd,
     };
     const intervalEnd = nextBufferEnd || nextExecutionEndDate;

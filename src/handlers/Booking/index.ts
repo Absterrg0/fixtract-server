@@ -1275,6 +1275,7 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
       resourcePlan: (bookingData as any).resourcePlan,
       scheduledStartDate: bookingData.scheduledStartDate as any,
       scheduledExecutionEndDate: bookingData.scheduledExecutionEndDate as any,
+      scheduledBufferStartDate: bookingData.scheduledBufferStartDate as any,
       scheduledBufferEndDate: bookingData.scheduledBufferEndDate as any,
       scheduledStartTime: (bookingData as any).scheduledStartTime,
       scheduleTimeZone: (bookingData as any).scheduleTimeZone,

@@ -701,6 +701,7 @@ export const resolveDispute = async (req: Request, res: Response) => {
           resourcePlan: rescheduleScheduleFields.resourcePlan || [],
           scheduledStartDate: rescheduleScheduleFields.scheduledStartDate,
           scheduledExecutionEndDate: rescheduleScheduleFields.scheduledExecutionEndDate,
+          scheduledBufferStartDate: rescheduleScheduleFields.scheduledBufferStartDate,
           scheduledBufferEndDate: rescheduleScheduleFields.scheduledBufferEndDate,
         }
       : null;

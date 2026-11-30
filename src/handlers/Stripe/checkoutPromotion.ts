@@ -110,6 +110,7 @@ const insertPromotedBooking = async (checkout: ICheckoutSession, bookingData: Re
     resourcePlan: data.resourcePlan,
     scheduledStartDate: data.scheduledStartDate,
     scheduledExecutionEndDate: data.scheduledExecutionEndDate,
+    scheduledBufferStartDate: data.scheduledBufferStartDate,
     scheduledBufferEndDate: data.scheduledBufferEndDate,
     scheduledStartTime: data.scheduledStartTime,
     scheduleTimeZone: data.scheduleTimeZone,
