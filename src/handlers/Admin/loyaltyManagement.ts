@@ -274,8 +274,10 @@ export const updatePointsConfig = async (req: Request, res: Response, next: Next
       }
     }
     if (expiryMonths !== undefined) {
-      if (typeof expiryMonths !== 'number' || !Number.isInteger(expiryMonths) || expiryMonths < 0) {
-        return res.status(400).json({ success: false, msg: "expiryMonths must be a non-negative integer" });
+      // The schema requires at least 1 month: 0 used to pass here and then
+      // fail the save with a 500.
+      if (typeof expiryMonths !== 'number' || !Number.isInteger(expiryMonths) || expiryMonths < 1) {
+        return res.status(400).json({ success: false, msg: "expiryMonths must be a whole number of at least 1" });
       }
     }
     if (minRedemptionPoints !== undefined) {
