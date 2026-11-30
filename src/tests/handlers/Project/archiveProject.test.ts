@@ -348,3 +348,25 @@ describe('recorded on-hold transition', () => {
     expect(doc.onHoldAt).toBeUndefined();
   });
 });
+
+describe('project management list carries the service area (FT2-15B follow-up)', () => {
+  it('returns distance.address, maxKmRange and noBorders for the card, unprojected', async () => {
+    vi.clearAllMocks();
+    const chain: any = {};
+    for (const method of ['sort', 'skip', 'limit', 'select']) chain[method] = vi.fn(() => chain);
+    const distance = { address: 'Meise, Belgium', maxKmRange: 150, noBorders: true, useCompanyAddress: false };
+    chain.lean = vi.fn(async () => [{ _id: 'p1', status: 'published', resources: [], distance }]);
+    mocks.projectFind.mockReturnValue(chain);
+    mocks.projectCountDocuments.mockResolvedValue(1);
+    mocks.projectDistinct.mockResolvedValue([]);
+    mocks.projectAggregate.mockResolvedValue([]);
+    const res = mockRes();
+    await getProjectsMaster({ user: { id: '507f1f77bcf86cd799439011' }, query: {} } as any, res);
+    expect(res.statusCode).toBe(200);
+    // A future projection must keep the service-area fields the card renders.
+    for (const call of chain.select.mock.calls) {
+      expect(String(call[0])).toMatch(/distance/);
+    }
+    expect(res.body.items[0].distance).toMatchObject({ address: 'Meise, Belgium', maxKmRange: 150, noBorders: true });
+  });
+});
