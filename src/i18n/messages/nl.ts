@@ -728,6 +728,8 @@ export const nl: Record<MessageKey, string> = {
   "payment.refund_accepted_recording_pending_retry_reconcile": "Terugbetaling aanvaard; de registratie is nog in behandeling. Probeer opnieuw om dezelfde terugbetaling af te stemmen.",
   "payment.provider_refused_refund": "De betaalprovider heeft de terugbetaling geweigerd: {providerReason}",
   "payment.unrecorded_provider_refund_reconcile_first": "Stripe toont {providerRefundedTotal} terugbetaald op deze betaling, maar er is slechts {previousRefundTotal} geregistreerd; stem de niet-geregistreerde terugbetaling af voordat je een nieuwe uitvoert",
+  "payment.unmatched_provider_refund_reconcile_first": "Stripe toont {unmatchedProviderTotal} terugbetaald op deze betaling waarvoor geen geregistreerde terugbetaling bestaat; stem dit af voordat je een nieuwe uitvoert",
+  "payment.unresolved_refund_attempt_reconcile_first": "Een eerdere terugbetalingspoging van {unresolvedAmount} voor deze aanvraag heeft nog geen bevestigde uitkomst; probeer opnieuw met dat bedrag of stem ze af in Stripe voordat je een ander bedrag terugbetaalt",
   "payment.refund_history_unavailable_retry_reconciliation_before": "De terugbetalingsgeschiedenis is niet beschikbaar; probeer de afstemming opnieuw voordat je de terugbetaling uitvoert",
   "payment.refund_normalizedamount_would_exceed_remaining_refundable": "Een terugbetaling van {normalizedAmount} zou het resterende terug te betalen bedrag overschrijden. Al terugbetaald: {previousRefundTotal}, oorspronkelijk: {totalWithVat}",
   "payment.refund_reconciliation_could_not_complete": "De afstemming van de terugbetaling kon niet worden voltooid",

@@ -728,6 +728,8 @@ export const en = {
   "payment.refund_accepted_recording_pending_retry_reconcile": "Refund accepted; recording is pending. Retry to reconcile the same refund.",
   "payment.provider_refused_refund": "The payment provider refused the refund: {providerReason}",
   "payment.unrecorded_provider_refund_reconcile_first": "Stripe shows {providerRefundedTotal} refunded on this payment but only {previousRefundTotal} is recorded; reconcile the unrecorded refund before issuing another one",
+  "payment.unmatched_provider_refund_reconcile_first": "Stripe shows {unmatchedProviderTotal} refunded on this payment that no recorded refund accounts for; reconcile it before issuing another one",
+  "payment.unresolved_refund_attempt_reconcile_first": "An earlier refund attempt of {unresolvedAmount} for this request has no confirmed outcome yet; retry with that amount or reconcile it in Stripe before refunding a different amount",
   "payment.refund_history_unavailable_retry_reconciliation_before": "Refund history is unavailable; retry reconciliation before issuing the refund",
   "payment.refund_normalizedamount_would_exceed_remaining_refundable": "Refund of {normalizedAmount} would exceed remaining refundable. Already refunded: {previousRefundTotal}, original: {totalWithVat}",
   "payment.refund_reconciliation_could_not_complete": "Refund reconciliation could not complete",

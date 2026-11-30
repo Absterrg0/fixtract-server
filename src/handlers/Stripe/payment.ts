@@ -2154,8 +2154,9 @@ export const executeRefund = async (
     ? booking.payment.unresolvedRefundVersion
     : undefined;
   if (unresolvedAttempt && unresolvedAttempt !== refundIntentVersion) {
+    const unresolvedAmount = booking.payment.unresolvedRefundAmount ?? '';
     throw new RefundError('REFUND_RECONCILIATION_REQUIRED',
-      `An earlier refund attempt of ${booking.payment.unresolvedRefundAmount ?? 'another amount'} for this request has no confirmed outcome yet; retry with that amount or reconcile it in Stripe before refunding a different amount`, 409);
+      `An earlier refund attempt of ${unresolvedAmount} for this request has no confirmed outcome yet; retry with that amount or reconcile it in Stripe before refunding a different amount`, 409);
   }
   const issueProviderRefund = async (params: Stripe.RefundCreateParams): Promise<Stripe.Refund> => {
     try {

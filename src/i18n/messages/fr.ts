@@ -728,6 +728,8 @@ export const fr: Record<MessageKey, string> = {
   "payment.refund_accepted_recording_pending_retry_reconcile": "Remboursement accepté ; l'enregistrement est en attente. Réessayez pour rapprocher ce même remboursement.",
   "payment.provider_refused_refund": "Le prestataire de paiement a refusé le remboursement : {providerReason}",
   "payment.unrecorded_provider_refund_reconcile_first": "Stripe indique {providerRefundedTotal} remboursé sur ce paiement, mais seulement {previousRefundTotal} est enregistré ; rapprochez le remboursement non enregistré avant d'en émettre un autre",
+  "payment.unmatched_provider_refund_reconcile_first": "Stripe indique {unmatchedProviderTotal} remboursé sur ce paiement sans remboursement enregistré correspondant ; rapprochez-le avant d'en émettre un autre",
+  "payment.unresolved_refund_attempt_reconcile_first": "Une tentative de remboursement précédente de {unresolvedAmount} pour cette demande n'a pas encore de résultat confirmé ; réessayez avec ce montant ou rapprochez-la dans Stripe avant de rembourser un autre montant",
   "payment.refund_history_unavailable_retry_reconciliation_before": "L'historique des remboursements est indisponible ; relancez le rapprochement avant d'effectuer le remboursement",
   "payment.refund_normalizedamount_would_exceed_remaining_refundable": "Un remboursement de {normalizedAmount} dépasserait le montant remboursable restant. Déjà remboursé : {previousRefundTotal}, montant initial : {totalWithVat}",
   "payment.refund_reconciliation_could_not_complete": "Le rapprochement du remboursement n'a pas pu être finalisé",
