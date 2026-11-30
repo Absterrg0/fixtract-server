@@ -96,4 +96,17 @@ describe('SignUp marketing opt-in persistence', () => {
     const payload = userCreate.mock.calls[0]?.[0] as Record<string, unknown>;
     expect(payload.marketingOptInPending).toBeUndefined();
   });
+
+  it('returns the same session-user shape as /auth/me and login (round 4 B1)', async () => {
+    const res = resMock();
+    await SignUp({ body: baseBody() } as any, res, vi.fn());
+
+    const body = res.json.mock.calls[0]?.[0] as { user: Record<string, unknown> };
+    // The signup builder was a stale copy of buildUserResponse without the
+    // picture, address or level fields; it is now the same builder.
+    expect(body.user).toHaveProperty('profileImage', null);
+    expect(body.user).toHaveProperty('companyAddress');
+    expect(body.user).toHaveProperty('accountStatus', 'active');
+    expect(body.user).toHaveProperty('bookingBlockedRanges');
+  });
 });

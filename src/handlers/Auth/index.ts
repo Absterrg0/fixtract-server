@@ -67,6 +67,10 @@ export function buildUserResponse(user: any, adminAccessLevels?: AdminPermission
     name: user.name,
     email: user.email,
     phone: user.phone,
+    // FT4-4.2 (B1): AuthContext reads the session user from /auth/me and login,
+    // so this builder is what profile settings and the header avatar render.
+    // Signed on the way out by middlewares/signProfileImages.ts.
+    profileImage: user.profileImage || null,
     role: user.role,
     ...adminAccessFields(user, adminAccessLevels),
     isEmailVerified: user.isEmailVerified || false,
@@ -374,49 +378,10 @@ export const SignUp = async (req: Request, res: Response, next: NextFunction) =>
       bookingBlockedRanges = await buildBookingBlockedRanges(user._id as mongoose.Types.ObjectId);
     }
 
+    // Same builder as /auth/me and login: one session-user shape everywhere.
     const userResponse = {
-      _id: user._id,
-      name: user.name,
-      email: user.email,
-      phone: user.phone,
-      role: user.role,
-      ...adminAccessFields(user),
-      isEmailVerified: user.isEmailVerified || false,
-      isPhoneVerified: user.isPhoneVerified || false,
-      vatNumber: user.vatNumber,
-      isVatVerified: user.isVatVerified || false,
-      idProofUrl: user.idProofUrl,
-      idProofFileName: user.idProofFileName,
-      idProofUploadedAt: user.idProofUploadedAt,
-      isIdVerified: user.isIdVerified || false,
-      idCountryOfIssue: user.idCountryOfIssue,
-      idExpirationDate: user.idExpirationDate,
-      professionalStatus: user.professionalStatus,
-      approvedBy: user.approvedBy,
-      approvedAt: user.approvedAt,
-      rejectionReason: user.rejectionReason,
-      suspensionReason: user.suspensionReason,
-      username: user.username,
-      businessInfo: user.businessInfo,
-      hourlyRate: user.hourlyRate,
-      currency: user.currency,
-      serviceCategories: user.serviceCategories,
-      blockedDates: user.blockedDates,
-      blockedRanges: user.blockedRanges,
+      ...buildUserResponse(user),
       bookingBlockedRanges,
-      profileCompletedAt: user.profileCompletedAt,
-      professionalOnboardingCompletedAt: user.professionalOnboardingCompletedAt,
-      onboardingAgreements: user.onboardingAgreements,
-      stripe: user.stripe,
-      // Customer-specific fields
-      customerType: user.customerType,
-      location: user.location,
-      // Referral fields
-      referralCode: user.referralCode,
-      referredBy: user.referredBy,
-      points: user.points || 0,
-      createdAt: user.createdAt,
-      updatedAt: user.updatedAt
     };
 
     return res.status(201).json({

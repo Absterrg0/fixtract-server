@@ -146,6 +146,7 @@ export const acceptAdminInvite = async (req: Request, res: Response, next: NextF
         name: staff.name,
         email: staff.email,
         phone: staff.phone,
+        profileImage: staff.profileImage || null,
         role: staff.role,
         ...adminAccessFields(staff),
         isEmailVerified: staff.isEmailVerified,

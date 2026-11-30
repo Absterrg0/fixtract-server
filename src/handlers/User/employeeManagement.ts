@@ -515,6 +515,7 @@ export const updateEmployeeEmail = async (req: Request, res: Response, next: Nex
                     _id: employee._id,
                     name: employee.name,
                     email: employee.email,
+                    profileImage: employee.profileImage || null,
                     hasEmail: employee.employee?.hasEmail
                 },
                 emailSent

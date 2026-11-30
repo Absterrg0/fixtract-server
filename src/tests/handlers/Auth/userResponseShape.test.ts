@@ -62,4 +62,11 @@ describe("buildUserResponse", () => {
     expect(response.totalSpent).toBe(0);
     expect(response.accountStatus).toBe("active");
   });
+
+  it("returns the profile picture (round 4 B1: header and profile settings read it from /auth/me)", () => {
+    const picture = "https://fixera-uploads.s3.us-east-1.amazonaws.com/profile-images/u1/a.png";
+    expect(buildUserResponse({ _id: "u1", role: "customer", profileImage: picture }).profileImage).toBe(picture);
+    expect(buildUserResponse({ _id: "u2", role: "customer" }).profileImage).toBeNull();
+  });
 });
+
