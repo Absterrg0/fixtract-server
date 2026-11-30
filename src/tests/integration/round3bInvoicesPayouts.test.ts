@@ -515,6 +515,32 @@ describeDb('round 3b invoices and payouts (disposable Mongo)', () => {
     expect(stored.milestonePayments[0].payoutPendingAmount).toBeUndefined();
   });
 
+  // CodeRabbit (round 4): the retry replayed the stored attempt to the
+  // professional's CURRENT account. connectAccount can replace the account
+  // while an attempt is pending; the replayed key then carried other
+  // parameters (Stripe rejects it) and the attempt was recomputed under a new
+  // key, so a second transfer could reach the new account.
+  it('19D: a pending milestone attempt is retried to the account it was sent to', async () => {
+    const id = await seedMilestoneQuotation();
+    mockMilestoneCharges();
+    stripeMocks.transferCreate.mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { type: 'StripeConnectionError' }));
+    expect((await captureAndTransferPayment(String(id))).error?.code).toBe('TRANSFER_FAILED');
+    expect((await Booking.findById(id).lean() as any).milestonePayments[0].payoutPendingDestination).toBe('acct_r3b');
+    await User.updateOne({ _id: professionalId }, { $set: { 'stripe.accountId': 'acct_replaced' } });
+    try {
+      expect((await captureAndTransferPayment(String(id))).success).toBe(true);
+    } finally {
+      await User.updateOne({ _id: professionalId }, { $set: { 'stripe.accountId': 'acct_r3b' } });
+    }
+    const attempts = stripeMocks.transferCreate.mock.calls
+      .filter(([params]) => params.metadata?.type === 'milestone_payout')
+      .map(([params, options]) => [params.destination, params.amount, options.idempotencyKey]);
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toEqual(attempts[0]);
+    expect(attempts[1][0]).toBe('acct_r3b');
+    expect((await Booking.findById(id).lean() as any).milestonePayments[0].payoutPendingDestination).toBeUndefined();
+  });
+
   it('19D: a retry repairs the milestone Payment row without paying the milestone again', async () => {
     const id = await seedMilestoneQuotation();
     await Payment.collection.insertOne({ booking: id, customer: customerId, professional: professionalId, milestoneIndex: 0,

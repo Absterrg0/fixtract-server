@@ -1427,6 +1427,10 @@ const transferEarlierMilestonePayout = async (
     currency = String(milestone.payoutPendingCurrency).toLowerCase();
     gross = Number(milestone.payoutPendingGross) || gross;
     vat = Number(milestone.payoutPendingVat) || 0;
+    // The same attempt goes to the same account: Stripe rejects a replayed key
+    // with other parameters, and a replaced connected account (connectAccount
+    // recreates one after a retrieval error) must not receive a second payout.
+    if (milestone.payoutPendingDestination) destination = String(milestone.payoutPendingDestination);
   } else {
     const charge: any = await stripe.charges.retrieve(chargeId, { expand: ['balance_transaction'] });
     const balance: any = typeof charge?.balance_transaction === 'string'
@@ -1444,6 +1448,7 @@ const transferEarlierMilestonePayout = async (
     booking.set(`milestonePayments.${entry.index}.payoutPendingCurrency`, currency.toUpperCase());
     booking.set(`milestonePayments.${entry.index}.payoutPendingGross`, gross);
     booking.set(`milestonePayments.${entry.index}.payoutPendingVat`, vat);
+    booking.set(`milestonePayments.${entry.index}.payoutPendingDestination`, destination);
     await booking.save();
   }
   let transfer: Stripe.Transfer;
@@ -1476,6 +1481,7 @@ const transferEarlierMilestonePayout = async (
       booking.set(`milestonePayments.${entry.index}.payoutPendingCurrency`, undefined);
       booking.set(`milestonePayments.${entry.index}.payoutPendingGross`, undefined);
       booking.set(`milestonePayments.${entry.index}.payoutPendingVat`, undefined);
+      booking.set(`milestonePayments.${entry.index}.payoutPendingDestination`, undefined);
       booking.set(`milestonePayments.${entry.index}.payoutAttempt`, attempt + 1);
       await booking.save().catch((saveError: any) => {
         console.error(`[PAYOUT] Could not clear the rejected milestone ${entry.index} payout attempt for booking ${booking._id}:`, saveError?.message || saveError);
@@ -1495,6 +1501,7 @@ const transferEarlierMilestonePayout = async (
   booking.set(`milestonePayments.${entry.index}.payoutPendingCurrency`, undefined);
   booking.set(`milestonePayments.${entry.index}.payoutPendingGross`, undefined);
   booking.set(`milestonePayments.${entry.index}.payoutPendingVat`, undefined);
+  booking.set(`milestonePayments.${entry.index}.payoutPendingDestination`, undefined);
   await booking.save();
   await recordMilestonePayoutOnPaymentRow(booking, entry.index, chargeId);
   return gross;
