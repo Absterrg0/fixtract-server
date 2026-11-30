@@ -1666,11 +1666,16 @@ export const findFirstEligibleSubsetForHours = (
       const lastBufferKey = formatDateKey(toZonedTime(new Date(bufferEndUtc.getTime() - 1), timeZone));
       let bufferDay = startOfDayZoned(toZonedTime(bufferStartUtc, timeZone));
       let bufferDayBlocked = false;
-      for (let guard = 0; guard < 400; guard += 1) {
-        const key = formatDateKey(bufferDay);
+      // No fixed cap: a long day buffer spans more than 400 dates. The walk
+      // ends at lastBufferKey; a step that does not advance is treated as
+      // blocked instead of looping.
+      for (let key = formatDateKey(bufferDay); ; ) {
         if (memberData!.blockedDates.has(key)) { bufferDayBlocked = true; break; }
         if (key >= lastBufferKey) break;
         bufferDay = addDaysZoned(bufferDay, 1);
+        const nextKey = formatDateKey(bufferDay);
+        if (nextKey <= key) { bufferDayBlocked = true; break; }
+        key = nextKey;
       }
       if (bufferDayBlocked) continue;
       if (memberTimeOverlapsRanges(memberData!, bufferStartUtc, bufferEndUtc, timeZone)) continue;

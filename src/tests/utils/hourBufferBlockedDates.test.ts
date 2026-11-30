@@ -26,4 +26,14 @@ describe('hour-mode attendance checks every date inside the buffer', () => {
     expect(findFirstEligibleSubsetForHours(blocked, DEFAULT_AVAILABILITY, start, end, policy, ['pro'], TZ, bufferStart, midnightEnd))
       .toEqual(['pro']);
   });
+
+  // CodeRabbit (round 4): the scan stopped after 400 dates, so an absence
+  // later in a very long buffer was missed and the resource was accepted.
+  it('checks every date of a buffer longer than 400 days', () => {
+    const longBufferEnd = new Date('2028-03-01T08:00:00.000Z');
+    const blocked = new Map([['pro', member(['2028-02-15'])], ['emp', member()]]);
+    expect(findFirstEligibleSubsetForHours(blocked, DEFAULT_AVAILABILITY, start, end, policy, ['pro', 'emp'], TZ, bufferStart, longBufferEnd))
+      .toEqual(['emp']);
+  });
 });
+
