@@ -7,6 +7,11 @@ import { computeMinExecutionResourceDays, planKeyToDate, rebuildResourcePlanForN
   resolveDayModeExecutionDays, toPlanDayKeyInTimeZone } from './reschedulePlanning';
 
 /**
+ * Client bug list #22b: when the new schedule was planned by the engine
+ * (`options.engineScheduled`), its per-day plan replaces earlier planning
+ * entirely (same planning as a new booking). The rest of this function is
+ * the fallback for schedules the engine did not plan (date-only RFQ):
+ *
  * Client bug list #9b (day-mode only): a rescheduled start date overrules
  * earlier manual planning. All planned dates before the new start date become
  * unplanned for every resource, planning on/after the new start is kept, and
@@ -21,9 +26,45 @@ export const applyReschedulePlanReset = async (
   updatedBy: unknown,
   coveringPlan?: Array<{ resourceId: any; days: Array<Date | string> }>,
   previousPlan?: Array<{ resourceId: any; days: Array<Date | string> }>,
+  options: { engineScheduled?: boolean } = {},
 ) => {
   const newStart = booking.scheduledStartDate ? new Date(booking.scheduledStartDate) : null;
   if (!newStart || Number.isNaN(newStart.getTime())) return;
+
+  // Client bug list #22b: a reschedule planned by the schedule engine runs
+  // the same planning as a new booking (per-day resource choice, shortest
+  // execution), so its plan replaces the old one outright. Keeping earlier
+  // planning on/after the new start would drag the old resources (and their
+  // prolonged days) into the new window. No engine plan means a constant team
+  // owns the whole engine window (assignedTeamMembers), so the plan is empty.
+  if (options.engineScheduled) {
+    const hourMode = Boolean(booking.scheduledStartTime)
+      || booking.scheduleSnapshot?.executionDuration?.unit === 'hours';
+    if (hourMode) return;
+    const plan = (Array.isArray(coveringPlan) ? coveringPlan : [])
+      .map((entry) => ({
+        resourceId: String((entry?.resourceId as any)?._id || entry?.resourceId || ''),
+        days: (Array.isArray(entry?.days) ? entry.days : [])
+          .map((day) => (day instanceof Date ? day : new Date(day)))
+          .filter((day) => !Number.isNaN(day.getTime())),
+      }))
+      .filter((entry) => mongoose.isValidObjectId(entry.resourceId) && entry.days.length > 0)
+      .map((entry) => ({ resourceId: new mongoose.Types.ObjectId(entry.resourceId), days: entry.days }));
+    const hadPlan = (Array.isArray(previousPlan) ? previousPlan : []).some(
+      (entry: any) => Array.isArray(entry?.days) && entry.days.length > 0,
+    );
+    booking.resourcePlan = plan;
+    if (plan.length > 0 || hadPlan) {
+      booking.statusHistory = booking.statusHistory || [];
+      booking.statusHistory.push({
+        status: 'booked', timestamp: new Date(), updatedBy,
+        note: plan.length > 0
+          ? `Planning updated: rescheduled start re-planned for ${plan.length} resource(s)`
+          : 'Planning updated: rescheduled start re-planned for the assigned team',
+      });
+    }
+    return;
+  }
 
   // Resolve the professional (and timezone) before deriving the plan day key:
   // scheduledStartDate is stored as a real local-midnight instant, so the key

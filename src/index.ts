@@ -8,6 +8,7 @@ import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import errorHandler from './handlers/error';
 import { localizeApiResponses } from './i18n/middleware';
+import { signProfileImages } from "./middlewares/signProfileImages";
 import connectDB from './config/db';
 import BacklinkSubmission from './models/backlinkSubmission';
 import { recoverStuckVerifyingSubmissions } from './utils/backlink/verifySubmission';
@@ -74,6 +75,9 @@ app.get('/health', (req: Request, res: Response) => {
 });
 
 // API routes
+// Uploaded profile pictures live in the private bucket: sign them in every
+// JSON response (FT4-4.2). The database keeps the stable object URL.
+app.use('/api', signProfileImages);
 app.use('/api', commissionVisibility);
 app.use('/api/public', publicRouter);
 app.use('/api/auth', authRouter);

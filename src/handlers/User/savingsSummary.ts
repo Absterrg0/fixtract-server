@@ -25,7 +25,7 @@ export const getSavingsSummary = async (req: Request, res: Response, next: NextF
       // Booking status classifies open disputes; paid milestones are settled
       // payments; the ledger keeps each succeeded payment's discount snapshot
       // after a later milestone checkout replaced booking.payment.
-      .select('status payment.status payment.currency payment.discount payment.stripePaymentIntentId payment.milestoneIndex milestonePayments.status +paymentDiscountLedger')
+      .select('status payment.status payment.currency payment.discount payment.stripePaymentIntentId payment.milestoneIndex payment.pointsAppliedIntentId milestonePayments.status +paymentDiscountLedger')
       .lean();
 
     const summary = aggregateRecordedSavings(bookings || []);

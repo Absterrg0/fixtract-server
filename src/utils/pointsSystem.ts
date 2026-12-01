@@ -1,12 +1,43 @@
 import mongoose from 'mongoose';
 import User from '../models/user';
 import PointTransaction from '../models/pointTransaction';
-import PointsConfig from '../models/pointsConfig';
+import PointsConfig, { DEFAULT_POINTS_CONFIG } from '../models/pointsConfig';
 import type { PointSource } from '../models/pointTransaction';
 import { UserFacingError } from './appErrors';
 
 /**
+ * Client remark 4.3: the expiry of earned points follows the admin setting
+ * "Loyalty & Points → Expiry Months" (PointsConfig.expiryMonths). Referral
+ * rewards follow the same setting (remark 4.4: the referral page's own expiry
+ * field is retired). Adding months clamps to the month's last day
+ * (31 Aug + 6 months = 28/29 Feb, never 2/3 Mar).
+ */
+export const resolvePointsExpiryMonths = (config: { expiryMonths?: unknown } | null | undefined): number => {
+  const months = Number(config?.expiryMonths);
+  return Number.isInteger(months) && months >= 1 ? months : DEFAULT_POINTS_CONFIG.expiryMonths;
+};
+
+export const computePointsExpiry = (earnedAt: Date, expiryMonths: number): Date => {
+  const result = new Date(earnedAt.getTime());
+  const day = result.getUTCDate();
+  result.setUTCDate(1);
+  result.setUTCMonth(result.getUTCMonth() + expiryMonths);
+  const lastDay = new Date(Date.UTC(result.getUTCFullYear(), result.getUTCMonth() + 1, 0)).getUTCDate();
+  result.setUTCDate(Math.min(day, lastDay));
+  return result;
+};
+
+/**
  * Add points to a user's balance with transaction logging.
+ *
+ * The balance is one pool with one expiry date (`user.pointsExpiry`). Every
+ * earning restarts that date at "now + the configured expiry months": the
+ * date shown is always the last earning plus the setting in force. It used to
+ * keep the later of the old and new date (`$max`), so a balance earned while
+ * the setting was 12 months kept its 12-month date after the setting was
+ * lowered to 6 months, and new points never showed the configured expiry.
+ * A balance that earns nothing new keeps its stored date (a settings change
+ * alone never moves an existing balance's expiry).
  */
 export const addPoints = async (
   userId: mongoose.Types.ObjectId | string,
@@ -26,9 +57,7 @@ export const addPoints = async (
 
   const config = await PointsConfig.getCurrentConfig();
 
-  // Calculate expiry
-  const expiresAt = new Date();
-  expiresAt.setMonth(expiresAt.getMonth() + config.expiryMonths);
+  const expiresAt = computePointsExpiry(new Date(), resolvePointsExpiryMonths(config));
 
   const ownedSession = !opts?.session;
   const session = opts?.session || await mongoose.startSession();
@@ -41,7 +70,7 @@ export const addPoints = async (
 
     const prevUser = await User.findOneAndUpdate(
       { _id: userId, role: { $ne: 'employee' } },
-      { $inc: { points: amount }, $max: { pointsExpiry: expiresAt } },
+      { $inc: { points: amount }, $set: { pointsExpiry: expiresAt } },
       { returnDocument: 'before' as const, session }
     );
     if (!prevUser) {
@@ -87,6 +116,41 @@ export const addPoints = async (
       await session.endSession();
     }
   }
+};
+
+/**
+ * Opt-in repair for balances whose stored expiry predates the current
+ * setting (client remark 4.3: a balance earned under a 12-month setting keeps
+ * its 12-month date until the next earning). Re-bases each balance to
+ * "last earning + current Expiry Months". Read-only unless `apply`. A balance
+ * the new date would expire immediately is left alone and reported, so a
+ * repair never wipes points without notice.
+ */
+export const rebasePointsExpiries = async ({ apply = false, now = new Date() }: { apply?: boolean; now?: Date } = {}) => {
+  const config = await PointsConfig.getCurrentConfig();
+  const months = resolvePointsExpiryMonths(config);
+  const users = await User.find({ points: { $gt: 0 }, role: { $ne: 'employee' } }).select('_id points pointsExpiry').lean();
+  const report = { expiryMonths: months, scanned: users.length, unchanged: 0, rebased: 0, skippedNoEarning: 0, skippedWouldExpire: 0, skippedChanged: 0 };
+  for (const user of users) {
+    const lastEarn = await PointTransaction.findOne({ userId: user._id, type: 'earn', source: { $ne: 'redemption' } })
+      .sort({ createdAt: -1 }).select('createdAt').lean();
+    if (!lastEarn?.createdAt) { report.skippedNoEarning++; continue; }
+    const target = computePointsExpiry(new Date(lastEarn.createdAt), months);
+    if (user.pointsExpiry && new Date(user.pointsExpiry).getTime() === target.getTime()) { report.unchanged++; continue; }
+    if (target.getTime() <= now.getTime()) { report.skippedWouldExpire++; continue; }
+    if (apply) {
+      // Only over the expiry that was read: a concurrent earning (addPoints)
+      // set a newer date that this older target must not overwrite. The next
+      // run recomputes from that earning.
+      const written = await User.updateOne(
+        { _id: user._id, pointsExpiry: user.pointsExpiry ?? null },
+        { $set: { pointsExpiry: target } },
+      );
+      if (written.matchedCount === 0) { report.skippedChanged++; continue; }
+    }
+    report.rebased++;
+  }
+  return report;
 };
 
 /**
@@ -279,6 +343,12 @@ export const getPointsBalance = async (
 ): Promise<{
   points: number;
   pointsExpiry: Date | null;
+  /**
+   * Same date as pointsExpiry, under the name the Benefits Program card reads
+   * (`points.expiryDate`, client remark 4.3). Without it the card fell back
+   * to the possibly stale user record from login.
+   */
+  expiryDate: Date | null;
   conversionRate: number;
   euroValue: number;
   isExpired: boolean;
@@ -302,10 +372,161 @@ export const getPointsBalance = async (
   return {
     points: activePoints,
     pointsExpiry: user.pointsExpiry || null,
+    expiryDate: user.pointsExpiry || null,
     conversionRate: config.conversionRate,
     euroValue: Math.round(activePoints * config.conversionRate * 100) / 100,
     isExpired,
     isEnabled: config.isEnabled !== false,
     minRedemptionPoints: Math.max(1, Number(config.minRedemptionPoints) || 1),
   };
+};
+
+/**
+ * FT3 #12 round 3b: wallet points used at checkout leave the wallet when the
+ * checkout's PaymentIntent is created, atomically and only while the balance
+ * covers them. They were deducted only when the payment-succeeded webhook
+ * arrived, and an insufficient balance there was logged and skipped: two
+ * checkouts redeeming 100 of 135 points were both charged at the discounted
+ * price and the wallet never went down. A reservation is keyed, so a retried
+ * checkout never deducts twice, and its release (abandoned, cancelled or
+ * superseded checkout) returns the points exactly once.
+ */
+export const pointsReservationKey = (bookingId: unknown, nonce: string = new mongoose.Types.ObjectId().toString()) =>
+  `redeem:${String(bookingId)}:${nonce}`;
+
+const releaseKeyOf = (reservationKey: string) => `${reservationKey}:release`;
+
+const isDuplicateKey = (error: any) => error?.code === 11000;
+
+export const reserveRedemptionPoints = async (params: {
+  userId: mongoose.Types.ObjectId | string;
+  points: number;
+  bookingId: mongoose.Types.ObjectId | string;
+  bookingNumber?: string;
+  reservationKey: string;
+  /**
+   * The reservation is made before its checkout's payment record exists. It
+   * stays flagged until that record is persisted (markRedemptionReservationBound),
+   * so a reservation whose checkout never stored it can be found and returned
+   * later (releaseOrphanedRedemptionReservations) even when the immediate
+   * release failed.
+   */
+  pendingCheckout?: boolean;
+}): Promise<{ reserved: number; newBalance: number }> => {
+  const points = Math.floor(Number(params.points) || 0);
+  if (points <= 0) return { reserved: 0, newBalance: 0 };
+  const session = await mongoose.startSession();
+  try {
+    let result: { reserved: number; newBalance: number } = { reserved: 0, newBalance: 0 };
+    await session.withTransaction(async () => {
+      const existing = await PointTransaction.findOne({ idempotencyKey: params.reservationKey }).session(session);
+      if (existing) {
+        result = { reserved: existing.amount, newBalance: existing.balanceAfter };
+        return;
+      }
+      const prevUser = await User.findOneAndUpdate(
+        { _id: params.userId, points: { $gte: points }, role: { $ne: 'employee' } },
+        { $inc: { points: -points } },
+        { returnDocument: 'before' as const, session },
+      );
+      if (!prevUser) {
+        const exists = await User.findById(params.userId).select('_id role points').session(session);
+        if (!exists) throw new UserFacingError(404, 'User not found', 'NOT_FOUND');
+        if (exists.role === 'employee') throw new UserFacingError(400, 'Employees cannot earn or spend points', 'VALIDATION');
+        throw new UserFacingError(
+          409,
+          `Insufficient points: you have ${exists.points || 0} points, this checkout uses ${points}.`,
+          'CONFLICT',
+        );
+      }
+      const balanceBefore = prevUser.points || 0;
+      const balanceAfter = balanceBefore - points;
+      await PointTransaction.create([{
+        userId: params.userId,
+        type: 'spend' as const,
+        source: 'redemption' as const,
+        amount: points,
+        balanceBefore,
+        balanceAfter,
+        description: `Points redeemed for booking #${params.bookingNumber || String(params.bookingId)}`,
+        relatedBooking: params.bookingId,
+        idempotencyKey: params.reservationKey,
+        metadata: { reservation: true, ...(params.pendingCheckout ? { checkoutPending: true } : {}) },
+      }], { session });
+      result = { reserved: points, newBalance: balanceAfter };
+    });
+    return result;
+  } finally {
+    await session.endSession();
+  }
+};
+
+/**
+ * Return the points of a checkout that will not be paid. Idempotent per
+ * reservation; a missing reservation (nothing was deducted) is a no-op.
+ */
+export const releaseRedemptionPoints = async (
+  reservationKey: string | undefined | null,
+  reason: string = 'Checkout not paid',
+): Promise<number> => {
+  if (!reservationKey) return 0;
+  const session = await mongoose.startSession();
+  try {
+    let released = 0;
+    await session.withTransaction(async () => {
+      released = 0;
+      const reservation = await PointTransaction.findOne({ idempotencyKey: reservationKey, type: 'spend' }).session(session);
+      if (!reservation) return;
+      const alreadyReleased = await PointTransaction.findOne({ idempotencyKey: releaseKeyOf(reservationKey) }).session(session);
+      if (alreadyReleased) return;
+      const prevUser = await User.findOneAndUpdate(
+        { _id: reservation.userId },
+        { $inc: { points: reservation.amount } },
+        { returnDocument: 'before' as const, session },
+      );
+      if (!prevUser) return;
+      const balanceBefore = prevUser.points || 0;
+      await PointTransaction.create([{
+        userId: reservation.userId,
+        type: 'earn' as const,
+        source: 'redemption' as const,
+        amount: reservation.amount,
+        balanceBefore,
+        balanceAfter: balanceBefore + reservation.amount,
+        description: `Points returned: ${reason}`,
+        relatedBooking: reservation.relatedBooking,
+        idempotencyKey: releaseKeyOf(reservationKey),
+        metadata: { releaseOf: reservationKey },
+      }], { session });
+      released = reservation.amount;
+    });
+    if (released > 0) console.log(`Points: returned ${released} reserved points (${reservationKey}): ${reason}`);
+    return released;
+  } catch (error) {
+    if (isDuplicateKey(error)) return 0;
+    throw error;
+  } finally {
+    await session.endSession();
+  }
+};
+
+/** The reservation's checkout stored its key: it is no longer an orphan candidate. */
+export const markRedemptionReservationBound = async (reservationKey: string | undefined | null): Promise<void> => {
+  if (!reservationKey) return;
+  await PointTransaction.updateOne(
+    { idempotencyKey: reservationKey, type: 'spend', 'metadata.checkoutPending': true },
+    { $unset: { 'metadata.checkoutPending': '' } },
+  );
+};
+
+/** Release without failing the caller's flow (logged for a later retry). */
+export const releaseRedemptionPointsSafely = async (
+  reservationKey: string | undefined | null,
+  reason: string,
+): Promise<void> => {
+  try {
+    await releaseRedemptionPoints(reservationKey, reason);
+  } catch (error: any) {
+    console.error(`Points: release of ${reservationKey} failed:`, error?.message || error);
+  }
 };

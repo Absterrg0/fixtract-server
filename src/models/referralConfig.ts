@@ -11,7 +11,8 @@ export interface IReferralConfig extends Document {
   referredProfessionalCommissionReduction: number; // e.g., 50 = 50% off commission
   referredProfessionalBenefitBookings: number; // number of bookings with reduced commission
   referralExpiryDays: number; // days for referred user to complete qualifying action
-  creditExpiryMonths: number; // how long earned credits last
+  /** @deprecated Retired (client remark 4.4): referral points expire per PointsConfig.expiryMonths. Kept so old documents load; never read. */
+  creditExpiryMonths?: number;
   maxReferralsPerUser: number; // annual cap
   minBookingAmountForTrigger: number; // minimum first booking value to qualify
   lastModifiedBy: mongoose.Types.ObjectId;
@@ -33,7 +34,6 @@ export const DEFAULT_REFERRAL_CONFIG = {
   referredProfessionalCommissionReduction: 50,
   referredProfessionalBenefitBookings: 3,
   referralExpiryDays: 90,
-  creditExpiryMonths: 6,
   maxReferralsPerUser: 50,
   minBookingAmountForTrigger: 25,
 };
@@ -89,10 +89,9 @@ const referralConfigSchema = new Schema<IReferralConfig>({
     default: DEFAULT_REFERRAL_CONFIG.referralExpiryDays,
     min: 1
   },
+  // Retired (client remark 4.4): tolerated on old documents, never read.
   creditExpiryMonths: {
-    type: Number,
-    default: DEFAULT_REFERRAL_CONFIG.creditExpiryMonths,
-    min: 1
+    type: Number
   },
   maxReferralsPerUser: {
     type: Number,

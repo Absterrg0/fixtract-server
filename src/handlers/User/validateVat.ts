@@ -368,6 +368,7 @@ export const updateUserVAT = async (req: Request, res: Response, next: NextFunct
       name: user.name,
       email: user.email,
       phone: user.phone,
+      profileImage: user.profileImage || null,
       role: user.role,
       isEmailVerified: user.isEmailVerified || false,
       isPhoneVerified: user.isPhoneVerified || false,

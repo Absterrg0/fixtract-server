@@ -26,6 +26,43 @@ function toValidLoyaltyLevel(level: string): LoyaltyLevel {
   return 'Bronze';
 }
 
+/**
+ * FT3 #14A round 3b: an admin-set level is a starting point, not a freeze.
+ * The level a customer holds is the higher of the admin level and the stored
+ * (spend-progressed) level; spending keeps progressing it from there.
+ */
+export const higherLoyaltyLevel = (...levels: Array<string | null | undefined>): string | undefined => {
+  let best: string | undefined;
+  for (const level of levels) {
+    if (!level || !VALID_LOYALTY_LEVELS.has(level)) continue;
+    if (!best || LOYALTY_RANK[level as LoyaltyLevel] > LOYALTY_RANK[best as LoyaltyLevel]) best = level;
+  }
+  return best;
+};
+
+/** The level whose tier (discount) applies to a customer. */
+export const preferredCustomerLevelName = (
+  user: { manualCustomerLevelOverride?: string | null; loyaltyLevel?: string | null } | null | undefined,
+): string | undefined => higherLoyaltyLevel(user?.manualCustomerLevelOverride, user?.loyaltyLevel);
+
+/**
+ * The active tier whose discount applies to a customer: the higher of the
+ * admin-set and stored levels among the tiers still active. A stored level
+ * whose tier an admin deactivated must not drop the customer below an active
+ * admin-set floor (it used to fall back to the spend tier). Undefined when
+ * neither level is an active tier; callers then use the spend tier.
+ */
+export const preferredActiveCustomerTier = <T extends { name: string }>(
+  user: { manualCustomerLevelOverride?: string | null; loyaltyLevel?: string | null } | null | undefined,
+  activeTiers: T[],
+): T | undefined => {
+  const activeNames = new Set((activeTiers || []).map((tier) => tier.name));
+  const level = higherLoyaltyLevel(
+    ...[user?.manualCustomerLevelOverride, user?.loyaltyLevel].filter((name) => name && activeNames.has(name)),
+  );
+  return level ? activeTiers.find((tier) => tier.name === level) : undefined;
+};
+
 export interface LoyaltyCalculation {
   level: string;
   tierInfo: ILoyaltyTier;
@@ -93,8 +130,19 @@ export const nextTierAfterLevel = (
 ): { nextTier?: ILoyaltyTier; amountNeeded?: number; progress?: number } | null => {
   const ordered = sortTiers((tiers || []).filter((tier) => tier.isActive !== false));
   const index = ordered.findIndex((tier) => tier.name === level);
-  if (index < 0) return null;
-  const nextTier = ordered[index + 1];
+  let nextTier: ILoyaltyTier | undefined;
+  if (index >= 0) {
+    nextTier = ordered[index + 1];
+  } else if (level && VALID_LOYALTY_LEVELS.has(level)) {
+    // The held level is no longer an active tier (e.g. an admin deactivated
+    // Gold): progress towards the first active tier above it, never towards a
+    // lower spend tier.
+    const heldRank = LOYALTY_RANK[level as LoyaltyLevel];
+    nextTier = ordered.find((tier) =>
+      VALID_LOYALTY_LEVELS.has(tier.name) && LOYALTY_RANK[tier.name as LoyaltyLevel] > heldRank);
+  } else {
+    return null;
+  }
   if (!nextTier) return {};
   const spent = Math.max(0, Number(totalSpent) || 0);
   return {
@@ -107,24 +155,27 @@ export const nextTierAfterLevel = (
 /**
  * Brings a stale stored level up to the tier the customer's spend already
  * qualifies for (e.g. a tier added to the config after their last booking,
- * which is when levels are normally recomputed). Upgrades only, never on a
- * manual override, atomic on the stored level so concurrent reads notify the
+ * which is when levels are normally recomputed). Upgrades only (an admin-set
+ * level is the floor), atomic on the stored level so concurrent reads notify the
  * tier-up once. Returns the level now stored.
  */
 export const reconcileLoyaltyLevelUpgrade = async (
   user: Pick<IUser, '_id' | 'loyaltyLevel' | 'manualCustomerLevelOverride' | 'role'>,
   qualifiedLevel: string,
 ): Promise<string | undefined> => {
-  const storedLevel = user.loyaltyLevel || 'Bronze';
-  if (user.role !== 'customer' || user.manualCustomerLevelOverride) return user.loyaltyLevel;
+  // FT3 #14A round 3b: an admin-set level is the floor, not a freeze, so a
+  // customer whose spend qualifies for a higher tier is upgraded as usual.
+  const storedLevel = higherLoyaltyLevel(user.loyaltyLevel, user.manualCustomerLevelOverride) || 'Bronze';
+  if (user.role !== 'customer') return user.loyaltyLevel;
   if (!VALID_LOYALTY_LEVELS.has(qualifiedLevel) || !isLoyaltyUpgrade(storedLevel, qualifiedLevel)) return user.loyaltyLevel;
   const updated = await User.findOneAndUpdate(
     {
       _id: user._id,
       ...(user.loyaltyLevel ? { loyaltyLevel: user.loyaltyLevel } : { loyaltyLevel: { $in: [null, 'Bronze'] } }),
-      manualCustomerLevelOverride: { $in: [null, ''] },
     },
-    { $set: { loyaltyLevel: qualifiedLevel, lastLoyaltyUpdate: new Date() } },
+    // Bump __v so a concurrent updateUserLoyalty (which writes on __v) retries
+    // from this level instead of announcing the same tier-up again.
+    { $set: { loyaltyLevel: qualifiedLevel, lastLoyaltyUpdate: new Date() }, $inc: { __v: 1 } },
     { new: true },
   );
   if (!updated) {
@@ -210,55 +261,17 @@ export const updateUserLoyalty = async (
       }
 
       const oldLevel = user.loyaltyLevel || 'Bronze';
-      if (user.manualCustomerLevelOverride) {
-        const overrideLevel = toValidLoyaltyLevel(user.manualCustomerLevelOverride);
-        const result = await User.findOneAndUpdate(
-          { _id: userId, __v: user.__v },
-          {
-            $inc: { totalSpent: validAmount, totalBookings: 1, __v: 1 },
-            $set: {
-              loyaltyLevel: overrideLevel,
-              lastLoyaltyUpdate: new Date()
-            }
-          },
-          { new: true }
-        );
-
-        if (!result) {
-          if (attempt < maxRetries - 1) {
-            continue;
-          }
-          console.error(`Loyalty: Override update failed after ${maxRetries} retries for user ${userId}`);
-          return { user: null, leveledUp: false, oldLevel: 'Unknown', newLevel: 'Unknown' };
-        }
-
-        const overrideLeveledUp = isLoyaltyUpgrade(oldLevel, overrideLevel);
-        if (overrideLeveledUp) {
-          try {
-            notifyAsync({
-              userId: String(result._id),
-              eventKey: 'customer.loyalty_tier_up',
-              entityType: 'user',
-              entityId: String(result._id),
-              context: { levelName: overrideLevel },
-            });
-          } catch (notifyErr) {
-            console.error('Failed to notify loyalty tier-up:', notifyErr);
-          }
-        }
-
-        return {
-          user: result,
-          leveledUp: overrideLeveledUp,
-          oldLevel,
-          newLevel: overrideLevel
-        };
-      }
       const newTotalSpent = (user.totalSpent || 0) + validAmount;
       const newTotalBookings = (user.totalBookings || 0) + 1;
 
       const newStatus = await calculateLoyaltyStatus(newTotalSpent);
-      const newLevel = toValidLoyaltyLevel(newStatus.level);
+      // FT3 #14A round 3b: an admin-set level (and a level already held) is
+      // the floor; spending progresses it, never lowers it. It used to stay
+      // frozen at the admin level whatever the customer spent.
+      const newLevel = toValidLoyaltyLevel(
+        higherLoyaltyLevel(newStatus.level, user.manualCustomerLevelOverride, user.manualCustomerLevelOverride ? oldLevel : undefined)
+          || newStatus.level,
+      );
       const leveledUp = isLoyaltyUpgrade(oldLevel, newLevel);
 
       const result = await User.findOneAndUpdate(

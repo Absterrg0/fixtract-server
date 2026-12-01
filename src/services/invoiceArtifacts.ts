@@ -14,6 +14,9 @@ import {
 } from "../utils/vatManagement";
 import { mapUnitToUneceCode, resolveInvoiceServiceUnit, tryNormalizeInvoiceUnit } from "../utils/invoiceUnits";
 import { getExtraCostQuantity, reconcileUnitPrice } from "../utils/invoiceLineQuantity";
+import { recordedBookingCommissionPercent, resolveInvoiceCommissionPercent } from "../utils/invoiceCommission";
+import { getCheckoutCommissionPercent } from "../utils/checkoutCommission";
+import { supplierVatDecisionParams } from "../utils/supplierPayoutVat";
 import { commissionedExtraCostAmount, customerUnitPrice } from "../utils/customerPricing";
 import { getInvoicePayment } from "../utils/invoiceSettlement";
 import {
@@ -22,8 +25,10 @@ import {
   effectiveVatRateForCredit,
   getCustomerExtraCostNet,
   resolveExtraCostScale,
+  resolveCustomerExtraCostScale,
+  apportionCents,
   scaledSupplierRepeatBuyerDiscount,
-  supplierRepeatBuyerDiscount,
+  resolveSupplierRepeatBuyerDiscount,
   type InvoiceAccountingLine,
 } from "../utils/invoiceAccounting";
 import {
@@ -476,7 +481,9 @@ const getExtraCostLinesForUbl = (
     : rawTotal;
   // A dispute-resolved total (and a partial refund on the supplier side)
   // scales the rendered lines away from the originally booked amounts.
-  const resolvedScale = resolveExtraCostScale(booking.extraCosts, booking.extraCostTotal);
+  const resolvedScale = customerSide
+    ? resolveCustomerExtraCostScale(booking.payment, booking.extraCosts, booking.extraCostTotal)
+    : resolveExtraCostScale(booking.extraCosts, booking.extraCostTotal);
   const refundScale = customerSide
     ? 1
     : normalizeInvoiceBasis(
@@ -501,9 +508,15 @@ const getExtraCostLinesForUbl = (
       booking.checkoutSnapshot?.pricingType,
     pricingOptions: (booking as any).__serviceConfigPricingOptions,
   });
+  // Proportional lines split in whole cents add up to the target (13A round 3b).
+  const proportional = rawTotal > 0
+    ? apportionCents(adjustedTarget, (booking.extraCosts || []).map((cost: any) => moneyNumber(cost.amount)))
+    : [];
   const pricedLines: Array<UblLine | undefined> = (booking.extraCosts || [])
     .map((cost: any, index: number): UblLine | undefined => {
-    const price = chargedPerLine ? perLine[index] : Math.round(moneyNumber(cost.amount) * scale * 100) / 100;
+    const price = chargedPerLine
+      ? perLine[index]
+      : rawTotal > 0 ? proportional[index] : Math.round(moneyNumber(cost.amount) * scale * 100) / 100;
     const lineVatRate = reverseCharge ? 0 : vatRate;
     const units = getExtraCostQuantity(cost);
     const hasUnits = units != null;
@@ -547,7 +560,7 @@ const withConsistentUnitPrices = <T extends { lines: UblLine[] }>(pricing: T): T
   lines: pricing.lines.map((line) => ({ ...line, unitPrice: reconcileUnitPrice(line.price, line.quantity, line.unitPrice) })),
 });
 
-const getPricingLinesForUbl = (
+export const getPricingLinesForUbl = (
   booking: any,
   options: { selfBilling: boolean; platform: UblPlatformParty }
 ): { lines: UblLine[]; totals: ReturnType<typeof calculateInvoiceSideTotals> } =>
@@ -559,9 +572,7 @@ const getRawPricingLinesForUbl = (
 ): { lines: UblLine[]; totals: ReturnType<typeof calculateInvoiceSideTotals> } => {
   const currentQuote = getCurrentQuote(booking);
   const manualLines = Array.isArray(booking.__manualInvoiceLines) ? booking.__manualInvoiceLines : undefined;
-  const commissionPercent = Number.isFinite(Number(booking.__commissionPercent))
-    ? Number(booking.__commissionPercent)
-    : 0;
+  const commissionPercent = resolveInvoiceCommissionPercent(booking);
   // Same basis as the PDF builder: milestone scope, recovered full discount,
   // and any partial-refund reduction. Keeps both documents in lockstep.
   const basis = normalizeInvoiceBasis(booking, commissionPercent);
@@ -724,7 +735,16 @@ const getRawPricingLinesForUbl = (
     // repeat-buyer share; the loyalty discount is not in it, so a discounted
     // ratio scaled the options down (F1-1: 141.67 instead of 150).
     const fullSupplierNet = basis.supplierServiceNet != null
-      ? supplierNet + supplierRepeatBuyerDiscount(basis.discount?.repeatBuyerAmount, commissionPercent)
+      ? supplierNet + resolveSupplierRepeatBuyerDiscount({
+          repeatBuyerAmount: basis.discount?.repeatBuyerAmount,
+          fullSupplierNet: calculateSupplierInvoiceNet({
+            quoteAmount: booking.quote?.amount,
+            checkoutSnapshot: booking.checkoutSnapshot,
+            selectedExtraOptions: booking.selectedExtraOptions,
+            quoteIncludesSelectedOptions: quoteAmountIncludesSelectedExtras(booking),
+          }),
+          recordedSupplierNet: basis.milestoneActive ? null : basis.supplierServiceNet,
+        })
       : supplierNet;
     const scale = fullSupplierNet > 0 ? fullCustomerNet / fullSupplierNet : 1;
     baseLinesAtFullPrice = true;
@@ -773,11 +793,16 @@ const getRawPricingLinesForUbl = (
     }
     // Same supplier share of the repeat-buyer discount as the PDF and the
     // payout: shown once, as its own allowance after the full-price line.
-    const supplierRepeatDiscount = supplierRepeatBuyerDiscount(
-      basis.discount?.repeatBuyerAmount,
-      // Same commission source as the PDF builder (generateBookingInvoice).
-      Number(currentQuote?.customerTotals?.commissionPercent ?? booking.__commissionPercent) || 0,
-    );
+    const supplierRepeatDiscount = resolveSupplierRepeatBuyerDiscount({
+      repeatBuyerAmount: basis.discount?.repeatBuyerAmount,
+      fullSupplierNet: calculateSupplierInvoiceNet({
+        quoteAmount: currentQuote?.totalAmount ?? booking.quote?.amount,
+        checkoutSnapshot: booking.checkoutSnapshot,
+        selectedExtraOptions: booking.selectedExtraOptions,
+        quoteIncludesSelectedOptions: quoteAmountIncludesSelectedExtras(booking),
+      }),
+      recordedSupplierNet: basis.milestoneActive ? null : basis.supplierServiceNet,
+    });
     const supplierNet = basis.supplierServiceNet ?? calculateSupplierInvoiceNet({
       quoteAmount: currentQuote?.totalAmount ?? booking.quote?.amount,
       checkoutSnapshot: booking.checkoutSnapshot,
@@ -872,7 +897,7 @@ const getRawPricingLinesForUbl = (
   const reconciledLines = lines.map(line => ({ ...line, vatAmount: reverseCharge ? 0 : Math.round(line.amount * (line.vatRate ?? vatRate)) / 100 }));
   if (booking.payment?.totalWithVat != null || basis.milestoneActive) {
     const rawExtra = (booking.extraCosts || []).reduce((sum: number, cost: any) => sum + moneyNumber(cost.amount), 0);
-    const resolved = resolveExtraCostScale(booking.extraCosts, booking.extraCostTotal);
+    const resolved = resolveCustomerExtraCostScale(booking.payment, booking.extraCosts, booking.extraCostTotal);
     const extraNet = roundCreditMoney(getCustomerExtraCostNet(booking.payment, rawExtra) * resolved);
     const extraGross = booking.payment?.extraCostAmount != null
       ? roundCreditMoney(Number(booking.payment.extraCostAmount) * resolved)
@@ -923,7 +948,7 @@ const withCustomerDiscountLines = (
     { label: `Discount code${discount.codeLabel ? ` (${discount.codeLabel})` : ""}`, amount: moneyNumber(discount.codeDiscountAmount) },
   ].filter((entry) => entry.amount > 0);
   const extraCostDiscount = Math.round(Math.max(0, moneyNumber(booking.payment?.extraCostCustomerDiscount))
-    * resolveExtraCostScale(booking.extraCosts, booking.extraCostTotal) * 100) / 100;
+    * resolveCustomerExtraCostScale(booking.payment, booking.extraCosts, booking.extraCostTotal) * 100) / 100;
   if (serviceDiscounts.length === 0 && extraCostDiscount === 0) return undefined;
   const lineRateOf = (line: UblLine): number =>
     reverseCharge ? 0 : moneyNumber(line.vatRate ?? vatRate);
@@ -1006,7 +1031,7 @@ const apportionByShare = (total: number, weights: number[]): number[] => {
   return floors.map((cents) => cents / 100);
 };
 
-const getPeppolLineItems = (pricing: { lines: UblLine[] }) => pricing.lines.map((line) => ({
+export const getPeppolLineItems = (pricing: { lines: UblLine[] }) => pricing.lines.map((line) => ({
   description: line.description,
   price: line.price,
   vatRate: line.vatRate,
@@ -1365,8 +1390,17 @@ const loadBookingForInvoice = async (bookingId: string) => {
   await hydrateServiceConfigPricingOptions(booking);
   await hydrateSupplierVatDecision(booking);
   if (booking) {
-    const quote = getCurrentQuote(booking);
-    (booking as any).__commissionPercent = Number(quote?.customerTotals?.commissionPercent) || 0;
+    // FT3-25a: a direct checkout has no quote customer totals; use the
+    // percent its checkout recorded, else the platform's checkout percent.
+    let platformCommission: number | undefined;
+    if (recordedBookingCommissionPercent(booking) == null) {
+      try {
+        platformCommission = await getCheckoutCommissionPercent();
+      } catch {
+        platformCommission = undefined;
+      }
+    }
+    (booking as any).__commissionPercent = resolveInvoiceCommissionPercent(booking, platformCommission);
     if (booking.milestonePayments?.length || booking.payment?.status === "partially_refunded") {
       (booking as any).__settledPayments = await Payment.find({
         booking: booking._id, status: { $in: ["completed", "partially_refunded", "refunded"] },
@@ -1386,36 +1420,9 @@ const hydrateSupplierVatDecision = async (booking: any) => {
   if (!booking || booking.__supplierVatDecision) return booking;
   try {
     const settings = await PlatformSettings.getCurrentConfig();
-    const professionalAnswers = (booking.project?.vatProfessionalAnswers || []).reduce(
-      (acc: Record<string, unknown>, answer: { fieldName?: string; value?: unknown }) => {
-        if (answer?.fieldName) acc[String(answer.fieldName)] = answer.value;
-        return acc;
-      },
-      {},
-    );
-    const customerAnswers = (booking.vatDecision?.answers || []).reduce(
-      (acc: Record<string, unknown>, answer: { fieldName?: string; value?: unknown }) => {
-        if (answer?.fieldName) acc[String(answer.fieldName)] = answer.value;
-        return acc;
-      },
-      {},
-    );
-    booking.__supplierVatDecision = await resolveSupplierInvoiceVatDecision({
-      serviceConfigurationId: booking.project?.serviceConfigurationId || booking.serviceConfigurationId,
-      category: booking.project?.category,
-      service: booking.project?.service,
-      areaOfWork: booking.project?.areaOfWork,
-      supplierCountry: booking.professional?.businessInfo?.country || booking.professional?.location?.country,
-      buyerCountry: settings.companyAddress?.country,
-      supplierVatNumber: booking.professional?.businessInfo?.vatNumber || booking.professional?.vatNumber,
-      buyerVatNumber: settings.companyVatNumber,
-      buyerVatVerified: true,
-      bookingCountry: booking.vatDecision?.country || booking.location?.country,
-      propertyNature: booking.vatDecision?.propertyNature,
-      exemptFromBelgianReverseCharge: booking.vatDecision?.exemptFromBelgianReverseCharge,
-      answers: customerAnswers,
-      professionalAnswers,
-    });
+    // Same inputs as the payout's supplier VAT (supplierPayoutVat), so the
+    // self-bill and the transfer always use one rate.
+    booking.__supplierVatDecision = await resolveSupplierInvoiceVatDecision(supplierVatDecisionParams(booking, settings));
   } catch {
     // best-effort; getSupplierVatContext falls back to the standard-rate path
   }

@@ -26,6 +26,11 @@ vi.mock('../../../handlers/Stripe/payment', () => ({ captureAndTransferPayment: 
 vi.mock('../../../services/invoiceArtifacts', () => ({ ensureBookingInvoiceArtifacts: vi.fn() }));
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
 vi.mock('../../../utils/notifications/notify', () => ({ notify: vi.fn(), notifyAsync: vi.fn() }));
+// No supplier VAT (the lookup used to fail here and silently return 0).
+vi.mock('../../../utils/supplierPayoutVat', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../utils/supplierPayoutVat')>()),
+  resolveSupplierPayoutVatRate: async () => ({ rate: 0, reverseCharge: false }),
+}));
 
 import {
   createExtraCostPaymentIntent,

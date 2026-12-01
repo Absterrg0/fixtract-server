@@ -29,7 +29,7 @@ import {
   markMilestonesCompleted,
 } from '../../utils/bookingHelpers';
 import { auditLog } from '../../utils/auditLogger';
-import { hasOutstandingResolvedExtraCost, prepareExtraCostPaymentIntent } from '../Booking/completion';
+import { hasOutstandingResolvedExtraCost, prepareExtraCostPaymentIntent, resolveExtraCostSupplierVat } from '../Booking/completion';
 import { getProfessionalDisplayName } from '../../utils/displayName';
 import { presignS3Url } from '../../utils/s3Upload';
 import { buildProjectScheduleWindow, getBookingScheduleOptions } from '../../utils/scheduleEngine';
@@ -185,7 +185,14 @@ const transferResolvedExtraCostIfNeeded = async (resolvedBooking: any, finalExtr
       }
     }
 
-    const requestedAmount = convertToStripeAmount(finalExtraCostAmount, transferCurrency);
+    // 13B round 3b: the professional receives the extra cost with their VAT.
+    const supplierExtraVat = await resolveExtraCostSupplierVat(resolvedBooking, finalExtraCostAmount, Number.POSITIVE_INFINITY)
+      .catch((error: any) => {
+        // Unchanged for this legacy transfer: it has no retry, so pay the extra cost without VAT rather than not at all.
+        console.error(`[DISPUTE] Supplier VAT could not be resolved for booking ${resolvedBooking._id}:`, error?.message || error);
+        return 0;
+      });
+    const requestedAmount = convertToStripeAmount(finalExtraCostAmount + supplierExtraVat, transferCurrency);
     const transferAmount = Math.min(requestedAmount, availableAmount);
     if (transferAmount <= 0) {
       console.warn(`[DISPUTE] Extra-cost transfer amount for booking ${resolvedBooking._id} resolved to 0; skipping transfer.`);
@@ -673,7 +680,9 @@ export const resolveDispute = async (req: Request, res: Response) => {
 
     if (rescheduleScheduleFields) {
       const replanned = { ...booking.toObject(), ...rescheduleScheduleFields };
-      await applyReschedulePlanReset(replanned, adminUser._id, rescheduleScheduleFields.resourcePlan, booking.resourcePlan);
+      await applyReschedulePlanReset(replanned, adminUser._id, rescheduleScheduleFields.resourcePlan, booking.resourcePlan, {
+        engineScheduled: true,
+      });
       for (const field of ['resourcePlan', 'scheduledExecutionEndDate', 'scheduledBufferStartDate',
         'scheduledBufferEndDate', 'scheduledBufferUnit']) {
         rescheduleScheduleFields[field] = (replanned as any)[field];
@@ -692,6 +701,7 @@ export const resolveDispute = async (req: Request, res: Response) => {
           resourcePlan: rescheduleScheduleFields.resourcePlan || [],
           scheduledStartDate: rescheduleScheduleFields.scheduledStartDate,
           scheduledExecutionEndDate: rescheduleScheduleFields.scheduledExecutionEndDate,
+          scheduledBufferStartDate: rescheduleScheduleFields.scheduledBufferStartDate,
           scheduledBufferEndDate: rescheduleScheduleFields.scheduledBufferEndDate,
         }
       : null;

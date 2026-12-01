@@ -18,7 +18,7 @@ import { computeGrossBookingAmount } from '../../utils/payment';
 import { processReferralCompletion } from '../../utils/referralSystem';
 import { updateProfessionalLevel } from '../../utils/professionalLevelSystem';
 import { updateUserLoyalty } from '../../utils/loyaltySystem';
-import { addPoints } from '../../utils/pointsSystem';
+import { addPoints, releaseRedemptionPointsSafely } from '../../utils/pointsSystem';
 import PointsConfig from '../../models/pointsConfig';
 import PointTransaction from '../../models/pointTransaction';
 import {
@@ -213,7 +213,14 @@ const snapshotCurrentSchedule = (booking: any) => ({
 });
 
 const applyScheduleFields = (booking: any, schedule: Record<string, any>) => {
-  if (Array.isArray(schedule.resourcePlan)) booking.resourcePlan = schedule.resourcePlan;
+  if (Array.isArray(schedule.resourcePlan)) {
+    booking.resourcePlan = schedule.resourcePlan;
+  } else if (schedule.scheduledExecutionEndDate) {
+    // Engine-planned schedule without a per-day plan (a constant team owns
+    // the whole window): the previous plan belongs to the old dates and must
+    // not survive the new schedule (client bug list #22b).
+    booking.resourcePlan = [];
+  }
   booking.scheduledStartDate = schedule.scheduledStartDate;
   booking.scheduledExecutionEndDate = schedule.scheduledExecutionEndDate;
   booking.scheduledBufferStartDate = schedule.scheduledBufferStartDate;
@@ -1317,6 +1324,7 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
       resourcePlan: booking.resourcePlan || [],
       scheduledStartDate: scheduleUpdate.data.scheduledStartDate,
       scheduledExecutionEndDate: scheduleUpdate.data.scheduledExecutionEndDate,
+      scheduledBufferStartDate: scheduleUpdate.data.scheduledBufferStartDate,
       scheduledBufferEndDate: scheduleUpdate.data.scheduledBufferEndDate,
     };
     const proposedConflicts = await findBookingCalendarConflictsForSchedule({
@@ -1339,6 +1347,7 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
     }
 
     const oldIntentId = booking.payment?.stripePaymentIntentId;
+    const oldPointsReservationKey = (booking.payment as any)?.discount?.pointsReservationKey as string | undefined;
     const oldReservationToken = oldIntentId
       ? booking.payment?.discount?.referralReservationToken
       : await getReferralReservationToken(String(booking._id));
@@ -1368,6 +1377,9 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
       return booking;
     });
 
+    // Points first: it never rejects, and the save above already cleared the
+    // stored key, so a referral-release failure must not strand the points.
+    await releaseRedemptionPointsSafely(oldPointsReservationKey, 'checkout cancelled by a schedule change');
     await releaseReferralReservation(String(booking._id), oldReservationToken);
 
     try {
@@ -1685,6 +1697,7 @@ export const respondToBookingReschedule = async (req: Request, res: Response) =>
             resourcePlan: booking.rescheduleRequest.proposedSchedule?.resourcePlan || [],
             scheduledStartDate: proposedStart as Date,
             scheduledExecutionEndDate: booking.rescheduleRequest.proposedSchedule?.scheduledExecutionEndDate,
+            scheduledBufferStartDate: booking.rescheduleRequest.proposedSchedule?.scheduledBufferStartDate,
             scheduledBufferEndDate: booking.rescheduleRequest.proposedSchedule?.scheduledBufferEndDate,
           },
         });
@@ -1712,7 +1725,9 @@ export const respondToBookingReschedule = async (req: Request, res: Response) =>
       applyScheduleFields(booking, proposedSchedule || {});
       // Client bug list #9b: the new start date overrules earlier manual
       // planning (day-mode only; hour-mode planning stays untouched).
-      await applyReschedulePlanReset(booking, (req as any).user._id, proposedSchedule.resourcePlan, previousResourcePlan);
+      await applyReschedulePlanReset(booking, (req as any).user._id, proposedSchedule.resourcePlan, previousResourcePlan, {
+        engineScheduled: Boolean(proposedSchedule.scheduledExecutionEndDate),
+      });
       const calendarCandidate = {
         _id: booking._id,
         professional: (booking.professional as any)?._id || booking.professional,
@@ -1720,6 +1735,7 @@ export const respondToBookingReschedule = async (req: Request, res: Response) =>
         resourcePlan: booking.resourcePlan || [],
         scheduledStartDate: proposedSchedule.scheduledStartDate,
         scheduledExecutionEndDate: booking.scheduledExecutionEndDate,
+        scheduledBufferStartDate: booking.scheduledBufferStartDate,
         scheduledBufferEndDate: booking.scheduledBufferEndDate,
       };
       booking.status = 'booked';
@@ -1983,6 +1999,7 @@ export const extendBookingExecution = async (req: Request, res: Response) => {
       resourcePlan: booking.resourcePlan || [],
       scheduledStartDate: booking.scheduledStartDate,
       scheduledExecutionEndDate: nextExecutionEndDate,
+      scheduledBufferStartDate: nextBufferStart,
       scheduledBufferEndDate: nextBufferEnd,
     };
     const intervalEnd = nextBufferEnd || nextExecutionEndDate;

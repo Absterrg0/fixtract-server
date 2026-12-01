@@ -6,6 +6,7 @@ import {
   getUserLoyaltyBenefits,
   nextTierAfterLevel,
   reconcileLoyaltyLevelUpgrade,
+  higherLoyaltyLevel,
 } from "../../utils/loyaltySystem";
 import { getPointsBalance, getPointHistory } from "../../utils/pointsSystem";
 import { calculateProfessionalLevel } from "../../utils/professionalLevelSystem";
@@ -36,16 +37,15 @@ export const getLoyaltyStatus = async (req: Request, res: Response, next: NextFu
     const hasManualOverride = !!user.manualCustomerLevelOverride;
     // FT3 #14a: a stored level below what the spend already qualifies for
     // (e.g. Platinum added after the last booking) is upgraded now, so the
-    // level shown, the discount applied and the progression agree.
+    // level shown, the discount applied and the progression agree. FT3 #14A
+    // round 3b: also after an admin set the level (a floor, not a freeze).
     let storedLevel: string | undefined = user.loyaltyLevel;
-    if (!hasManualOverride) {
-      try {
-        storedLevel = await reconcileLoyaltyLevelUpgrade(user, loyaltyStatus.level);
-      } catch (reconcileError) {
-        console.warn('Loyalty: level reconcile failed:', reconcileError);
-      }
+    try {
+      storedLevel = await reconcileLoyaltyLevelUpgrade(user, loyaltyStatus.level);
+    } catch (reconcileError) {
+      console.warn('Loyalty: level reconcile failed:', reconcileError);
     }
-    const effectiveLevel = user.manualCustomerLevelOverride || storedLevel || loyaltyStatus.level;
+    const effectiveLevel = higherLoyaltyLevel(user.manualCustomerLevelOverride, storedLevel) || loyaltyStatus.level;
     const benefits = await getUserLoyaltyBenefits((user._id as mongoose.Types.ObjectId).toString());
     const pointsBalance = await getPointsBalance(userId);
 
@@ -62,19 +62,29 @@ export const getLoyaltyStatus = async (req: Request, res: Response, next: NextFu
     } catch (lookupError) {
       console.warn('Loyalty: tier lookup failed:', lookupError);
     }
-    const nextLevel = progression ? progression.nextTier?.name ?? null : loyaltyStatus.nextTier?.name ?? null;
+    // The spend tier's progression only describes the held level when they
+    // are the same tier; otherwise it would point at a level below the one held.
+    const spendProgressionApplies = effectiveLevel === loyaltyStatus.level;
+    const nextLevel = progression
+      ? progression.nextTier?.name ?? null
+      : spendProgressionApplies ? loyaltyStatus.nextTier?.name ?? null : null;
 
     return res.status(200).json({
       success: true,
       data: {
         loyaltyStatus: {
           level: effectiveLevel,
-          // 'manual': an admin set this level, so there is no spend-based
-          // progression to show (distinct from reaching the top tier).
-          levelSource: hasManualOverride ? 'manual' : 'spend',
-          nextLevel: hasManualOverride ? null : nextLevel,
-          amountToNextTier: hasManualOverride ? null : (progression ? progression.amountNeeded ?? null : loyaltyStatus.amountToNextTier),
-          progress: hasManualOverride ? null : (progression ? progression.progress ?? null : loyaltyStatus.progress)
+          // 'manual': the level held is the one an admin set. It still
+          // progresses with spending (FT3 #14A round 3b), so the progression
+          // is shown for both sources.
+          levelSource: hasManualOverride && effectiveLevel === user.manualCustomerLevelOverride ? 'manual' : 'spend',
+          nextLevel,
+          amountToNextTier: progression
+            ? progression.amountNeeded ?? null
+            : spendProgressionApplies ? loyaltyStatus.amountToNextTier : null,
+          progress: progression
+            ? progression.progress ?? null
+            : spendProgressionApplies ? loyaltyStatus.progress : null
         },
         points: pointsBalance,
         userStats: {

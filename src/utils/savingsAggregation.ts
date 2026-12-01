@@ -17,10 +17,11 @@
  *
  * Settled payments:
  * - Milestone bookings: each milestone marked `paid` is one settled payment.
- * - Other bookings: the booking payment once `payment.status === 'completed'`.
+ * - Other bookings: the booking payment once its intent succeeded
+ *   (`authorized`, captured at checkout) or `completed`.
  *
  * Hard rules:
- * - Pending, authorized (non-milestone), failed payments are excluded.
+ * - Pending and failed payments are excluded.
  * - Bookings whose current payment is `partially_refunded` or `disputed`, or
  *   whose booking is under an unresolved dispute, are excluded from totals
  *   AND surfaced as uncertain: no per-payment refund allocation exists.
@@ -63,7 +64,9 @@ export interface SavingsBookingInput {
     currency?: unknown;
     stripePaymentIntentId?: unknown;
     milestoneIndex?: unknown;
-    discount?: RecordedDiscountSnapshot | null;
+    discount?: (RecordedDiscountSnapshot & { pointsRedeemed?: unknown; pointsReservationKey?: unknown }) | null;
+    /** Intent whose redeemed points the payment-succeeded webhook deducted. */
+    pointsAppliedIntentId?: unknown;
   };
   milestonePayments?: unknown;
   /** Per-payment snapshots recorded when each PaymentIntent succeeded. */
@@ -112,7 +115,6 @@ export interface RecordedSavingsSummary {
   unrecordedPaymentCount: number;
 }
 
-const SETTLED_PAYMENT_STATUS = 'completed';
 const EXCLUDED_UNCERTAIN_STATUSES = new Set(['partially_refunded', 'disputed']);
 const REFUNDED_PAYMENT_STATUS = 'refunded';
 /** Statuses under which the current payment's own intent has succeeded. */
@@ -182,6 +184,8 @@ const ledgerEntries = (ledger: unknown): SavingsLedgerEntryInput[] => {
 interface SettledPayment {
   currency: string;
   snapshot: RecordedDiscountSnapshot | null;
+  /** The points part is not redeemed yet (legacy checkout, webhook pending). */
+  pointsUnconfirmed?: boolean;
 }
 
 /**
@@ -230,12 +234,24 @@ const settledPaymentsOf = (booking: SavingsBookingInput): SettledPayment[] => {
       resolved.get(index) ?? { currency: fallbackCurrency, snapshot: null });
   }
 
-  if (status !== SETTLED_PAYMENT_STATUS) return [];
+  // FT3 #12 round 3b: a checkout is paid (captured immediately) once its
+  // intent succeeded ('authorized'); waiting for the payout at completion
+  // ('completed') kept redeemed points out of the totals for the whole
+  // execution period.
+  if (typeof status !== 'string' || !SUCCEEDED_PAYMENT_STATUSES.has(status)) return [];
+  // A checkout created before points reservations only loses its points when
+  // the payment-succeeded webhook deducts them; a confirmation that arrived
+  // first already reads 'authorized'. Until the webhook did, those points are
+  // not redeemed yet. (Reserved points left the wallet at checkout.)
+  const pointsUnconfirmed = status === 'authorized'
+    && Number(payment?.discount?.pointsRedeemed) > 0
+    && !payment?.discount?.pointsReservationKey
+    && toIntentId(payment?.pointsAppliedIntentId) !== currentIntent;
   const entry = currentIntent
     ? entries.find((candidate) => toIntentId(candidate.paymentIntentId) === currentIntent)
     : undefined;
-  if (entry) return [fromEntry(entry)];
-  if (legacyAvailable) return [fromLegacy()];
+  if (entry) return [{ ...fromEntry(entry), pointsUnconfirmed }];
+  if (legacyAvailable) return [{ ...fromLegacy(), pointsUnconfirmed }];
   return [{ currency: fallbackCurrency, snapshot: null }];
 };
 
@@ -346,7 +362,15 @@ export function aggregateRecordedSavings(
         }
         continue;
       }
-      addSnapshot(group, settledPayment.snapshot);
+      if (settledPayment.pointsUnconfirmed) {
+        // Keep the other savings; the points part waits for its redemption.
+        addSnapshot(group, { ...settledPayment.snapshot, pointsDiscountAmount: 0 });
+        excludedUncertainCount += 1;
+        group.excludedUncertain += 1;
+        group.coverage = 'partial';
+      } else {
+        addSnapshot(group, settledPayment.snapshot);
+      }
       group.recordedPaymentCount += 1;
       touched.add(group);
     }

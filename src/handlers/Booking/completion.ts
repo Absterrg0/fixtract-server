@@ -24,6 +24,8 @@ import { processReferralCompletion } from '../../utils/referralSystem';
 import { updateProfessionalLevel } from '../../utils/professionalLevelSystem';
 import { updateUserLoyalty } from '../../utils/loyaltySystem';
 import Payment from '../../models/payment';
+import { paymentRowFilter } from '../../utils/paymentRowFilter';
+import { resolveSupplierPayoutVatRate, supplierVatOn } from '../../utils/supplierPayoutVat';
 import {
   awardBookingCompletionPoints,
   ensureWarrantyCoverageSnapshot,
@@ -411,6 +413,26 @@ export class ExtraCostPaymentError extends Error {
 }
 
 /**
+ * Supplier VAT on an extra-cost payout. When the booking payout (with its
+ * VAT) was already transferred, the extra cost takes the remainder of one VAT
+ * rounding over the whole self-bill, so the transfers add up to its total.
+ * Capped at the platform fee: the destination charge cannot pay out more.
+ */
+export const resolveExtraCostSupplierVat = async (booking: any, extraCostTotal: number, platformFeeAmount: number): Promise<number> => {
+  if (!(extraCostTotal > 0)) return 0;
+  // A lookup failure propagates: 0 is only a resolved zero-rate or
+  // reverse-charge decision, never a stand-in for "unknown".
+  const supplierVat = await resolveSupplierPayoutVatRate(booking._id);
+  if (supplierVat.reverseCharge || !(supplierVat.rate > 0)) return 0;
+  const transferredGross = Number(booking.payment?.payoutTransferredGross);
+  const transferredVat = Number(booking.payment?.payoutTransferredVat);
+  const vat = Number.isFinite(transferredGross) && Number.isFinite(transferredVat) && transferredGross > 0
+    ? roundToTwo(supplierVatOn(roundToTwo(transferredGross - transferredVat + extraCostTotal), supplierVat) - transferredVat)
+    : supplierVatOn(extraCostTotal, supplierVat);
+  return Math.max(0, Math.min(vat, roundToTwo(Math.max(0, platformFeeAmount))));
+};
+
+/**
  * Creates (or reuses) the extra-cost PaymentIntent for a booking and persists
  * the customer charge (net, VAT, loyalty discount) on the booking and payment
  * rows. Expects `customer`, `professional` and `project` populated.
@@ -423,15 +445,13 @@ export const prepareExtraCostPaymentIntent = async (booking: any) => {
   // was created; a stale unpaid intent is cancelled and replaced.
   const storedNet = booking.payment?.extraCostNetAmount;
   const intentMatchesAmount = storedNet == null || roundToTwo(Number(storedNet)) === roundToTwo(extraCostTotal);
-  if (existingExtraCostPiId && existingExtraCostSecret && !intentMatchesAmount
-    && booking.payment?.extraCostPaymentSucceeded !== true) {
-    try {
-      await stripe.paymentIntents.cancel(existingExtraCostPiId);
-    } catch (cancelError) {
-      console.error(`Failed to cancel stale extra-cost PaymentIntent ${existingExtraCostPiId}:`, cancelError);
-      throw new ExtraCostPaymentError(409, 'EXTRA_COST_PAYMENT_CONFLICT', 'The previous extra-cost payment could not be replaced. Please try again.');
-    }
-  }
+  // Cancelled only once the replacement's terms (incl. the supplier VAT) are
+  // known: cancelling first and then failing the VAT lookup left the booking
+  // pointing at a cancelled intent that every retry failed to cancel again.
+  const staleIntentToCancel = existingExtraCostPiId && existingExtraCostSecret && !intentMatchesAmount
+    && booking.payment?.extraCostPaymentSucceeded !== true
+    ? existingExtraCostPiId
+    : null;
   if (existingExtraCostPiId && existingExtraCostSecret && intentMatchesAmount) {
     const storedCustomerCharge = booking.payment?.extraCostAmount;
     const storedCustomerNet = booking.payment?.extraCostCustomerNetAmount;
@@ -477,7 +497,32 @@ export const prepareExtraCostPaymentIntent = async (booking: any) => {
       booking.payment?.reverseCharge,
       (booking as any).extraCosts,
     );
-  const applicationFeeAmount = convertToStripeAmount(Math.max(0, platformFeeAmount), currency);
+  // 13B round 3b: the professional receives the extra cost with their VAT,
+  // like the booking payout (see captureAndTransferPayment); the platform keeps
+  // the commission and the customer VAT minus that supplier VAT.
+  // The intent's fee split and the saved supplier VAT are reused by later
+  // requests, so an unresolved VAT must stop here, before the intent exists.
+  const supplierExtraVat = await resolveExtraCostSupplierVat(booking, extraCostTotal, platformFeeAmount)
+    .catch((error: any) => {
+      console.error(`[EXTRA COST] Supplier VAT could not be resolved for booking ${booking?._id}:`, error?.message || error);
+      throw new ExtraCostPaymentError(503, 'SUPPLIER_VAT_UNAVAILABLE', 'The VAT for this payment could not be determined right now. Please try again.');
+    });
+  const retainedPlatformFee = roundToTwo(Math.max(0, platformFeeAmount - supplierExtraVat));
+  const applicationFeeAmount = convertToStripeAmount(retainedPlatformFee, currency);
+
+  if (staleIntentToCancel) {
+    try {
+      await stripe.paymentIntents.cancel(staleIntentToCancel);
+    } catch (cancelError) {
+      // A retry after a failure between this cancel and the save below finds
+      // the intent already cancelled: that is the state we want.
+      const current = await stripe.paymentIntents.retrieve(staleIntentToCancel).catch(() => null);
+      if (current?.status !== 'canceled') {
+        console.error(`Failed to cancel stale extra-cost PaymentIntent ${staleIntentToCancel}:`, cancelError);
+        throw new ExtraCostPaymentError(409, 'EXTRA_COST_PAYMENT_CONFLICT', 'The previous extra-cost payment could not be replaced. Please try again.');
+      }
+    }
+  }
 
   const paymentIntent = await stripe.paymentIntents.create({
     amount: convertToStripeAmount(customerChargeAmount, currency),
@@ -513,7 +558,8 @@ export const prepareExtraCostPaymentIntent = async (booking: any) => {
   booking.set('payment.extraCostAmount', customerChargeAmount);
   booking.set('payment.extraCostCustomerNetAmount', customerNetChargeAmount);
   booking.set('payment.extraCostVatAmount', vatAmount);
-  booking.set('payment.extraCostPlatformFee', platformFeeAmount);
+  booking.set('payment.extraCostPlatformFee', retainedPlatformFee);
+  booking.set('payment.extraCostProfessionalPayoutVat', supplierExtraVat);
   booking.set('payment.extraCostNetAmount', extraCostTotal);
   booking.set('payment.extraCostCustomerDiscount', cappedLoyalty);
   // Persist the terms actually applied so a reused PaymentIntent keeps
@@ -531,13 +577,13 @@ export const prepareExtraCostPaymentIntent = async (booking: any) => {
   try {
     await withAnonymizationWriteFence([professional._id], async (session) => {
       await Payment.findOneAndUpdate(
-      { booking: booking._id },
+      paymentRowFilter(booking),
       {
         $set: {
           extraCostAmount: customerChargeAmount,
           extraCostCustomerNetAmount: customerNetChargeAmount,
           extraCostVatAmount: vatAmount,
-          extraCostPlatformFee: platformFeeAmount,
+          extraCostPlatformFee: retainedPlatformFee,
           extraCostNetAmount: extraCostTotal,
           extraCostCustomerDiscount: cappedLoyalty,
           extraCostLoyaltyTier: loyalty.tier,

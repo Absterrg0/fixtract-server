@@ -5,8 +5,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
  * FT3 #14a on real Mongo: a customer whose stored level is below what their
  * spend already qualifies for (Platinum added after their last booking) is
  * upgraded on read, notified once, and the progression is relative to the
- * level actually held. Manual overrides are never touched and report their
- * own source instead of "top level reached".
+ * level actually held. An admin-set level is the floor and keeps progressing
+ * with spending (FT3 #14A round 3b).
  */
 const notifyAsync = vi.hoisted(() => vi.fn());
 vi.mock('../../utils/notifications/notify', () => ({ notifyAsync, notify: vi.fn(async () => undefined) }));
@@ -17,6 +17,7 @@ const describeDb = testUri && /test/i.test(testUri) ? describe : describe.skip;
 import User from '../../models/user';
 import LoyaltyConfig, { defaultLoyaltyTiers } from '../../models/loyaltyConfig';
 import { getLoyaltyStatus } from '../../handlers/User/loyaltyManagement';
+import { reconcileLoyaltyLevelUpgrade, updateUserLoyalty } from '../../utils/loyaltySystem';
 
 const response = () => {
   const res: any = { statusCode: 200, body: undefined };
@@ -84,11 +85,49 @@ describeDb('loyalty level reconcile and progression (FT3 #14a)', () => {
     expect((await User.findById(id).lean())?.loyaltyLevel).toBe('Gold');
   });
 
-  it('reports a manual override as such, without progression or an upgrade', async () => {
+  // FT3 #14A round 3b: an admin-set level is a starting point, not a freeze.
+  it('upgrades an admin-set Silver to Platinum when the spend already qualifies, as usual', async () => {
     const id = await customer({ loyaltyLevel: 'Silver', manualCustomerLevelOverride: 'Silver', totalSpent: 12_000 });
     const status = await statusFor(id);
-    expect(status).toMatchObject({ level: 'Silver', levelSource: 'manual', nextLevel: null });
-    expect((await User.findById(id).lean())?.loyaltyLevel).toBe('Silver');
+    expect(status).toMatchObject({ level: 'Platinum', levelSource: 'spend' });
+    expect((await User.findById(id).lean())?.loyaltyLevel).toBe('Platinum');
+    expect(notifyAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the progression from an admin-set Gold instead of freezing it', async () => {
+    const id = await customer({ loyaltyLevel: 'Gold', manualCustomerLevelOverride: 'Gold', totalSpent: 600 });
+    const status = await statusFor(id);
+    // Before: { level: 'Gold', levelSource: 'manual', nextLevel: null, progress: null }.
+    expect(status).toMatchObject({ level: 'Gold', levelSource: 'manual', nextLevel: 'Platinum', amountToNextTier: 9_400, progress: 6 });
     expect(notifyAsync).not.toHaveBeenCalled();
+  });
+
+  it('a reconcile that commits between the booking read and write does not announce the tier-up twice', async () => {
+    const id = await customer({ loyaltyLevel: 'Silver', totalSpent: 9_900, totalBookings: 1 });
+    const realFindById = User.findById.bind(User);
+    // The booking update reads Silver; a status read then reconciles to Platinum.
+    vi.spyOn(User, 'findById').mockImplementationOnce(((...args: any[]) => (async () => {
+      const stale = await (realFindById as any)(...args);
+      expect(await reconcileLoyaltyLevelUpgrade(stale.toObject(), 'Platinum')).toBe('Platinum');
+      return stale;
+    })()) as any);
+    const result = await updateUserLoyalty(String(id), 200);
+    vi.restoreAllMocks();
+    expect(result).toMatchObject({ oldLevel: 'Platinum', newLevel: 'Platinum', leveledUp: false });
+    expect(await User.findById(id).lean()).toMatchObject({ loyaltyLevel: 'Platinum', totalSpent: 10_100, totalBookings: 2 });
+    expect(notifyAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it('progresses an admin-set Gold to Platinum by spending, and never below the admin level', async () => {
+    const id = await customer({ loyaltyLevel: 'Gold', manualCustomerLevelOverride: 'Gold', totalSpent: 0, totalBookings: 0 });
+    // Spend below Gold keeps the admin level (spend alone would be Silver).
+    const small = await updateUserLoyalty(String(id), 1_500);
+    expect(small).toMatchObject({ oldLevel: 'Gold', newLevel: 'Gold', leveledUp: false });
+    // Spend past the Platinum threshold (10,000) moves it on, as usual.
+    const big = await updateUserLoyalty(String(id), 8_600);
+    expect(big).toMatchObject({ oldLevel: 'Gold', newLevel: 'Platinum', leveledUp: true });
+    const stored = await User.findById(id).lean();
+    expect(stored).toMatchObject({ loyaltyLevel: 'Platinum', totalSpent: 10_100, totalBookings: 2 });
+    expect(await statusFor(id)).toMatchObject({ level: 'Platinum', levelSource: 'spend' });
   });
 });

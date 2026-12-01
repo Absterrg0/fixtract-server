@@ -78,6 +78,28 @@ export interface IBookingMilestone extends IQuotationMilestone {
    * paid before it existed.
    */
   paidStripePaymentIntentId?: string;
+  payoutTransferId?: string;
+  payoutTransferAmount?: number;
+  payoutTransferCurrency?: string;
+  payoutGross?: number;
+  payoutVat?: number;
+  payoutTransferredAt?: Date;
+  /**
+   * Retry identity of the milestone payout transfer: part of its Stripe
+   * idempotency key, bumped only once an attempt is definitively rejected or
+   * its transfer was reversed.
+   */
+  payoutAttempt?: number;
+  /** The attempt sent to Stripe and not reconciled yet: retries resend exactly this. */
+  payoutPendingAmount?: number;
+  payoutPendingCurrency?: string;
+  payoutPendingGross?: number;
+  payoutPendingVat?: number;
+  /** Connected account the pending attempt was sent to (a retry must not change it). */
+  payoutPendingDestination?: string;
+  /** Set when Stripe reversed (or failed) payoutTransferId; the payout is due again. */
+  payoutReversedAt?: Date;
+  payoutReversedTransferIds?: string[];
   stripeClientSecret?: string;
   startedAt?: Date;
   completedAt?: Date;
@@ -419,7 +441,14 @@ export interface IBooking extends Document {
     // Financial breakdown
     stripeFeeAmount?: number;
     platformCommission?: number;
+    commissionPercent?: number;
     professionalPayout?: number;
+    /** Supplier VAT paid out with the professional payout (self-billing). */
+    professionalPayoutVat?: number;
+    /** Gross amount paid out to the professional for the booking service (all milestones), booking currency. */
+    payoutTransferredGross?: number;
+    payoutTransferredVat?: number;
+    extraCostProfessionalPayoutVat?: number;
     netAmount?: number;
     vatAmount?: number;
     vatRate?: number;
@@ -446,6 +475,10 @@ export interface IBooking extends Document {
     refundAmount?: number;
     refundReason?: string;
     refundOperationKey?: string;
+    /** A refund attempt of this operation whose outcome is unknown (see executeRefund). */
+    unresolvedRefundOperationKey?: string;
+    unresolvedRefundVersion?: string;
+    unresolvedRefundAmount?: number;
     refundSource?: 'professional' | 'platform' | 'mixed';
     refundNotes?: string;
     disputeId?: string;
@@ -545,6 +578,7 @@ export interface IBooking extends Document {
       loyaltyAmount: number;
       repeatBuyerPercentage: number;
       repeatBuyerAmount: number;
+      pointsReservationKey?: string;
       pointsRedeemed: number;
       pointsDiscountAmount: number;
       codeDiscountAmount?: number;
@@ -1104,6 +1138,21 @@ const BookingSchema = new Schema({
     workStatus: { type: String, enum: ['pending', 'in_progress', 'completed'], default: 'pending' },
     stripePaymentIntentId: { type: String },
     paidStripePaymentIntentId: { type: String },
+    // 19D round 3b: each paid milestone is paid out on its own charge.
+    payoutTransferId: { type: String },
+    payoutTransferAmount: { type: Number, min: 0 },
+    payoutTransferCurrency: { type: String },
+    payoutGross: { type: Number, min: 0 },
+    payoutVat: { type: Number, min: 0 },
+    payoutTransferredAt: { type: Date },
+    payoutAttempt: { type: Number, min: 0 },
+    payoutPendingAmount: { type: Number, min: 0 },
+    payoutPendingCurrency: { type: String },
+    payoutPendingGross: { type: Number, min: 0 },
+    payoutPendingVat: { type: Number, min: 0 },
+    payoutPendingDestination: { type: String },
+    payoutReversedAt: { type: Date },
+    payoutReversedTransferIds: { type: [String], default: undefined },
     stripeClientSecret: { type: String },
     startedAt: { type: Date },
     completedAt: { type: Date },
@@ -1279,7 +1328,17 @@ const BookingSchema = new Schema({
     // Financial breakdown
     stripeFeeAmount: { type: Number },
     platformCommission: { type: Number, default: 0 },
+    // Commission percent this checkout charged (FT3-25a: invoices of direct
+    // checkouts have no quote customer totals to read it from).
+    commissionPercent: { type: Number, min: 0 },
     professionalPayout: { type: Number },
+    // Self-billing: the professional's VAT on their payout, transferred with it
+    // (13B / 25a round 3b), and the gross amount actually transferred for the
+    // booking service across all milestones (19D).
+    professionalPayoutVat: { type: Number, min: 0 },
+    payoutTransferredGross: { type: Number, min: 0 },
+    payoutTransferredVat: { type: Number, min: 0 },
+    extraCostProfessionalPayoutVat: { type: Number, min: 0 },
     netAmount: { type: Number },
     vatAmount: { type: Number },
     vatRate: { type: Number },
@@ -1317,6 +1376,9 @@ const BookingSchema = new Schema({
     refundAmount: { type: Number, min: 0 },
     refundReason: { type: String, maxlength: 500 },
     refundOperationKey: { type: String, maxlength: 200 },
+    unresolvedRefundOperationKey: { type: String, maxlength: 200 },
+    unresolvedRefundVersion: { type: String, maxlength: 260 },
+    unresolvedRefundAmount: { type: Number, min: 0 },
     refundSource: {
       type: String,
       enum: ['professional', 'platform', 'mixed']
@@ -1411,6 +1473,8 @@ const BookingSchema = new Schema({
       repeatBuyerPercentage: { type: Number, default: 0 },
       repeatBuyerAmount: { type: Number, default: 0 },
       pointsRedeemed: { type: Number, default: 0 },
+      // FT3 #12 round 3b: key of the points reservation made for this checkout.
+      pointsReservationKey: { type: String },
       pointsDiscountAmount: { type: Number, default: 0 },
       referralDiscountAmount: { type: Number },
       codeDiscountAmount: { type: Number, default: 0 },

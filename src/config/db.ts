@@ -2,6 +2,7 @@
 import mongoose from 'mongoose';
 import dotenv from 'dotenv';
 import { ensureNonUniquePhoneIndex } from '../utils/ensureNonUniquePhoneIndex';
+import { ensurePointTransactionIndexes } from '../utils/ensurePointTransactionIndexes';
 
 dotenv.config();
 
@@ -10,6 +11,11 @@ async function dropLegacyUniquePhoneIndex() {
     await ensureNonUniquePhoneIndex();
   } catch (error) {
     console.error('Failed to ensure non-unique phone index:', (error as Error).message);
+  }
+  try {
+    await ensurePointTransactionIndexes();
+  } catch (error) {
+    console.error('Failed to ensure point transaction indexes:', (error as Error).message);
   }
 }
 

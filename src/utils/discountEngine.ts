@@ -10,7 +10,7 @@ import PointsConfig from '../models/pointsConfig';
 import User from '../models/user';
 import DiscountCode from '../models/discountCode';
 import DiscountCodeUsage from '../models/discountCodeUsage';
-import { getCurrentTier } from './loyaltySystem';
+import { getCurrentTier, preferredActiveCustomerTier } from './loyaltySystem';
 import mongoose from 'mongoose';
 export { calculateDiscountedPayouts } from './discountAccounting';
 
@@ -170,11 +170,7 @@ export const calculateAutoDiscount = async (
 
     if (activeTiers.length > 0) {
       const customer = await User.findById(customerId).select('manualCustomerLevelOverride loyaltyLevel');
-      const preferredTierName = customer?.manualCustomerLevelOverride || customer?.loyaltyLevel;
-      const preferredTier = preferredTierName
-        ? activeTiers.find(t => t.name === preferredTierName)
-        : undefined;
-      const tier = preferredTier || getCurrentTier(activeTiers, customerTotalSpent);
+      const tier = preferredActiveCustomerTier(customer, activeTiers) || getCurrentTier(activeTiers, customerTotalSpent);
       loyaltyDiscount.tier = tier.name;
 
       const discountPct = tier.discountPercentage || 0;
@@ -297,6 +293,8 @@ export const calculateAutoDiscount = async (
     if (pointsDiscount.conversionRate > 0) {
       const scaledPoints = Math.floor(pointsDiscount.discountAmount / pointsDiscount.conversionRate);
       pointsDiscount.pointsUsed = Math.min(pointsDiscount.pointsUsed, scaledPoints);
+      // Whole points only: the euro amount must match the points actually spent.
+      pointsDiscount.discountAmount = roundToTwo(pointsDiscount.pointsUsed * pointsDiscount.conversionRate);
     }
     totalDiscount = roundToTwo(
       loyaltyDiscount.amount + repeatBuyerDiscount.amount + pointsDiscount.discountAmount + (codeDiscount?.amount || 0)

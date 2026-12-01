@@ -348,3 +348,55 @@ describe('recorded on-hold transition', () => {
     expect(doc.onHoldAt).toBeUndefined();
   });
 });
+
+const SERVICE_AREA_FIELDS = ['distance.address', 'distance.maxKmRange', 'distance.noBorders'];
+/** True when a Mongo projection (string or object form) keeps every service-area field. */
+const projectionKeepsServiceArea = (projection: unknown): boolean => {
+  const entries: Array<[string, boolean]> = typeof projection === 'string'
+    ? projection.split(/\s+/).filter(Boolean).map((token) =>
+      token.startsWith('-') ? [token.slice(1), false] : [token.replace(/^\+/, ''), true])
+    : Object.entries((projection as Record<string, unknown>) || {}).map(([key, value]) => [key, Boolean(value) && value !== '0']);
+  const covers = (key: string, field: string) => field === key || field.startsWith(`${key}.`);
+  const included = entries.filter(([key, keep]) => keep && key !== '_id');
+  return SERVICE_AREA_FIELDS.every((field) => {
+    if (entries.some(([key, keep]) => !keep && covers(key, field))) return false;
+    return included.length === 0 || included.some(([key]) => covers(key, field));
+  });
+};
+
+describe('service-area projection check (the test helper)', () => {
+  it('rejects exclusions and partial inclusions of distance, accepts the rest', () => {
+    expect(projectionKeepsServiceArea(undefined)).toBe(true);
+    expect(projectionKeepsServiceArea('-media')).toBe(true);
+    expect(projectionKeepsServiceArea('title distance')).toBe(true);
+    expect(projectionKeepsServiceArea({ title: 1, distance: 1 })).toBe(true);
+    expect(projectionKeepsServiceArea('-distance')).toBe(false);
+    expect(projectionKeepsServiceArea('-distance.noBorders')).toBe(false);
+    expect(projectionKeepsServiceArea('title distance.address')).toBe(false);
+    expect(projectionKeepsServiceArea({ distance: 0 })).toBe(false);
+    expect(projectionKeepsServiceArea({ title: 1 })).toBe(false);
+  });
+});
+
+describe('project management list carries the service area (FT2-15B follow-up)', () => {
+  it('returns distance.address, maxKmRange and noBorders for the card, unprojected', async () => {
+    vi.clearAllMocks();
+    const chain: any = {};
+    for (const method of ['sort', 'skip', 'limit', 'select']) chain[method] = vi.fn(() => chain);
+    const distance = { address: 'Meise, Belgium', maxKmRange: 150, noBorders: true, useCompanyAddress: false };
+    chain.lean = vi.fn(async () => [{ _id: 'p1', status: 'published', resources: [], distance }]);
+    mocks.projectFind.mockReturnValue(chain);
+    mocks.projectCountDocuments.mockResolvedValue(1);
+    mocks.projectDistinct.mockResolvedValue([]);
+    mocks.projectAggregate.mockResolvedValue([]);
+    const res = mockRes();
+    await getProjectsMaster({ user: { id: '507f1f77bcf86cd799439011' }, query: {} } as any, res);
+    expect(res.statusCode).toBe(200);
+    // A future projection must keep the service-area fields the card renders
+    // (the mocked lean() ignores it, so the projection itself is checked).
+    for (const call of chain.select.mock.calls) {
+      expect(projectionKeepsServiceArea(call[0]), JSON.stringify(call[0])).toBe(true);
+    }
+    expect(res.body.items[0].distance).toMatchObject({ address: 'Meise, Belgium', maxKmRange: 150, noBorders: true });
+  });
+});

@@ -101,18 +101,43 @@ export const calculateSupplierInvoiceNet = (input: SupplierInvoiceBasisInput): n
 };
 
 /**
- * The supplier's share of a customer-facing repeat-buyer discount. The
- * discount is granted on the commission-inclusive customer price, while the
- * professional absorbs it on their own price (see calculateDiscountedPayouts):
- * the payout is reduced by `discount / (1 + commission%)`, rounded to cents.
- * The self-bill shows exactly that reduction, so its net equals the payout.
+ * The supplier's share of a customer-facing repeat-buyer discount: all of it
+ * (FT3.2 #25a round 3b). The professional configures that discount on their
+ * own project, so it is deducted in full from their price, exactly as the
+ * payout does (see calculateDiscountedPayouts); the self-bill shows the full
+ * price on the first line and this amount as its own discount line, so its
+ * net equals the payout. The commission argument is kept for call-site
+ * compatibility and no longer changes the amount.
  */
-export const supplierRepeatBuyerDiscount = (repeatBuyerAmount: unknown, commissionPercent: unknown): number => {
+export const supplierRepeatBuyerDiscount = (repeatBuyerAmount: unknown, _commissionPercent?: unknown): number => {
   const amount = Math.max(0, Number(repeatBuyerAmount) || 0);
   if (!(amount > 0)) return 0;
-  const multiplier = 1 + Math.max(0, Number(commissionPercent) || 0) / 100;
-  // Same rounding as calculateDiscountedPayouts, so the cents always match.
-  return Math.round((amount / multiplier) * 100) / 100;
+  return Math.round(amount * 100) / 100;
+};
+
+/**
+ * The repeat-buyer discount line of a self-bill whose service net is a
+ * recorded payout. The first line always shows the professional's full price
+ * (`fullSupplierNet`, before any discount) and the discount line is what the
+ * payout actually deducted from it, so the self-bill net equals the payout:
+ * the full customer amount for payouts recorded under the current rule, and
+ * the older commission-exclusive share (`amount / (1 + commission%)`) for
+ * bookings checked out before FT3.2 #25a (round 3b). A recorded payout that
+ * deducted more than the customer discount is not explained by it; the full
+ * customer amount is shown then.
+ */
+export const resolveSupplierRepeatBuyerDiscount = (input: {
+  repeatBuyerAmount: unknown;
+  fullSupplierNet?: number | null;
+  recordedSupplierNet?: number | null;
+}): number => {
+  const full = supplierRepeatBuyerDiscount(input.repeatBuyerAmount);
+  if (!(full > 0)) return 0;
+  const fullNet = Number(input.fullSupplierNet);
+  const recorded = input.recordedSupplierNet == null ? Number.NaN : Number(input.recordedSupplierNet);
+  if (!Number.isFinite(fullNet) || !(fullNet > 0) || !Number.isFinite(recorded)) return full;
+  const deducted = money(fullNet - recorded);
+  return deducted > 0 && deducted <= full + 0.005 ? deducted : full;
 };
 
 /**
@@ -151,6 +176,54 @@ export const resolveExtraCostScale = (
   if (!Number.isFinite(resolved)) return 1;
   if (rawTotal === 0) return resolved > 0 ? 1 : 0;
   return resolved / rawTotal;
+};
+
+/**
+ * Scale for the CUSTOMER-side extra-cost amounts stored on the payment
+ * (`extraCostAmount`, `extraCostCustomerNetAmount`, `extraCostVatAmount`,
+ * `extraCostCustomerDiscount`). Those were computed for the supplier net in
+ * `payment.extraCostNetAmount`, which is not always the originally requested
+ * total: after an admin dispute resolution the extra-cost charge is created
+ * for the resolved amount. Scaling that charge again by resolved / requested
+ * reduced it twice (FT3-13A round 3b: 55.88 x 50/80 = 34.93 on the customer
+ * invoice for an 80 -> 50 resolution). The stored charge is therefore scaled
+ * by resolved / charged net; without a recorded charged net the legacy
+ * resolved / requested scale applies.
+ */
+export const resolveCustomerExtraCostScale = (
+  payment: any,
+  extraCosts: Array<{ amount?: unknown }> | undefined,
+  extraCostTotal: unknown,
+): number => {
+  const chargedNet = payment?.extraCostNetAmount != null ? Number(payment.extraCostNetAmount) : Number.NaN;
+  const resolved = Number(extraCostTotal);
+  if (Number.isFinite(chargedNet) && chargedNet > 0 && Number.isFinite(resolved)) {
+    return Math.max(0, resolved) / chargedNet;
+  }
+  return resolveExtraCostScale(extraCosts, extraCostTotal);
+};
+
+/**
+ * Split `total` over `weights` in whole cents (largest remainder), so lines
+ * scaled from one total always add up to it exactly (13A round 3b: two extra
+ * costs of 50 + 30 scaled to a 55.88 customer total).
+ */
+export const apportionCents = (total: number, weights: number[]): number[] => {
+  const totalCents = Math.round((Number(total) || 0) * 100);
+  const sign = totalCents < 0 ? -1 : 1;
+  const absCents = Math.abs(totalCents);
+  const weightSum = weights.reduce((sum, weight) => sum + Math.max(0, Number(weight) || 0), 0);
+  if (!(weightSum > 0)) return weights.map((_, index) => (index === 0 ? totalCents / 100 : 0));
+  const parts = weights.map((weight, index) => {
+    const exact = absCents * Math.max(0, Number(weight) || 0) / weightSum;
+    return { index, cents: Math.floor(exact), remainder: exact - Math.floor(exact) };
+  });
+  let left = absCents - parts.reduce((sum, part) => sum + part.cents, 0);
+  for (const part of [...parts].sort((a, b) => b.remainder - a.remainder || a.index - b.index)) {
+    if (left-- <= 0) break;
+    part.cents += 1;
+  }
+  return parts.map((part) => (sign * part.cents) / 100);
 };
 
 export type PostRefundInvoicePayment = {

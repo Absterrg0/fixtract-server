@@ -15,6 +15,8 @@ export interface IPointTransaction extends Document {
   relatedReferral?: mongoose.Types.ObjectId;
   expiresAt?: Date;
   metadata?: Record<string, any>;
+  /** One-time effect key (e.g. a checkout's points reservation or its release). */
+  idempotencyKey?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -73,6 +75,10 @@ const pointTransactionSchema = new Schema<IPointTransaction>({
   metadata: {
     type: Schema.Types.Mixed,
     required: false
+  },
+  idempotencyKey: {
+    type: String,
+    required: false
   }
 }, {
   timestamps: true
@@ -82,7 +88,22 @@ pointTransactionSchema.index({ userId: 1, createdAt: -1 });
 pointTransactionSchema.index({ userId: 1, type: 1 });
 pointTransactionSchema.index({ expiresAt: 1 }, { sparse: true });
 pointTransactionSchema.index({ source: 1 });
-pointTransactionSchema.index({ userId: 1, relatedBooking: 1, source: 1 }, { unique: true, sparse: true });
+// FT3 #12 round 3b: the former unique { userId, relatedBooking, source }
+// index (sparse does not skip compound keys) allowed ONE redemption per
+// booking and one admin adjustment / boost / expiry per user: a milestone's
+// second redemption failed with a duplicate key and was silently skipped.
+// Booking-completion rewards stay once per booking; every other effect is
+// made idempotent by its own key.
+pointTransactionSchema.index(
+  { userId: 1, relatedBooking: 1, source: 1 },
+  {
+    name: 'booking_completion_once_per_booking',
+    unique: true,
+    partialFilterExpression: { source: 'booking_completion', relatedBooking: { $exists: true } },
+  },
+);
+pointTransactionSchema.index({ idempotencyKey: 1 }, { unique: true, sparse: true });
+pointTransactionSchema.index({ relatedBooking: 1, source: 1 });
 
 const PointTransaction = mongoose.model<IPointTransaction>('PointTransaction', pointTransactionSchema);
 

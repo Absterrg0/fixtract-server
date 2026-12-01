@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ retrieve: vi.fn(), cancel: vi.fn(), release: vi.fn(), token: vi.fn() }));
+const mocks = vi.hoisted(() => ({ retrieve: vi.fn(), cancel: vi.fn(), release: vi.fn(), token: vi.fn(), releasePoints: vi.fn() }));
 vi.mock('../../services/stripe', () => ({ stripe: { paymentIntents: { retrieve: mocks.retrieve, cancel: mocks.cancel } } }));
 vi.mock('../../utils/referralDiscount', () => ({ releaseReferralReservation: mocks.release, getReferralReservationToken: mocks.token }));
+vi.mock('../../utils/pointsSystem', () => ({ releaseRedemptionPoints: mocks.releasePoints }));
 import { releaseUnpaidReferral, releaseUnpaidReferralSafely } from '../../utils/releaseUnpaidReferral';
 const booking = (status = 'pending') => ({ _id: 'b1', payment: { status, stripePaymentIntentId: 'pi_1', discount: { referralReservationToken: 'pi_1' } } });
 beforeEach(() => { vi.resetAllMocks(); mocks.token.mockResolvedValue('attempt-before-intent'); mocks.retrieve.mockResolvedValue({ status: 'requires_payment_method' }); mocks.cancel.mockResolvedValue({ status: 'canceled' }); });
@@ -12,10 +13,27 @@ describe('terminal unpaid checkout referral release', () => {
     expect(mocks.release).toHaveBeenCalledWith('b1', 'pi_1');
     expect(mocks.cancel.mock.invocationCallOrder[0]).toBeLessThan(mocks.release.mock.invocationCallOrder[0]);
   });
-  it('retains the binding when an earlier milestone is paid and a later checkout is pending', async () => {
+  it('stops a later milestone\'s pending checkout and returns its points when an earlier milestone is paid', async () => {
+    const pending = booking();
+    (pending.payment.discount as any).pointsReservationKey = 'redeem:b1:m2';
+    await releaseUnpaidReferral({ ...pending, milestonePayments: [{ status: 'paid' }, { status: 'pending' }] });
+    expect(mocks.cancel).toHaveBeenCalledWith('pi_1');
+    expect(mocks.releasePoints).toHaveBeenCalledWith('redeem:b1:m2', 'booking ended before payment');
+    expect(mocks.cancel.mock.invocationCallOrder[0]).toBeLessThan(mocks.releasePoints.mock.invocationCallOrder[0]);
+    // The paid milestone consumed the referral benefit: its binding stays.
+    expect(mocks.release).not.toHaveBeenCalled();
+  });
+  it('keeps the points of a later milestone checkout whose intent may still settle', async () => {
+    mocks.retrieve.mockResolvedValue({ status: 'processing' });
     await releaseUnpaidReferral({ ...booking(), milestonePayments: [{ status: 'paid' }, { status: 'pending' }] });
+    expect(mocks.cancel).not.toHaveBeenCalled();
+    expect(mocks.releasePoints).not.toHaveBeenCalled();
+  });
+  it('does nothing for a paid milestone booking without a pending checkout', async () => {
+    await releaseUnpaidReferral({ _id: 'b1', milestonePayments: [{ status: 'paid' }] });
     expect(mocks.retrieve).not.toHaveBeenCalled();
     expect(mocks.release).not.toHaveBeenCalled();
+    expect(mocks.releasePoints).not.toHaveBeenCalled();
   });
   it('releases a reservation made before intent creation', async () => {
     await releaseUnpaidReferral({ _id: 'b1' });

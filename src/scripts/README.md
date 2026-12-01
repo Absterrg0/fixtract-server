@@ -68,7 +68,12 @@ npm run migrate:employee-fields-cleanup   # supports --dry-run
 npm run fix:merge-solar
 npm run fix:solar-service-names
 npm run fix:stuck-milestone-quotes        # supports --dry-run
+npm run fix:points-expiry                 # dry run by default; -- --apply to write
 ```
+
+`fix:points-expiry` (optional): re-bases every points balance's expiry to
+"last earning + Loyalty & Points → Expiry Months". Without it, balances keep
+the date stored at their last earning until they earn again.
 
 ## Maintenance
 

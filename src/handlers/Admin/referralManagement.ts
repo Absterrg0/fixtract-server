@@ -6,12 +6,26 @@ import PointTransaction from '../../models/pointTransaction';
 import { deductPoints } from '../../utils/pointsSystem';
 
 /**
+ * Client remark 4.4: referral reward points expire with every other point,
+ * per "Loyalty & Points → Expiry Months" (PointsConfig.expiryMonths). The
+ * referral config's own `creditExpiryMonths` stays in the schema for old
+ * documents but is neither returned nor accepted any more.
+ */
+const RETIRED_REFERRAL_CONFIG_FIELDS = ['creditExpiryMonths'] as const;
+
+export const referralConfigResponse = (config: any) => {
+  const data = typeof config?.toObject === 'function' ? config.toObject() : { ...config };
+  for (const field of RETIRED_REFERRAL_CONFIG_FIELDS) delete data[field];
+  return data;
+};
+
+/**
  * GET /api/admin/referral/config
  */
 export const getReferralConfig = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const config = await ReferralConfig.getCurrentConfig();
-    return res.status(200).json({ success: true, data: config });
+    return res.status(200).json({ success: true, data: referralConfigResponse(config) });
   } catch (error) {
     console.error('Get referral config error:', error);
     next(error);
@@ -35,7 +49,6 @@ export const updateReferralConfig = async (req: Request, res: Response, next: Ne
       referredProfessionalCommissionReduction,
       referredProfessionalBenefitBookings,
       referralExpiryDays,
-      creditExpiryMonths,
       maxReferralsPerUser,
       minBookingAmountForTrigger
     } = req.body;
@@ -52,7 +65,6 @@ export const updateReferralConfig = async (req: Request, res: Response, next: Ne
     if (referredProfessionalCommissionReduction !== undefined) config.referredProfessionalCommissionReduction = referredProfessionalCommissionReduction;
     if (referredProfessionalBenefitBookings !== undefined) config.referredProfessionalBenefitBookings = referredProfessionalBenefitBookings;
     if (referralExpiryDays !== undefined) config.referralExpiryDays = referralExpiryDays;
-    if (creditExpiryMonths !== undefined) config.creditExpiryMonths = creditExpiryMonths;
     if (maxReferralsPerUser !== undefined) config.maxReferralsPerUser = maxReferralsPerUser;
     if (minBookingAmountForTrigger !== undefined) config.minBookingAmountForTrigger = minBookingAmountForTrigger;
 
@@ -64,7 +76,7 @@ export const updateReferralConfig = async (req: Request, res: Response, next: Ne
     return res.status(200).json({
       success: true,
       msg: 'Referral configuration updated',
-      data: config
+      data: referralConfigResponse(config)
     });
   } catch (error) {
     console.error('Update referral config error:', error);

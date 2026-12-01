@@ -248,6 +248,16 @@ const withCustomerCheckoutTotal = async (
   };
 };
 
+// Mongoose schema defaults (currency, selectedOptions: []) recreate an empty
+// stub after a handler clears an incomplete snapshot (e.g. quotation bookings).
+// A stub carries no pricing data, so it is "no snapshot", not an incomplete one.
+const hasCheckoutSnapshotData = (snapshot: any): boolean => {
+  if (!snapshot) return false;
+  if (snapshot.pricingType) return true;
+  if (['unitAmount', 'quantity', 'baseSubtotal', 'extraOptionsTotal', 'totalAmount'].some((key) => num(snapshot[key]) != null)) return true;
+  return Array.isArray(snapshot.selectedOptions) && snapshot.selectedOptions.length > 0;
+};
+
 const mapCheckoutSnapshot = (snapshot: any): CheckoutSnapshotDto | null => {
   if (!snapshot) return null;
   const hasCore =
@@ -731,6 +741,7 @@ const buildPayments = async (params: {
     records.push({
       paymentId: payment._id ? String(payment._id) : null,
       kind: num(payment.milestoneIndex) != null ? 'milestone' : 'booking',
+      milestoneIndex: num(payment.milestoneIndex),
       status: str(payment.status),
       method: payment.method || null,
       currency,
@@ -790,6 +801,91 @@ const buildPayments = async (params: {
     }
   }
 
+  // FT3-19D round 3b: a paid milestone whose Payment row was overwritten by a
+  // later milestone checkout (rows used to be upserted per booking) is listed
+  // from its per-payment ledger entry, so the payment records show every
+  // milestone payment and not only the last one.
+  const recordLedger: any[] = Array.isArray(booking.__milestoneCharges)
+    ? booking.__milestoneCharges
+    : Array.isArray(booking.paymentDiscountLedger) ? booking.paymentDiscountLedger : [];
+  (Array.isArray(booking.milestonePayments) ? booking.milestonePayments : []).forEach((milestone: any, index: number) => {
+    if (milestone?.status !== 'paid') return;
+    if (paymentRows.some((payment) => num(payment.milestoneIndex) === index)) return;
+    const paidIntent = str(milestone.paidStripePaymentIntentId) || str(milestone.stripePaymentIntentId);
+    const entries = recordLedger.filter((entry) => num(entry?.totalWithVat) != null && (
+      num(entry?.milestoneIndex) === index || (paidIntent && str(entry?.paymentIntentId) === paidIntent)));
+    const entry = entries.length > 0 ? entries[entries.length - 1] : null;
+    if (!entry) return;
+    if (str(entry.paymentIntentId) && paymentRows.some((payment) => str(payment.stripePaymentIntentId) === str(entry.paymentIntentId))) return;
+    const currency = str(entry.currency) || str(booking.payment?.currency) || str(quoteCurrency) || 'EUR';
+    const transferAmount = num(milestone.payoutTransferAmount);
+    const transferCurrency = str(milestone.payoutTransferCurrency) || currency;
+    // Discount detail is customer-only history (never in __milestoneCharges).
+    const discountEntry = viewerRole === 'customer' && Array.isArray(booking.paymentDiscountLedger)
+      ? booking.paymentDiscountLedger.find((candidate: any) =>
+        str(candidate?.paymentIntentId) && str(candidate.paymentIntentId) === str(entry.paymentIntentId)) || entry
+      : entry;
+    const record: PaymentRecordDto = {
+      paymentId: null,
+      kind: 'milestone',
+      milestoneIndex: index,
+      status: 'completed',
+      method: 'card',
+      currency,
+      currencySource: entry.currency ? 'payment' : quoteCurrency ? 'quote' : 'not_recorded',
+      amount: num(entry.netAmount),
+      netAmount: num(entry.netAmount),
+      vatAmount: num(entry.vatAmount),
+      vatRate: num(entry.vatRate),
+      totalWithVat: num(entry.totalWithVat),
+      reverseCharge: typeof entry.reverseCharge === 'boolean' ? entry.reverseCharge : null,
+      vatBreakdown: [],
+      platformCommission: viewerRole === 'customer' ? null : num(entry.platformCommission),
+      professionalPayout: viewerRole === 'customer' ? null : num(entry.professionalPayout),
+      stripeFeeAmount: null,
+      originalCurrency: null,
+      fxRate: null,
+      fxProvider: null,
+      discount: viewerRole === 'customer'
+        ? {
+            loyaltyTier: null,
+            loyaltyPercentage: 0,
+            loyaltyAmount: num(discountEntry.loyaltyAmount) ?? 0,
+            repeatBuyerPercentage: 0,
+            repeatBuyerAmount: num(discountEntry.repeatBuyerAmount) ?? 0,
+            pointsRedeemed: 0,
+            pointsDiscountAmount: num(discountEntry.pointsDiscountAmount) ?? 0,
+            codeDiscountAmount: num(discountEntry.codeDiscountAmount) ?? 0,
+            referralDiscountAmount: num(discountEntry.referralDiscountAmount) ?? 0,
+            codeLabel: null,
+            totalDiscount: num(discountEntry.totalDiscount) ?? 0,
+            originalAmount: num(discountEntry.originalAmount) ?? 0,
+          }
+        : null,
+      timestamps: {
+        authorizedAt: null,
+        capturedAt: null,
+        paidAt: iso(milestone.paidAt),
+        transferredAt: iso(milestone.payoutTransferredAt),
+        refundedAt: null,
+        failedAt: null,
+        canceledAt: null,
+        disputeOpenedAt: null,
+      },
+      transfer: viewerRole === 'customer' || !(str(milestone.payoutTransferId) || transferAmount != null)
+        ? null
+        : {
+            // A reversed payout keeps its transfer id for reconciliation; it is
+            // due again, not paid (a successful retry clears payoutReversedAt).
+            status: milestone.payoutReversedAt ? 'failed' : str(milestone.payoutTransferId) ? 'succeeded' : null,
+            currency: transferCurrency,
+            amount: transferAmountInMajorUnits(transferAmount, transferCurrency),
+            attemptedAt: iso(milestone.payoutTransferredAt),
+          },
+      invoice: null,
+    };
+    records.push(record);
+  });
   // Prefer the real base payment row (provider intent or a recorded amount)
   // over a placeholder row that only exists to hold an extra-cost refund.
   const baseIndex = resolvedPaymentRows.findIndex((row) => {
@@ -802,7 +898,14 @@ const buildPayments = async (params: {
         || (num(payment.amount) ?? 0) > 0
       );
   });
-  const base = (baseIndex >= 0 ? records[baseIndex] : null)
+  // records[i] is resolvedPaymentRows[i] only until the sort below.
+  const baseRecord = baseIndex >= 0 ? records[baseIndex] : null;
+  records.sort((a, b) => {
+    const rank = (record: PaymentRecordDto) => (record.kind === 'milestone' ? 1 : 0);
+    if (rank(a) !== rank(b)) return rank(a) - rank(b);
+    return (a.milestoneIndex ?? -1) - (b.milestoneIndex ?? -1);
+  });
+  const base = baseRecord
     || records.find((record) => record.kind === 'booking')
     || records.find((record) => record.kind === 'legacy_unknown')
     || records[0]
@@ -861,7 +964,10 @@ const buildPayments = async (params: {
       };
     },
   );
-  if (milestones.some((milestone: any) => !milestone.paymentRowPresent)) {
+  // Only a PAID milestone can lack its charge record; an unpaid milestone has
+  // nothing to record yet (19D round 3b: every quotation with a pending
+  // milestone showed the missing-row warning).
+  if (milestones.some((milestone: any) => milestone.status === 'paid' && milestone.customerChargeTotalWithVat == null)) {
     notices.push(notice('MILESTONE_PAYMENT_ROW_MISSING', 'warning', 'payment'));
   }
 
@@ -997,7 +1103,7 @@ const buildPayments = async (params: {
   }));
 
   const checkout = await withCustomerCheckoutTotal(mapCheckoutSnapshot(booking.checkoutSnapshot), booking.checkoutSnapshot, viewerRole);
-  if (!checkout && booking.checkoutSnapshot) {
+  if (!checkout && hasCheckoutSnapshotData(booking.checkoutSnapshot)) {
     notices.push(notice('CHECKOUT_SNAPSHOT_INCOMPLETE', 'warning', 'booking_snapshot'));
   }
   if (!payments.length && !fallbackPayment) {
@@ -1139,7 +1245,7 @@ export const buildBookingDetails = async (params: {
     captured?.checkoutSnapshot || booking.checkoutSnapshot,
     viewerRole,
   );
-  if (!checkout && (captured?.checkoutSnapshot || booking.checkoutSnapshot)) {
+  if (!checkout && hasCheckoutSnapshotData(captured?.checkoutSnapshot || booking.checkoutSnapshot)) {
     snapshotNotices.push(notice('CHECKOUT_SNAPSHOT_INCOMPLETE', 'warning', 'booking_snapshot'));
   }
 
@@ -1971,6 +2077,30 @@ export const buildBookingDetails = async (params: {
       }
     : null;
   const basePayment = paymentsDto.base;
+  // FT3-19D round 3b: a milestone booking's overview accumulates every paid
+  // milestone charge; booking.payment only holds the last checkout.
+  const chargedMilestoneRecords = paymentsDto.records.filter((record) =>
+    record.kind === 'milestone'
+    && ['authorized', 'completed', 'partially_refunded', 'refunded', 'disputed'].includes(String(record.status)));
+  const sumRecords = (pick: (record: PaymentRecordDto) => number | null | undefined): number | null => {
+    const values = chargedMilestoneRecords.map(pick);
+    if (values.some((value) => value == null)) return null;
+    return roundMoney(values.reduce((sum: number, value) => sum + Number(value), 0));
+  };
+  const milestoneOverviewPayment = Array.isArray(booking.milestonePayments) && booking.milestonePayments.length > 0
+    && chargedMilestoneRecords.length > 0
+    ? {
+        status: str(booking.payment?.status) || chargedMilestoneRecords[chargedMilestoneRecords.length - 1].status,
+        totalWithVat: sumRecords((record) => record.totalWithVat),
+        netAmount: sumRecords((record) => record.netAmount),
+        vatAmount: sumRecords((record) => record.vatAmount),
+        currency: chargedMilestoneRecords[0].currency || str(booking.payment?.currency) || null,
+        discountTotal: chargedMilestoneRecords.every((record) => record.discount)
+          ? sumRecords((record) => record.discount?.totalDiscount ?? 0)
+          : num(booking.payment?.discount?.totalDiscount),
+        refundedTotal: 0,
+      }
+    : null;
   const overviewPaymentCurrency = str(booking.payment?.currency)
     || basePayment?.currency
     || paymentCurrency;
@@ -2030,7 +2160,9 @@ export const buildBookingDetails = async (params: {
           ...(isAnonymizedAccount(customer) ? { isAnonymized: true } : {}),
         },
     quote: quoteDto,
-    payment: booking.payment
+    payment: milestoneOverviewPayment
+      ? { ...milestoneOverviewPayment, refundedTotal: roundMoney(overviewRefundedTotal) }
+      : booking.payment
       ? {
           status: str(booking.payment.status),
           totalWithVat: num(booking.payment.totalWithVat),

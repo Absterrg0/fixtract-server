@@ -5,6 +5,7 @@ import User from '../../models/user';
 import CronJobLock from '../../models/cronJobLock';
 import { runNotificationReminders } from '../../utils/notifications/runNotificationReminders';
 import { expireStaleCheckoutSessions } from '../../utils/checkoutSession';
+import { releaseOrphanedRedemptionReservations } from '../../utils/pointsReservationSweep';
 import { retryStuckPeppolDispatches, sanitizePeppolRetryResultForResponse } from '../../utils/retryPeppolDispatches';
 import { hasPermission, resolveAdminRole } from '../../utils/adminRbac/rolePermissions';
 import {
@@ -396,6 +397,17 @@ export const runNotificationRemindersCron = async (req: Request, res: Response) 
     console.error('[Cron] Checkout session sweep failed:', error);
   }
 
+  // FT3 #12 round 3b: return points reserved by checkout attempts that never
+  // stored their payment record (their immediate release failed).
+  let pointsReservations: { checked: number; released: number; bound: number; errors: number } | undefined;
+  try {
+    const swept = await releaseOrphanedRedemptionReservations();
+    pointsReservations = { ...swept, errors: swept.errors.length };
+    if (swept.errors.length > 0) console.error('[Cron] Points reservation sweep errors:', swept.errors);
+  } catch (error: unknown) {
+    console.error('[Cron] Points reservation sweep failed:', error);
+  }
+
   const durationMs = Date.now() - startedAt;
 
   const kpiError =
@@ -430,6 +442,7 @@ export const runNotificationRemindersCron = async (req: Request, res: Response) 
       ...sanitizeReminderErrors(reminders),
       durationMs,
       ...(checkoutSessions ? { checkoutSessions } : {}),
+      ...(pointsReservations ? { pointsReservations } : {}),
       ...(kpiMonthly ? { kpiMonthly: sanitizeKpiErrors(kpiMonthly) } : {}),
       ...(marketing ? { marketing: sanitizeMarketingResult(marketing) } : {}),
     },

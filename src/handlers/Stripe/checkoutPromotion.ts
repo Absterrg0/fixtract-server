@@ -8,6 +8,7 @@ import { buildProjectScheduleWindow, validateProjectScheduleSelection } from '..
 import { reserveBookingCalendar } from '../../utils/support/bookingCalendar';
 import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
 import { releaseReferralReservation } from '../../utils/referralDiscount';
+import { releaseRedemptionPoints } from '../../utils/pointsSystem';
 import { CONFLICT_RETENTION_MS, PROMOTED_RETENTION_MS } from '../../utils/checkoutSession';
 import { applyScheduleWindowToBookingData } from '../../utils/bookingHelpers';
 import { buildPaymentUpsertBase } from './payment';
@@ -109,7 +110,10 @@ const insertPromotedBooking = async (checkout: ICheckoutSession, bookingData: Re
     resourcePlan: data.resourcePlan,
     scheduledStartDate: data.scheduledStartDate,
     scheduledExecutionEndDate: data.scheduledExecutionEndDate,
+    scheduledBufferStartDate: data.scheduledBufferStartDate,
     scheduledBufferEndDate: data.scheduledBufferEndDate,
+    scheduledStartTime: data.scheduledStartTime,
+    scheduleTimeZone: data.scheduleTimeZone,
   };
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
@@ -190,6 +194,9 @@ const settleConflictedCheckout = async (
       if (!isAlreadyRefunded(error)) throw error;
     }
     await releaseReferralReservation(String(checkout._id), current.payment?.discount?.referralReservationToken);
+    // The charge was refunded: the points it redeemed go back too.
+    // Throws on failure, before refundedAt is set, so the next signal retries.
+    await releaseRedemptionPoints(current.payment?.discount?.pointsReservationKey, 'checkout slot unavailable, payment refunded');
     await CheckoutSession.updateOne(
       { _id: checkout._id, status: 'conflict', refundedAt: { $exists: false } },
       { $set: { refundedAt: new Date() } },

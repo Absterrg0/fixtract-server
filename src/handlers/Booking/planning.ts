@@ -5,7 +5,7 @@ import Booking, { BookingStatus } from '../../models/booking';
 import Project from '../../models/project';
 import User from '../../models/user';
 import { resolveAvailability } from '../../utils/availabilityHelpers';
-import { buildPerResourceBlockedDays, buildPerMemberBlockedData, fromZonedTime, getResourcePolicy, isMemberAvailableForWindow, resolveEffectiveScheduleTimeZone, startOfDayZoned, toZonedTime } from '../../utils/scheduleEngine';
+import { buildDayModeBufferAfterExecution, buildPerResourceBlockedDays, buildPerMemberBlockedData, getBookingScheduleOptions, fromZonedTime, getResourcePolicy, isMemberAvailableForWindow, resolveEffectiveScheduleTimeZone, startOfDayZoned, toZonedTime } from '../../utils/scheduleEngine';
 import { findBookingCalendarConflictsForSchedule, replaceBookingCalendar } from '../../utils/support/bookingCalendar';
 import { findTeamConflicts } from '../../utils/scheduleConflict';
 import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
@@ -586,6 +586,7 @@ export const updateBookingPlanning = async (req: Request, res: Response) => {
         resourcePlan: [],
         scheduledStartDate: hourWindowStart,
         scheduledExecutionEndDate: booking.scheduledExecutionEndDate,
+        scheduledBufferStartDate: booking.scheduledBufferStartDate,
         scheduledBufferEndDate: booking.scheduledBufferEndDate,
       };
       const bookingConflicts = await findTeamConflicts(
@@ -649,9 +650,38 @@ export const updateBookingPlanning = async (req: Request, res: Response) => {
     booking.assignedTeamMembers = planWithDays.map((p) => p.resourceId) as any;
     booking.scheduledExecutionEndDate = newExecutionEnd;
 
-    booking.scheduledBufferStartDate = undefined;
-    booking.scheduledBufferEndDate = undefined;
-    booking.scheduledBufferUnit = undefined;
+    // FT3.2 #22c (round 3b): the execution ends on the last planned day and
+    // the buffer stays separate, re-derived after that day exactly as for a
+    // new booking. (Clearing it dropped the buffer from the calendar and the
+    // timeline after every save.)
+    const scheduleOptions = getBookingScheduleOptions(booking);
+    let bufferRecalculationFailed = false;
+    const nextBuffer = maxKey
+      ? await buildDayModeBufferAfterExecution({
+          project,
+          professional,
+          subprojectIndex: typeof booking.selectedSubprojectIndex === 'number' ? booking.selectedSubprojectIndex : undefined,
+          executionEndDayKey: maxKey,
+          timeZone,
+          durationOverride: scheduleOptions.durationOverride,
+          quantity: scheduleOptions.quantity,
+          excludeBookingId: booking._id.toString(),
+        }).catch((bufferError: any) => {
+          console.error('Planning save: buffer could not be recomputed:', bufferError?.message || bufferError);
+          bufferRecalculationFailed = true;
+          return null;
+        })
+      : null;
+    // A failed lookup is not "no buffer": saving now would drop the buffer.
+    if (bufferRecalculationFailed) {
+      return res.status(503).json({
+        success: false,
+        error: { code: 'BUFFER_RECALCULATION_FAILED', message: 'The buffer could not be recalculated. Please try again.' },
+      });
+    }
+    booking.scheduledBufferStartDate = nextBuffer?.scheduledBufferStartDate;
+    booking.scheduledBufferEndDate = nextBuffer?.scheduledBufferEndDate;
+    booking.scheduledBufferUnit = nextBuffer?.scheduledBufferUnit;
 
     booking.statusHistory = booking.statusHistory || [];
     booking.statusHistory.push({
@@ -669,6 +699,8 @@ export const updateBookingPlanning = async (req: Request, res: Response) => {
         resourcePlan: planWithDays,
         scheduledStartDate: booking.scheduledStartDate,
         scheduledExecutionEndDate: newExecutionEnd,
+        scheduledBufferStartDate: booking.scheduledBufferStartDate,
+        scheduledBufferEndDate: booking.scheduledBufferEndDate,
       };
       const conflicts = await findBookingCalendarConflictsForSchedule({
         bookingId: booking._id,

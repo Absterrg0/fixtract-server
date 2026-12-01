@@ -2266,6 +2266,19 @@ describe('day-mode calendar dates (C11-1x)', () => {
 });
 
 describe('legacy compatibility', () => {
+  it('does not warn about an incomplete snapshot for the empty stub Mongoose defaults leave on quotation bookings', async () => {
+    const quoteBooking = booking({ checkoutSnapshot: { currency: 'EUR', selectedOptions: [] } });
+    const details = await buildDetails('customer', { booking: quoteBooking });
+    expect(details.payments.notices.map((notice) => notice.code)).not.toContain('CHECKOUT_SNAPSHOT_INCOMPLETE');
+    expect(details.bookingSnapshot.notices.map((notice) => notice.code)).not.toContain('CHECKOUT_SNAPSHOT_INCOMPLETE');
+  });
+
+  it('still warns when a snapshot has some pricing values but not all', async () => {
+    const partial = booking({ checkoutSnapshot: { currency: 'EUR', totalAmount: 120, selectedOptions: [] } });
+    const details = await buildDetails('customer', { booking: partial });
+    expect(details.payments.notices.map((notice) => notice.code)).toContain('CHECKOUT_SNAPSHOT_INCOMPLETE');
+  });
+
   it('marks a booking without a snapshot as current-project reference with notices', async () => {
     const legacy = booking({
       bookingSnapshot: undefined,

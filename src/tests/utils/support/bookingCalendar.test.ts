@@ -113,6 +113,35 @@ describe('booking calendar reservation keys', () => {
     expect(keys.some((key) => key.userId.toString() === unrelatedId)).toBe(false);
   });
 
+  it('holds the buffer after a planned execution for the planned resources only', () => {
+    const planned = {
+      ...baseBooking,
+      assignedTeamMembers: [new Types.ObjectId(professionalId), new Types.ObjectId(employeeId)],
+      scheduledStartDate: new Date('2026-11-02T08:00:00.000Z'),
+      scheduledExecutionEndDate: new Date('2026-11-03T16:00:00.000Z'),
+      scheduledBufferStartDate: new Date('2026-11-03T23:00:00.000Z'),
+      scheduledBufferEndDate: new Date('2026-11-05T16:00:00.000Z'),
+      resourcePlan: [
+        { resourceId: new Types.ObjectId(professionalId), days: [new Date('2026-11-02T00:00:00.000Z'), new Date('2026-11-03T00:00:00.000Z')] },
+        // The employee only attends the first day: free on 3 Nov.
+        { resourceId: new Types.ObjectId(employeeId), days: [new Date('2026-11-02T00:00:00.000Z')] },
+      ],
+    };
+    const occupancies = bookingCalendarOccupancies(planned);
+    for (const userId of [professionalId, employeeId]) {
+      expect(occupancies).toContainEqual({
+        userId, startAt: planned.scheduledBufferStartDate, endAt: planned.scheduledBufferEndDate,
+      });
+    }
+    const keys = buildBookingCalendarKeys(planned);
+    const employeeKeys = keys.filter((key) => key.userId.toString() === employeeId).map((key) => key.startAt.toISOString());
+    expect(employeeKeys).toContain('2026-11-04T10:00:00.000Z');
+    expect(employeeKeys.some((iso) => iso.startsWith('2026-11-03T1'))).toBe(false);
+    // The buffer shares the 23:00-24:00 buckets with the professional's last
+    // planned day; each bucket is held once.
+    expect(new Set(keys.map((key) => key.key)).size).toBe(keys.length);
+  });
+
   it('falls back to the whole window only when the plan no longer touches it', () => {
     const stalePlan = {
       ...baseBooking,

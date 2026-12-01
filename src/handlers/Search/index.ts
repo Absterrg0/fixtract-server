@@ -52,12 +52,13 @@ import {
   type ProjectSearchDimensions,
 } from "../../utils/search/projectFilters";
 import { isRelevanceSort, sortProjectsByRelevance } from "../../utils/search/projectRelevance";
+import { cardScheduleProposal, earliestRealBookableMillis, isExplicitProjectSort, sortProjectsForSearch } from "../../utils/search/projectSort";
 import { CANDIDATE_PROJECTION, toSearchProjectCard, withCardImages } from "../../utils/search/projectCard";
 import { contentLocaleOf, loadContentTranslations } from "../../utils/contentTranslation/localize";
 import { collectProjectCardTexts } from "../../utils/contentTranslation/texts";
 import PlatformSettings from "../../models/platformSettings";
 import LoyaltyConfig from "../../models/loyaltyConfig";
-import { getCurrentTier } from "../../utils/loyaltySystem";
+import { getCurrentTier, preferredActiveCustomerTier } from "../../utils/loyaltySystem";
 import { withSignedProjectMediaList } from "../../utils/projectMedia";
 import { getCountryCode } from "../../utils/geocoding";
 import { getCheckoutCommissionPercent } from "../../utils/checkoutCommission";
@@ -155,8 +156,7 @@ export const search = async (req: Request, res: Response) => {
       // Match checkout: a disabled program or a missing tier list grants no
       // discount, and a missing config must not 500 the public route.
       if (config.globalSettings?.isEnabled && tiers.length > 0) {
-        const preferred = req.user.manualCustomerLevelOverride || req.user.loyaltyLevel;
-        const tier = tiers.find(tier => tier.name === preferred) || getCurrentTier(tiers, req.user.totalSpent || 0);
+        const tier = preferredActiveCustomerTier(req.user, tiers) || getCurrentTier(tiers, req.user.totalSpent || 0);
         // `getCurrentTier` can return nothing for an unmatched or inactive
         // lowest tier; that must not 500 the public route.
         loyaltyPercentValue = tier?.discountPercentage || 0;
@@ -330,6 +330,8 @@ async function searchProfessionals(
         rankingBoost: {
           $switch: { branches: boostBranches, default: defaultBoost },
         },
+        hourlyRateMissing: { $cond: [{ $and: [{ $isNumber: "$hourlyRate" }, { $gt: ["$hourlyRate", 0] }] }, 0, 1] },
+        hourlyRateSortKey: { $cond: [{ $isNumber: "$hourlyRate" }, "$hourlyRate", 0] },
         locationExactMatch: locationLower
           ? {
               $cond: [
@@ -347,10 +349,19 @@ async function searchProfessionals(
       },
     };
 
+    // FT4-4.1: the selected sort is applied in the DB before $skip/$limit,
+    // and every order ends on _id so consecutive pages never overlap or skip
+    // (ties on boost/createdAt used to be unordered between page requests).
+    // Price sorts use the recorded hourly rate; professionals without one go last.
+    const priceDirection = sortBy === "price_low" ? 1 : sortBy === "price_high" ? -1 : 0;
     const rankingSort = {
-      $sort: locationLower
-        ? { locationExactMatch: -1, rankingBoost: -1, createdAt: -1 }
-        : { rankingBoost: -1, createdAt: -1 },
+      $sort: priceDirection
+        ? { hourlyRateMissing: 1, hourlyRateSortKey: priceDirection, rankingBoost: -1, createdAt: -1, _id: 1 }
+        : sortBy === "newest"
+          ? { createdAt: -1, _id: 1 }
+          : locationLower
+            ? { locationExactMatch: -1, rankingBoost: -1, createdAt: -1, _id: 1 }
+            : { rankingBoost: -1, createdAt: -1, _id: 1 },
     };
 
     const projectStage = {
@@ -611,7 +622,10 @@ async function searchProjects(
     // (or the address fallback below) — never a substring of the project's
     // own address, which made every picked address return 0 projects.
     const locationValue = normalizeValue(location) || normalizeValue(geographicArea);
-    const hasGeoCoordinates = customerLatValue !== null && customerLonValue !== null;
+    // (0, 0) is the legacy placeholder stored for customers whose address was
+    // never geocoded — searching around it drops every project (FT3.2 #20).
+    const hasGeoCoordinates = customerLatValue !== null && customerLonValue !== null
+      && !(customerLatValue === 0 && customerLonValue === 0);
 
     const hasLocationFilter = Boolean(
       locationValue ||
@@ -639,7 +653,7 @@ async function searchProjects(
     let usedGeoSearch = false;
     let filteredResults: any[] | null = null;
 
-    if (customerLatValue !== null && customerLonValue !== null) {
+    if (hasGeoCoordinates && customerLatValue !== null && customerLonValue !== null) {
       usedGeoSearch = true;
       const nearLatitude = customerLatValue;
       const nearLongitude = customerLonValue;
@@ -868,55 +882,65 @@ async function searchProjects(
     const professionalMap = new Map(professionalsData.map((person: any) => [person._id.toString(), person]));
     const scheduleResults = new Map<string, { main: any; subprojects: any[]; matchesWindow: boolean }>();
 
-    if (startDateFrom || startDateTo) {
-      const hasDateWindow = true;
+    // The availability sort needs every candidate's earliest bookable date
+    // BEFORE the page slice (FT4-4.1), the same computation as a date window.
+    const hasDateWindow = Boolean(startDateFrom || startDateTo);
+    const earliestBookableByProject = new Map<string, number>();
+    if (hasDateWindow || sortBy === "availability") {
       const chunks: any[][] = [];
       for (let index = 0; index < dimensionCandidates.length; index += 8) chunks.push(dimensionCandidates.slice(index, index + 8));
       for (const chunk of chunks) {
         await Promise.all(chunk.map(async (project: any) => {
-          const professionalId = toObjectIdString(project.professionalId);
-          const professional = professionalId ? professionalMap.get(professionalId) : null;
-          if (!professional) return;
-          const timezone = resolveEffectiveScheduleTimeZone(professional);
-          const lowerDate = startDateFrom ? DateTime.fromISO(startDateFrom.toISOString().slice(0, 10), { zone: timezone }).startOf("day") : null;
-          const boundedProfessional = lowerDate && lowerDate.toMillis() > DateTime.now().setZone(timezone).startOf("day").toMillis()
-            ? { ...professional, companyBlockedRanges: [...(professional.companyBlockedRanges || []), { startDate: new Date(), endDate: lowerDate.minus({ milliseconds: 1 }).toUTC().toJSDate(), reason: "search-date-lower-bound" }] }
-            : professional;
-          const packages = Array.isArray(project.subprojects) ? project.subprojects : [];
-          const proposalsFor = async (subprojectIndex?: number) => {
-            const subproject = typeof subprojectIndex === "number" ? packages[subprojectIndex] : null;
-            const minQuantity = Math.max(1, Number(subproject?.pricing?.minOrderQuantity) || 1);
-            const quantity = isQuantityDerivedExecution(project, subprojectIndex) ? minQuantity : 1;
-            return buildProjectScheduleProposalsWithData(project, boundedProfessional, subprojectIndex, undefined, undefined, quantity);
-          };
-          const mainIndex = !project.executionDuration?.value && packages.length > 0 ? 0 : undefined;
-          const subprojectProposals = await Promise.all(packages.map((_subproject: any, index: number) => proposalsFor(index)));
-          // Reuse the subproject proposal for `main` when it is the same call.
-          const main = typeof mainIndex === "number"
-            ? subprojectProposals[mainIndex]
-            : await proposalsFor(mainIndex);
-          const availableDates = packages.length ? subprojectProposals : [main];
-          const matchesDate = availableDates.some((proposal: any) => {
-            if (!proposal?.earliestBookableDate) return false;
-            // A fallback date means the 180-day scan found nothing bookable; it
-            // must not satisfy the requested window.
-            if (proposal?._debug?.usedFallback) return false;
-            const localDay = DateTime.fromJSDate(new Date(proposal.earliestBookableDate), { zone: timezone }).toISODate();
-            if (!localDay) return false;
-            const lower = startDateFrom?.toISOString().slice(0, 10);
-            const upper = startDateTo?.toISOString().slice(0, 10);
-            return (!lower || localDay >= lower) && (!upper || localDay <= upper);
-          });
-          if (hasDateWindow && matchesDate) {
-            scheduleResults.set(project._id.toString(), { main, subprojects: subprojectProposals, matchesWindow: true });
-          } else if (hasDateWindow) {
-            scheduleResults.set(project._id.toString(), { main, subprojects: subprojectProposals, matchesWindow: false });
+          // One project's schedule failure must not fail the whole search: it
+          // gets no earliest date (sorted last) and no scheduleResults entry,
+          // so a date window filters it out; the card path retries it.
+          try {
+            const professionalId = toObjectIdString(project.professionalId);
+            const professional = professionalId ? professionalMap.get(professionalId) : null;
+            if (!professional) return;
+            const timezone = resolveEffectiveScheduleTimeZone(professional);
+            const lowerDate = startDateFrom ? DateTime.fromISO(startDateFrom.toISOString().slice(0, 10), { zone: timezone }).startOf("day") : null;
+            const boundedProfessional = lowerDate && lowerDate.toMillis() > DateTime.now().setZone(timezone).startOf("day").toMillis()
+              ? { ...professional, companyBlockedRanges: [...(professional.companyBlockedRanges || []), { startDate: new Date(), endDate: lowerDate.minus({ milliseconds: 1 }).toUTC().toJSDate(), reason: "search-date-lower-bound" }] }
+              : professional;
+            const packages = Array.isArray(project.subprojects) ? project.subprojects : [];
+            const proposalsFor = async (subprojectIndex?: number) => {
+              const subproject = typeof subprojectIndex === "number" ? packages[subprojectIndex] : null;
+              const minQuantity = Math.max(1, Number(subproject?.pricing?.minOrderQuantity) || 1);
+              const quantity = isQuantityDerivedExecution(project, subprojectIndex) ? minQuantity : 1;
+              return buildProjectScheduleProposalsWithData(project, boundedProfessional, subprojectIndex, undefined, undefined, quantity);
+            };
+            const mainIndex = !project.executionDuration?.value && packages.length > 0 ? 0 : undefined;
+            const subprojectProposals = await Promise.all(packages.map((_subproject: any, index: number) => proposalsFor(index)));
+            // Reuse the subproject proposal for `main` when it is the same call.
+            const main = typeof mainIndex === "number"
+              ? subprojectProposals[mainIndex]
+              : await proposalsFor(mainIndex);
+            const availableDates = packages.length ? subprojectProposals : [main];
+            const earliestBookable = earliestRealBookableMillis(availableDates);
+            if (earliestBookable !== null) earliestBookableByProject.set(project._id.toString(), earliestBookable);
+            const matchesDate = !hasDateWindow || availableDates.some((proposal: any) => {
+              if (!proposal?.earliestBookableDate) return false;
+              // A fallback date means the 180-day scan found nothing bookable; it
+              // must not satisfy the requested window.
+              if (proposal?._debug?.usedFallback) return false;
+              const localDay = DateTime.fromJSDate(new Date(proposal.earliestBookableDate), { zone: timezone }).toISODate();
+              if (!localDay) return false;
+              const lower = startDateFrom?.toISOString().slice(0, 10);
+              const upper = startDateTo?.toISOString().slice(0, 10);
+              return (!lower || localDay >= lower) && (!upper || localDay <= upper);
+            });
+            scheduleResults.set(project._id.toString(), { main, subprojects: subprojectProposals, matchesWindow: matchesDate });
+          } catch (error) {
+            if (process.env.NODE_ENV !== "production") console.warn("[SEARCH] Availability pre-pass failed", { projectId: project?._id?.toString?.(), error });
           }
         }));
       }
-      dimensionCandidates = dimensionCandidates.filter(
-        (project: any) => scheduleResults.get(project._id.toString())?.matchesWindow
-      );
+      if (hasDateWindow) {
+        dimensionCandidates = dimensionCandidates.filter(
+          (project: any) => scheduleResults.get(project._id.toString())?.matchesWindow
+        );
+      }
     }
 
     const candidateResults = dimensionCandidates;
@@ -1063,6 +1087,13 @@ async function searchProjects(
           },
         );
         baseResults = ranked.map(({ project }) => project);
+      } else if (isExplicitProjectSort(sortBy)) {
+        // Price / availability / newest over the full candidate set, then
+        // the page slice below (FT4-4.1).
+        baseResults = sortProjectsForSearch(baseResults, sortBy, {
+          priceModels,
+          earliestBookableMillis: (project: any) => earliestBookableByProject.get(project._id.toString()) ?? null,
+        });
       } else if (usedGeoSearch && sortBy === 'distance') {
         baseResults.sort((a: any, b: any) =>
           (a.geoDistanceMeters ?? Infinity) - (b.geoDistanceMeters ?? Infinity)
@@ -1150,8 +1181,9 @@ async function searchProjects(
           }
 
           // Get availability for each subproject (reuse pre-loaded professional)
-          const subprojectsWithAvailability = await Promise.all(
-            (project.subprojects || []).map(async (subproject: any, index: number) => {
+          const packages: any[] = project.subprojects || [];
+          const subprojectProposalsList = await Promise.all(
+            packages.map(async (subproject: any, index: number) => {
               try {
                 const subprojectProposals = cachedSchedule?.subprojects[index] ?? await buildProjectScheduleProposalsWithData(
                   project,
@@ -1169,26 +1201,38 @@ async function searchProjects(
                     executionDuration: subproject?.executionDuration,
                   });
                 }
-                return {
-                  ...subproject,
-                  firstAvailableDate: subprojectProposals?.earliestBookableDate || null,
-                  firstAvailableWindow: subprojectProposals?.earliestProposal
-                    ? {
-                      start: subprojectProposals.earliestProposal.start,
-                      end: subprojectProposals.earliestProposal.executionEnd || subprojectProposals.earliestProposal.end,
-                    }
-                    : null,
-                  shortestThroughputWindow: subprojectProposals?.shortestThroughputProposal
-                    ? {
-                      start: subprojectProposals.shortestThroughputProposal.start,
-                      end: subprojectProposals.shortestThroughputProposal.executionEnd || subprojectProposals.shortestThroughputProposal.end,
-                    }
-                    : null,
-                };
+                return { ok: true as const, proposals: subprojectProposals };
               } catch {
-                return subproject;
+                return { ok: false as const, proposals: null };
               }
             })
+          );
+          const subprojectsWithAvailability = packages.map((subproject: any, index: number) => {
+            const { ok, proposals: subprojectProposals } = subprojectProposalsList[index];
+            if (!ok) return subproject;
+            return {
+              ...subproject,
+              firstAvailableDate: subprojectProposals?.earliestBookableDate || null,
+              firstAvailableWindow: subprojectProposals?.earliestProposal
+                ? {
+                  start: subprojectProposals.earliestProposal.start,
+                  end: subprojectProposals.earliestProposal.executionEnd || subprojectProposals.earliestProposal.end,
+                }
+                : null,
+              shortestThroughputWindow: subprojectProposals?.shortestThroughputProposal
+                ? {
+                  start: subprojectProposals.shortestThroughputProposal.start,
+                  end: subprojectProposals.shortestThroughputProposal.executionEnd || subprojectProposals.shortestThroughputProposal.end,
+                }
+                : null,
+            };
+          });
+          // O2: the card's own date follows what the wizard books (a package
+          // when there are packages), not the package-less project proposal.
+          const cardProposals = cardScheduleProposal(
+            proposals,
+            subprojectProposalsList.map((entry) => entry.proposals),
+            packages.length > 0
           );
 
           return toSearchProjectCard({
@@ -1197,17 +1241,20 @@ async function searchProjects(
             projectAvgRating: projectRatings.avgRating,
             projectTotalReviews: projectRatings.totalReviews,
             subprojects: subprojectsWithAvailability,
-            firstAvailableDate: proposals?.earliestBookableDate || null,
-            firstAvailableWindow: proposals?.earliestProposal
+            // Cards show the bookable day in the professional's schedule zone,
+            // the zone the booking wizard uses, not the viewer's zone.
+            scheduleTimeZone: resolveEffectiveScheduleTimeZone(professional),
+            firstAvailableDate: cardProposals?.earliestBookableDate || null,
+            firstAvailableWindow: cardProposals?.earliestProposal
               ? {
-                start: proposals.earliestProposal.start,
-                end: proposals.earliestProposal.executionEnd || proposals.earliestProposal.end,
+                start: cardProposals.earliestProposal.start,
+                end: cardProposals.earliestProposal.executionEnd || cardProposals.earliestProposal.end,
               }
               : null,
-            shortestThroughputWindow: proposals?.shortestThroughputProposal
+            shortestThroughputWindow: cardProposals?.shortestThroughputProposal
               ? {
-                start: proposals.shortestThroughputProposal.start,
-                end: proposals.shortestThroughputProposal.executionEnd || proposals.shortestThroughputProposal.end,
+                start: cardProposals.shortestThroughputProposal.start,
+                end: cardProposals.shortestThroughputProposal.executionEnd || cardProposals.shortestThroughputProposal.end,
               }
               : null,
           });

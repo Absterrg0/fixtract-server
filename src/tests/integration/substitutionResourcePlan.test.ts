@@ -36,7 +36,7 @@ describeDb('per-day substitutions survive booking and reschedule contracts', () 
     await mongoose.connect(testUri!, { dbName: `ft3_substitution_${process.pid}_${Date.now().toString(36)}`, autoCreate: false, autoIndex: false });
     const availability = Object.fromEntries(['monday', 'tuesday', 'wednesday', 'thursday', 'friday'].map(key => [key, { available: true, startTime: '09:00', endTime: '17:00' }]));
     await mongoose.connection.collection('users').insertMany([
-      { _id: professional, name: 'Plan Pro', email: 'plan-pro@test.example', role: 'professional', professionalStatus: 'approved', businessInfo: { timezone: 'UTC' }, companyAvailability: availability },
+      { _id: professional, name: 'Plan Pro', email: 'plan-pro@test.example', role: 'professional', professionalStatus: 'approved', businessInfo: { timezone: 'Etc/UTC' }, companyAvailability: availability },
       { _id: employee, name: 'Plan Employee', email: 'plan-emp@test.example', role: 'employee', employee: { companyId: String(professional), isActive: true } },
       { _id: customer, name: 'Plan Customer', email: 'plan-customer@test.example', role: 'customer', location: { type: 'Point', coordinates: [4, 50], country: 'BE' } },
     ]);
@@ -159,7 +159,7 @@ describeDb('FT3 #22a exact case: substitution does not prolong a 10-day booking'
     await mongoose.connect(testUri!, { dbName: `ft3_22a_${process.pid}_${Date.now().toString(36)}`, autoCreate: false, autoIndex: false });
     const availability = Object.fromEntries(['monday', 'tuesday', 'wednesday', 'thursday', 'friday'].map(key => [key, { available: true, startTime: '09:00', endTime: '17:00' }]));
     await mongoose.connection.collection('users').insertMany([
-      { _id: a, name: 'Resource A', email: 'res-a-22a@test.example', role: 'professional', professionalStatus: 'approved', businessInfo: { timezone: 'UTC' }, companyAvailability: availability },
+      { _id: a, name: 'Resource A', email: 'res-a-22a@test.example', role: 'professional', professionalStatus: 'approved', businessInfo: { timezone: 'Etc/UTC' }, companyAvailability: availability },
       { _id: b, name: 'Resource B', email: 'res-b-22a@test.example', role: 'employee', employee: { companyId: String(a), isActive: true }, blockedDates: bBlocked.map((key) => ({ date: day(key), reason: 'Unavailable' })) },
       { _id: c, name: 'Resource C', email: 'res-c-22a@test.example', role: 'employee', employee: { companyId: String(a), isActive: true } },
       { _id: customer, name: 'Customer 22a', email: 'customer-22a@test.example', role: 'customer', location: { type: 'Point', coordinates: [4, 50], country: 'BE' } },
@@ -188,11 +188,13 @@ describeDb('FT3 #22a exact case: substitution does not prolong a 10-day booking'
 
     const plan = planSummary((window as any).resourcePlan);
     const daysOf = (id: Types.ObjectId) => plan.find((entry: any) => entry.resourceId === String(id))?.days ?? [];
-    // Every working day is staffed by two people, B never on its blocked days.
-    for (const key of tenWorkingDays) {
+    // Client rule (round 3b #22a): one resource every day plus a second one
+    // on ceil(10 x 70%) = 7 days, the team days as early as possible.
+    for (const [index, key] of tenWorkingDays.entries()) {
       const staff = [a, b, c].filter((id) => daysOf(id).includes(key));
-      expect(staff, key).toHaveLength(2);
+      expect(staff, key).toHaveLength(index < 7 ? 2 : 1);
     }
+    expect(daysOf(a)).toEqual(tenWorkingDays);
     for (const key of bBlocked) {
       expect(daysOf(b)).not.toContain(key);
       expect(daysOf(c)).toContain(key);

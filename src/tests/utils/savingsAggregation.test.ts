@@ -281,9 +281,20 @@ describe('per-payment discount ledger', () => {
     expect(single.complete).toBe(true);
   });
 
-  it('does not count an authorized non-milestone payment before completion', () => {
+  // FT3 #12 round 3b: a paid (captured) checkout counts once its intent
+  // succeeded; redeemed points no longer wait for the payout at completion.
+  it('counts a paid (authorized) non-milestone payment before completion', () => {
     const summary = aggregateRecordedSavings([{
       payment: { status: 'authorized', currency: 'EUR', stripePaymentIntentId: 'pi_1' },
+      paymentDiscountLedger: [entry('pi_1', undefined, 10)],
+    }]);
+    expect(summary.settledBookingCount).toBe(1);
+    expect(summary.groups).toHaveLength(1);
+  });
+
+  it('does not count a pending non-milestone payment', () => {
+    const summary = aggregateRecordedSavings([{
+      payment: { status: 'pending', currency: 'EUR', stripePaymentIntentId: 'pi_1' },
       paymentDiscountLedger: [entry('pi_1', undefined, 10)],
     }]);
     expect(summary.settledBookingCount).toBe(0);
@@ -296,4 +307,37 @@ it('recognizes a sparse referral-only snapshot without another discount or origi
   const summary = aggregateRecordedSavings([settled({ referralDiscountAmount: 12 })]);
   expect(summary.unrecordedBookingCount).toBe(0);
   expect(summary.groups[0]).toMatchObject({ totalRecorded: 12, recordedReferral: 12, referral: 12 });
+});
+
+describe('points of a legacy checkout confirmed before its webhook', () => {
+  const legacy = (overrides: Record<string, unknown> = {}) => ({
+    payment: {
+      status: 'authorized', currency: 'EUR', stripePaymentIntentId: 'pi_legacy',
+      discount: { loyaltyAmount: 5, pointsRedeemed: 20, pointsDiscountAmount: 20, originalAmount: 100 },
+      ...overrides,
+    },
+  });
+
+  it('keeps the other savings and leaves the points out until they are redeemed', () => {
+    const summary = aggregateRecordedSavings([legacy()]);
+    expect(summary.groups[0].byType).toMatchObject({ loyalty: 5, points: 0 });
+    expect(summary.groups[0].coverage).toBe('partial');
+    expect(summary.complete).toBe(false);
+  });
+
+  it('counts the points once the webhook deducted them for this intent', () => {
+    const summary = aggregateRecordedSavings([legacy({ pointsAppliedIntentId: 'pi_legacy' })]);
+    expect(summary.groups[0].byType).toMatchObject({ loyalty: 5, points: 20 });
+    expect(summary.complete).toBe(true);
+  });
+
+  it('counts reserved points at once: they left the wallet at checkout', () => {
+    const reserved = legacy();
+    (reserved.payment.discount as any).pointsReservationKey = 'redeem:b:1';
+    expect(aggregateRecordedSavings([reserved]).groups[0].byType.points).toBe(20);
+  });
+
+  it('counts the points of a completed legacy booking as before', () => {
+    expect(aggregateRecordedSavings([legacy({ status: 'completed' })]).groups[0].byType.points).toBe(20);
+  });
 });
