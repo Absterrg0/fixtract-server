@@ -29,6 +29,7 @@ import chatRouter from './routes/Chat';
 import warrantyClaimRouter from './routes/WarrantyClaim';
 import favoritesRouter from './routes/Favorites';
 import supportRouter from './routes/Support';
+import tutorialVideosRouter from './routes/TutorialVideos';
 
 const app: Express = express();
 
@@ -96,6 +97,7 @@ app.use('/api/chat', chatRouter);
 app.use('/api/warranty-claims', warrantyClaimRouter);
 app.use('/api/favorites', favoritesRouter);
 app.use('/api/support', supportRouter);
+app.use('/api/tutorial-videos', tutorialVideosRouter);
 
 // Unknown API routes must return JSON, not Express' HTML 404 page.
 app.use('/api', (_req: Request, res: Response) => {

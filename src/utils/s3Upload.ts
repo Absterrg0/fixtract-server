@@ -1,4 +1,4 @@
-import { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { Request } from 'express';
 import multer from 'multer';
@@ -154,7 +154,8 @@ export const uploadBufferToS3 = async (
   buffer: Buffer,
   key: string,
   contentType: string,
-  contentDisposition: string = 'inline'
+  contentDisposition: string = 'inline',
+  options: { cacheControl?: string } = {},
 ): Promise<string> => {
   try {
     const command = new PutObjectCommand({
@@ -163,6 +164,7 @@ export const uploadBufferToS3 = async (
       Body: buffer,
       ContentType: contentType,
       ContentDisposition: contentDisposition,
+      ...(options.cacheControl ? { CacheControl: options.cacheControl } : {}),
     });
     await s3Client.send(command);
     const encodedKey = key.split('/').map(encodeURIComponent).join('/');
@@ -190,6 +192,26 @@ export const deleteFromS3 = async (key: string): Promise<void> => {
   } catch (error) {
     console.error('❌ S3: Delete failed:', error);
     throw new UserFacingError(502, "We couldn't delete the stored file. Please try again.", 'UNAVAILABLE');
+  }
+};
+
+/** True when the S3 credentials and bucket are configured in the environment. */
+export const isS3Configured = (): boolean =>
+  Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY && process.env.S3_BUCKET_NAME);
+
+/**
+ * HeadObject existence check. Resolves false when the object is missing and
+ * rethrows any other S3 error (credentials, network) so callers can tell
+ * "not uploaded yet" apart from "S3 is unavailable".
+ */
+export const s3ObjectExists = async (key: string): Promise<boolean> => {
+  try {
+    await s3Client.send(new HeadObjectCommand({ Bucket: BUCKET_NAME, Key: key }));
+    return true;
+  } catch (error: any) {
+    const status = error?.$metadata?.httpStatusCode;
+    if (error?.name === 'NotFound' || error?.name === 'NoSuchKey' || status === 404) return false;
+    throw error;
   }
 };
 

@@ -44,6 +44,14 @@ S3_BUCKET_NAME=your_bucket_name
 FRONTEND_URL=http://localhost:3000
 ```
 
+Wizard tutorial videos live in the same private bucket under fixed keys
+(`src/constants/tutorialVideos.ts`): `tutorial-videos/onboarding-intro`,
+`project-step-1-basic-info`, `project-step-2-subprojects` and
+`project-step-3-extra-options`, each as `.mp4` plus a `.jpg` poster.
+Upload them once per bucket with `npm run upload:tutorial-videos -- <dir>`
+(the dir holds the 8 files under those basenames). `GET /api/tutorial-videos`
+presigns them and returns `null` for any video that is not uploaded.
+
 3) Run the server (traditional long-lived process)
 ```bash
 npm run build && npm start
