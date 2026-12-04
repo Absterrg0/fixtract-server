@@ -247,10 +247,13 @@ export const utcDaysUntil = (value: Date | string | undefined | null, now: Date 
 export const retryPendingRefundInvoices = async (now = new Date()): Promise<void> => {
   const Booking = (await import('../models/booking')).default;
   // A remainder payout that failed after a partial refund is retried here too.
+  // QA1 F2: a failed attempt keeps "partially_refunded" now, so it is found
+  // again; the booking states are the ones payOutPartialRefundRemainder pays.
   const owed = await Booking.find({
-    status: 'cancelled',
+    status: { $in: ['cancelled', 'refunded', 'completed'] },
     'payment.status': 'partially_refunded',
     'payment.stripeTransferId': { $in: [null, ''] },
+    'payment.transferStatus': { $ne: 'succeeded' },
     'payment.refundedAt': { $lte: new Date(now.getTime() - 10 * 60 * 1000) },
   }).select('_id').limit(200);
   for (const candidate of owed) await payOutPartialRefundRemainder(String(candidate._id));

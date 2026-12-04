@@ -73,6 +73,8 @@ export interface IPayment extends Document {
   vatBreakdown?: VatBreakdownLine[];
   platformCommission?: number;
   professionalPayout?: number;
+  /** QA1 N4: the professional's net price after a partial refund (what the transfer pays, before VAT). */
+  professionalPayoutAfterRefund?: number;
   extraCostAmount?: number;
   extraCostCustomerNetAmount?: number;
   extraCostVatAmount?: number;
@@ -260,6 +262,7 @@ const PaymentSchema = new Schema<IPayment>(
     }],
     platformCommission: { type: Number },
     professionalPayout: { type: Number },
+    professionalPayoutAfterRefund: { type: Number, min: 0 },
     extraCostAmount: { type: Number },
     extraCostCustomerNetAmount: { type: Number },
     extraCostVatAmount: { type: Number },

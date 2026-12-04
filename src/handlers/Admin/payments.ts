@@ -10,7 +10,7 @@ import {
 } from '../../services/invoiceArtifacts';
 import { presignS3Url } from '../../utils/s3Upload';
 import { parseFlexibleNumber } from '../../utils/vatManagement';
-import { buildOversightTransferStatusExpression, canRetryTransfer, getTransferStatus } from '../../utils/paymentSafety';
+import { buildOversightTransferStatusExpression, canPayOutPartialRefundRemainder, canRetryTransfer, getTransferStatus } from '../../utils/paymentSafety';
 import { auditLog } from '../../utils/auditLogger';
 import { maskAnonymizedUser } from '../../utils/accountAnonymity';
 
@@ -199,6 +199,11 @@ export const capturePayment = async (req: Request, res: Response) => {
 
     const transferStatus = getTransferStatus(payment);
     const retryingFailedTransfer = canRetryTransfer({
+      status: payment.status,
+      transferStatus,
+      stripeTransferId: payment.stripeTransferId,
+      metadata: payment.metadata,
+    }) || canPayOutPartialRefundRemainder({
       status: payment.status,
       transferStatus,
       stripeTransferId: payment.stripeTransferId,

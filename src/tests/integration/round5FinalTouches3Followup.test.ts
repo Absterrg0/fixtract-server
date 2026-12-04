@@ -245,16 +245,17 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     );
     const booking = await Booking.findById(id);
     // Before: the max was the last checkout's customer net (519.63 in ft3f-05).
-    expect(maxRefundOffer(booking)).toBe(1000);
+    // QA1 F3: the offer is cash incl. VAT, so 2 x 500 + 21 % = 1210.
+    expect(maxRefundOffer(booking)).toBe(1210);
     await CancellationRequest.create({ booking: id, requestedBy: customerId, requestedRole: 'customer', status: 'pending', reason: 'Poor communication' });
 
     const tooHigh = response();
-    await professionalRespondToCancellation({ user: { _id: professionalId }, params: { bookingId: String(id) }, body: { decision: 'counter', amount: 1000.01 } } as any, tooHigh);
+    await professionalRespondToCancellation({ user: { _id: professionalId }, params: { bookingId: String(id) }, body: { decision: 'counter', amount: 1210.01 } } as any, tooHigh);
     expect(tooHigh.statusCode).toBe(400);
-    expect(tooHigh.body.data.maxCounterOffer).toBe(1000);
+    expect(tooHigh.body.data.maxCounterOffer).toBe(1210);
 
     const both = response();
-    await professionalRespondToCancellation({ user: { _id: professionalId }, params: { bookingId: String(id) }, body: { decision: 'counter', amount: 1000 } } as any, both);
+    await professionalRespondToCancellation({ user: { _id: professionalId }, params: { bookingId: String(id) }, body: { decision: 'counter', amount: 1210 } } as any, both);
     expect(both.statusCode).toBe(200);
 
     // Accepted: the completed (paid) Voorschot is never refunded and is paid
@@ -375,6 +376,8 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     const stored: any = await Booking.findById(id).lean();
     expect(stored.milestonePayments[1].status).toBe('pending');
     expect(stored.milestonePayments[1].paidAt).toBeUndefined();
+    // QA1 N6: an intent that is already canceled is not cancelled again.
+    expect(stripeMocks.intentCancel).not.toHaveBeenCalled();
   });
 
   const seedOpenCheckout = async () => {

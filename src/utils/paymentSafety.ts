@@ -70,7 +70,21 @@ export const canRetryTransfer = (payment: {
   transferStatus?: TransferStatus;
   stripeTransferId?: string;
   metadata?: { transferFailed?: boolean };
-}): boolean => payment.status === 'completed' && getTransferStatus(payment) === 'failed';
+}): boolean => (payment.status === 'completed' || payment.status === 'partially_refunded')
+  && getTransferStatus(payment) === 'failed';
+
+/**
+ * QA1 F2: a partially refunded payment whose remainder was never paid out
+ * (failed, or never attempted) can be released by an admin.
+ */
+export const canPayOutPartialRefundRemainder = (payment: {
+  status?: string;
+  transferStatus?: TransferStatus;
+  stripeTransferId?: string;
+  metadata?: { transferFailed?: boolean };
+}): boolean => payment.status === 'partially_refunded'
+  && !payment.stripeTransferId
+  && getTransferStatus(payment) !== 'succeeded';
 
 /** Never substitute a customer-facing amount for the professional payout. */
 export const requireProfessionalPayout = (payment: {

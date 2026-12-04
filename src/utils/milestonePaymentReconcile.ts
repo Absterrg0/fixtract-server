@@ -287,6 +287,13 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
       if (reopened.modifiedCount === 1) {
         outcome.reopened.push(index);
         console.warn(`[RECONCILE] Booking ${booking._id} milestone ${index} was marked paid but intent ${ownIntentId} is ${ownIntent.status}; reopened for payment.`);
+        // QA1 N6: the never-paid checkout must not stay payable next to the
+        // new one the customer gets for the reopened milestone. Best effort.
+        if (ownIntentId && ownIntent.status !== 'canceled') {
+          await Promise.resolve().then(() => stripe.paymentIntents.cancel(ownIntentId)).catch((cancelError: any) => {
+            console.warn(`[RECONCILE] Could not cancel the never-paid intent ${ownIntentId}:`, cancelError?.message || cancelError);
+          });
+        }
         continue;
       }
     }
