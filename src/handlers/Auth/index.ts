@@ -27,6 +27,7 @@ import {
 } from "../../utils/adminRbac/roleAccess";
 import type { AdminPermissionLevels } from "../../utils/adminRbac/types";
 import { sendHandlerError } from '../../utils/handlerErrors';
+import { isSessionRevokedByPasswordChange } from '../../utils/passwordReset';
 
 function adminAccessFields(
   user: { role?: string; adminRole?: string; adminPermissionLevels?: any; timeZone?: string },
@@ -509,9 +510,9 @@ export const getMe = async (req: Request, res: Response, next: NextFunction) => 
       return res.status(200).json({ success: true, authenticated: false, user: null });
     }
 
-    let decoded: { id: string } | null = null;
+    let decoded: { id: string; iat?: number } | null = null;
     try {
-      decoded = jwt.verify(token, process.env.JWT_SECRET!) as { id: string };
+      decoded = jwt.verify(token, process.env.JWT_SECRET!) as { id: string; iat?: number };
     } catch (err) {
       // Invalid token: clear cookie and return unauthenticated
       const isProduction = process.env.NODE_ENV === 'production';
@@ -526,7 +527,8 @@ export const getMe = async (req: Request, res: Response, next: NextFunction) => 
 
     const user = await User.findById(decoded.id).select('-password');
 
-    if (!user) {
+    // A password reset revokes sessions issued before it.
+    if (!user || isSessionRevokedByPasswordChange(decoded, user)) {
       // No user for token: clear cookie and return unauthenticated
       const isProduction = process.env.NODE_ENV === 'production';
       res.clearCookie('auth-token', {
