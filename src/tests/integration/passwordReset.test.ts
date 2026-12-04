@@ -28,11 +28,24 @@ describe('isSessionRevokedByPasswordChange', () => {
   it('keeps sessions when no reset happened', () => {
     expect(isSessionRevokedByPasswordChange({ iat: 1 }, {})).toBe(false);
   });
-  it('revokes tokens issued before the reset and keeps later ones', () => {
+  it('keeps only sessions bound to the current credential state', () => {
+    const changedAt = new Date('2026-12-04T10:00:00.500Z');
+    const seconds = Math.floor(changedAt.getTime() / 1000);
+    // A login after the reset carries the reset's marker, also in its second.
+    expect(isSessionRevokedByPasswordChange({ iat: seconds, pwv: changedAt.getTime() }, { passwordChangedAt: changedAt })).toBe(false);
+    // Issued at 10:00:00.100 against the old password (or a login whose
+    // password check began before the reset): revoked, even in the same second.
+    expect(isSessionRevokedByPasswordChange({ iat: seconds, pwv: 0 }, { passwordChangedAt: changedAt })).toBe(true);
+    expect(isSessionRevokedByPasswordChange({ iat: seconds + 60, pwv: 0 }, { passwordChangedAt: changedAt })).toBe(true);
+    const earlierReset = new Date('2026-12-01T08:00:00.000Z').getTime();
+    expect(isSessionRevokedByPasswordChange({ iat: seconds + 60, pwv: earlierReset }, { passwordChangedAt: changedAt })).toBe(true);
+  });
+  it('treats tokens without a credential marker by their issue time', () => {
     const changedAt = new Date('2026-12-04T10:00:00.500Z');
     const seconds = Math.floor(changedAt.getTime() / 1000);
     expect(isSessionRevokedByPasswordChange({ iat: seconds - 1 }, { passwordChangedAt: changedAt })).toBe(true);
-    expect(isSessionRevokedByPasswordChange({ iat: seconds }, { passwordChangedAt: changedAt })).toBe(false);
+    // Same second as the reset: cannot tell, so revoked (new logins carry pwv).
+    expect(isSessionRevokedByPasswordChange({ iat: seconds }, { passwordChangedAt: changedAt })).toBe(true);
     expect(isSessionRevokedByPasswordChange({ iat: seconds + 60 }, { passwordChangedAt: changedAt })).toBe(false);
     expect(isSessionRevokedByPasswordChange({}, { passwordChangedAt: changedAt })).toBe(true);
   });
@@ -175,7 +188,14 @@ describeDb('forgot / reset password (real Mongo)', () => {
       headers: { cookie: `auth-token=${oldSession}` },
     });
     expect(meOld.status).toBe(401);
-    const freshSession = generateToken(userId);
+    // Signed now, but bound to the credential state before the reset (a
+    // login whose password check began before the reset committed).
+    const staleLogin = generateToken(userId, null);
+    const meStale = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { cookie: `auth-token=${staleLogin}` },
+    });
+    expect(meStale.status).toBe(401);
+    const freshSession = generateToken(userId, user!.passwordChangedAt);
     const meNew = await fetch(`${baseUrl}/api/auth/me`, {
       headers: { cookie: `auth-token=${freshSession}` },
     });
@@ -183,6 +203,33 @@ describeDb('forgot / reset password (real Mongo)', () => {
 
     const login = await post('/login', { email: 'jan@example.com', password: 'newpass1' });
     expect(login.status).toBe(200);
+    const loginCookie = String(login.headers.get('set-cookie') || '');
+    const loginToken = /auth-token=([^;]+)/.exec(loginCookie)?.[1];
+    expect(loginToken).toBeTruthy();
+    const meLogin = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { cookie: `auth-token=${loginToken}` },
+    });
+    expect((await meLogin.json()).authenticated).toBe(true);
+  });
+
+  it('redeems a token once when two resets race with different passwords', async () => {
+    await post('/forgot-password', { email: 'jan@example.com' });
+    const token = tokenFromLastEmail();
+    const [first, second] = await Promise.all([
+      post('/reset-password', { token, newPassword: 'racepass1' }),
+      post('/reset-password', { token, newPassword: 'racepass2' }),
+    ]);
+    const outcomes = [first, second];
+    const succeeded = outcomes.filter((res) => res.status === 200);
+    const rejected = outcomes.filter((res) => res.status === 400);
+    expect(succeeded).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((await rejected[0].json()).code).toBe('INVALID_RESET_TOKEN');
+    const winner = succeeded[0] === first ? 'racepass1' : 'racepass2';
+    const loser = winner === 'racepass1' ? 'racepass2' : 'racepass1';
+    const user = await User.findById(userId).select('+password').lean();
+    expect(await bcrypt.compare(winner, user!.password!)).toBe(true);
+    expect(await bcrypt.compare(loser, user!.password!)).toBe(false);
   });
 
   it('rejects an expired token', async () => {

@@ -39,19 +39,27 @@ export function buildPasswordResetUrl(token: string): string {
 }
 
 /**
- * A JWT issued before the last password reset is no longer accepted, so a
- * reset signs out every other session. `iat` has second precision: a token
- * issued in the same second as the reset (the new login) stays valid.
+ * A session issued against an earlier password is no longer accepted, so a
+ * reset signs out every other session. Sessions carry `pwv`, the
+ * passwordChangedAt (ms, 0 = never reset) their login read together with the
+ * password hash it checked: any other value means the password changed after
+ * that check began (a reset in the same second, or one committed while the
+ * login was comparing the old password), and the session is revoked.
+ * Tokens issued before `pwv` existed fall back to their second-precision
+ * `iat`; one issued in the reset's second is revoked as well (every new login
+ * carries `pwv`, so this no longer rejects a legitimate login).
  */
 export function isSessionRevokedByPasswordChange(
-  decoded: { iat?: number } | null | undefined,
+  decoded: { iat?: number; pwv?: unknown } | null | undefined,
   user: { passwordChangedAt?: Date | string | null } | null | undefined,
 ): boolean {
   const changedAt = user?.passwordChangedAt ? new Date(user.passwordChangedAt).getTime() : NaN;
   if (!Number.isFinite(changedAt)) return false;
+  const version = decoded?.pwv;
+  if (typeof version === "number" && Number.isFinite(version)) return version !== changedAt;
   const issuedAt = decoded?.iat;
   if (typeof issuedAt !== "number" || !Number.isFinite(issuedAt)) return true;
-  return issuedAt < Math.floor(changedAt / 1000);
+  return issuedAt <= Math.floor(changedAt / 1000);
 }
 
 type ResetEmailCopy = {

@@ -368,7 +368,7 @@ export const SignUp = async (req: Request, res: Response, next: NextFunction) =>
     }
 
     // Generate token
-    const token = generateToken(user._id as mongoose.Types.ObjectId);
+    const token = generateToken(user._id as mongoose.Types.ObjectId, (user as any).passwordChangedAt);
 
     // Set httpOnly cookie
     setTokenCookie(res, token);
@@ -449,7 +449,8 @@ export const LogIn = async (req: Request, res: Response, next: NextFunction) => 
     }
 
     // Generate token
-    const token = generateToken(userExists._id as mongoose.Types.ObjectId);
+    // Bound to the credential state read with the hash checked above.
+    const token = generateToken(userExists._id as mongoose.Types.ObjectId, userExists.passwordChangedAt);
 
     // Prepare user response (same shape as /auth/me so login hydrates the full
     // customer/professional profile, including address fields and the effective
