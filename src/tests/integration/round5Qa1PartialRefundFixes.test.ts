@@ -880,6 +880,77 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     expect(await StripeEvent.countDocuments({ 'reconciliation.paymentIntentId': 'pi_other', 'reconciliation.resolvedAt': null })).toBe(1);
   });
 
+  // Legacy orphans: PaymentIntents created before checkouts carried a milestone tag.
+  const phase = (order: number, intentId: string | null, status = 'paid') => ({ title: `Phase ${order}`, amount: 500, order,
+    dueCondition: 'on_milestone_start', status, workStatus: status === 'paid' ? 'in_progress' : 'pending',
+    ...(intentId ? { paidStripePaymentIntentId: intentId, stripePaymentIntentId: intentId } : {}) });
+  const pendingRow = (id: Types.ObjectId, index: number, intentId: string, totalWithVat = 605) => paymentRow(id, {
+    milestoneIndex: index, status: 'pending', stripePaymentIntentId: intentId,
+    amount: 500, netAmount: 500, vatAmount: totalWithVat - 500, vatRate: 21, totalWithVat, professionalPayout: 500 });
+  const orphanItem = (id: Types.ObjectId, intentId: string) => StripeEvent.create({
+    eventId: `reconciliation:superseded_payment_intent_succeeded:${intentId}`, eventType: 'payment_intent.succeeded', status: 'processed',
+    reconciliation: { required: true, reason: 'superseded_payment_intent_succeeded', bookingId: id, paymentIntentId: intentId, detectedAt: new Date() } });
+  const mockIntents = (id: Types.ObjectId, paid: Record<string, { amount: number; milestoneIndex?: string }>) =>
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => (paid[intentId]
+      ? { id: intentId, status: 'succeeded', amount: paid[intentId].amount, currency: 'eur', latest_charge: `ch_${intentId}`,
+        metadata: { bookingId: String(id), ...(paid[intentId].milestoneIndex ? { milestoneIndex: paid[intentId].milestoneIndex } : {}) } }
+      : { id: intentId, status: 'requires_payment_method', amount: 60500, currency: 'eur', metadata: { bookingId: String(id) } }));
+  const v0Payment = { status: 'authorized', milestoneIndex: 0, stripePaymentIntentId: 'pi_v0', amount: 200, netAmount: 200, vatAmount: 42, vatRate: 21, totalWithVat: 242, professionalPayout: 200 };
+
+  it('CR5 legacy: an untagged paid orphan with a unique amount is recorded on the only unrecorded milestone', async () => {
+    const id = await milestoneBooking([voorschot(), phase(1, 'pi_unpaid'), phase(2, null, 'pending')], v0Payment);
+    await voorschotRow(id);
+    await pendingRow(id, 1, 'pi_unpaid');
+    await orphanItem(id, 'pi_legacy');
+    mockIntents(id, { pi_legacy: { amount: 60500 } });
+    const outcome = await reconcileMilestonePayments(String(id));
+    expect(outcome).toMatchObject({ recorded: [1], reopened: [], unresolved: [] });
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.milestonePayments[1]).toMatchObject({ status: 'paid', paidStripePaymentIntentId: 'pi_legacy' });
+    expect(await Payment.findOne({ booking: id, milestoneIndex: 1 }).lean()).toMatchObject({ status: 'authorized', stripePaymentIntentId: 'pi_legacy', stripeChargeId: 'ch_pi_legacy' });
+    expect(await StripeEvent.countDocuments({ 'reconciliation.paymentIntentId': 'pi_legacy', 'reconciliation.resolvedAt': null })).toBe(0);
+  });
+
+  it('CR5 legacy: an untagged orphan is not used when two unrecorded milestones cost the same', async () => {
+    const id = await milestoneBooking([voorschot(), phase(1, 'pi_unpaid1'), phase(2, 'pi_unpaid2')], v0Payment);
+    await voorschotRow(id);
+    await pendingRow(id, 1, 'pi_unpaid1');
+    await pendingRow(id, 2, 'pi_unpaid2');
+    await orphanItem(id, 'pi_legacy_tie');
+    mockIntents(id, { pi_legacy_tie: { amount: 60500 } });
+    const outcome = await reconcileMilestonePayments(String(id));
+    expect(outcome).toMatchObject({ recorded: [], reopened: [], unresolved: [1, 2] });
+    expect(await Payment.countDocuments({ booking: id, stripePaymentIntentId: 'pi_legacy_tie' })).toBe(0);
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.milestonePayments.map((m: any) => m.paidStripePaymentIntentId)).toEqual(['pi_v0', 'pi_unpaid1', 'pi_unpaid2']);
+    expect(await StripeEvent.countDocuments({ 'reconciliation.paymentIntentId': 'pi_legacy_tie', 'reconciliation.resolvedAt': null })).toBe(1);
+  });
+
+  it('CR5 legacy: two untagged orphans with the same amount leave the milestone unresolved', async () => {
+    const id = await milestoneBooking([voorschot(), phase(1, 'pi_unpaid'), phase(2, null, 'pending')], v0Payment);
+    await voorschotRow(id);
+    await pendingRow(id, 1, 'pi_unpaid');
+    await orphanItem(id, 'pi_legacy_a');
+    await orphanItem(id, 'pi_legacy_b');
+    mockIntents(id, { pi_legacy_a: { amount: 60500 }, pi_legacy_b: { amount: 60500 } });
+    const outcome = await reconcileMilestonePayments(String(id));
+    expect(outcome).toMatchObject({ recorded: [], reopened: [], unresolved: [1] });
+    expect(await Payment.findOne({ booking: id, milestoneIndex: 1 }).lean()).toMatchObject({ status: 'pending', stripePaymentIntentId: 'pi_unpaid' });
+    expect(await StripeEvent.countDocuments({ 'reconciliation.resolvedAt': null, 'reconciliation.bookingId': id })).toBe(2);
+  });
+
+  it('CR5 legacy: a tagged orphan of another milestone is still never adopted', async () => {
+    const id = await milestoneBooking([voorschot(), phase(1, 'pi_unpaid'), phase(2, null, 'pending')], v0Payment);
+    await voorschotRow(id);
+    await pendingRow(id, 1, 'pi_unpaid');
+    await orphanItem(id, 'pi_tagged');
+    mockIntents(id, { pi_tagged: { amount: 60500, milestoneIndex: '2' } });
+    const outcome = await reconcileMilestonePayments(String(id));
+    expect(outcome).toMatchObject({ recorded: [], reopened: [], unresolved: [1] });
+    expect(await Payment.countDocuments({ booking: id, stripePaymentIntentId: 'pi_tagged' })).toBe(0);
+    expect(await StripeEvent.countDocuments({ 'reconciliation.paymentIntentId': 'pi_tagged', 'reconciliation.resolvedAt': null })).toBe(1);
+  });
+
   it('CR5: reconciliation finishes a repair whose Payment row was settled before the booking write failed', async () => {
     const id = await milestoneBooking([
       voorschot(),

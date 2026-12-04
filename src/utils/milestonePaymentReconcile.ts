@@ -286,6 +286,10 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
     Boolean(intent && intent.status === 'succeeded' && intent.metadata?.bookingId === String(booking._id)
       && [null, index].includes(intentMilestoneIndex(intent)));
 
+  const unrecordedAtStart = milestones
+    .map((milestone, index) => (milestone?.status === 'paid' && !milestoneChargeRecorded(booking, rows, index) ? index : -1))
+    .filter((index) => index >= 0);
+
   for (let index = 0; index < milestones.length; index += 1) {
     const milestone = milestones[index];
     if (milestone?.status !== 'paid') continue;
@@ -323,6 +327,24 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
       if (match.length === 1) {
         recorded = await recordMilestoneCharge(booking._id, index, match[0]);
         if (recorded) orphans.splice(orphans.indexOf(match[0]), 1);
+      } else if (match.length === 0 && Number.isFinite(expected) && expected > 0) {
+        // Older payments: PaymentIntents created before checkouts carried a
+        // `milestoneIndex` have no milestone tag (BK-2026-000152), so the rule
+        // above can never match them. Such an untagged paid intent is used
+        // only when nothing else could claim it: it is the only untagged
+        // orphan with this milestone's amount, and this is the only paid
+        // milestone without a recorded charge that costs that amount.
+        // Anything ambiguous is left for an operator.
+        const sameAmount = (amount: number) => Math.abs(amount - expected) < 0.01;
+        const legacy = orphans.filter((intent) => intentMilestoneIndex(intent) === null
+          && sameAmount(intentAmount(intent)));
+        const rivals = unrecordedAtStart.filter((other) => other !== index
+          && !outcome.recorded.includes(other)
+          && sameAmount(Number(rows.find((candidate) => Number(candidate.milestoneIndex) === other)?.totalWithVat)));
+        if (legacy.length === 1 && rivals.length === 0) {
+          recorded = await recordMilestoneCharge(booking._id, index, legacy[0]);
+          if (recorded) orphans.splice(orphans.indexOf(legacy[0]), 1);
+        }
       }
     }
     if (recorded) {
