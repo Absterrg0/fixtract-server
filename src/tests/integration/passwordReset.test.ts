@@ -122,7 +122,7 @@ describeDb('forgot / reset password (real Mongo)', () => {
     const [to, subject, html, meta] = sendEmailMock.mock.calls[0] as unknown as [string, string, string, Record<string, unknown>];
     expect(to).toBe('jan@example.com');
     expect(subject).toBe('Réinitialisez votre mot de passe Fixtract');
-    expect(html).toContain('https:&#x2F;&#x2F;staging.fixtract.test&#x2F;reset-password?token=');
+    expect(html).toContain(`https://staging.fixtract.test/reset-password?token=${token}`);
     expect(meta).toMatchObject({ template: 'password_reset', redactLogUrls: true });
 
     const stored = await User.findById(userId)

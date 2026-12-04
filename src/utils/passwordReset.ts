@@ -104,7 +104,14 @@ export function buildPasswordResetEmail(params: {
   locale: MessageLocale;
 }): { subject: string; html: string } {
   const copy = RESET_EMAIL_COPY[params.locale] || RESET_EMAIL_COPY.en;
-  const safeUrl = escapeHtml(params.resetUrl);
+  // Attribute escaping only (no "/" entities): the email log redactor must
+  // still recognise the URL to strip the token from development logs.
+  const safeUrl = params.resetUrl
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#x27;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
   const html = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
       <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); padding: 30px; border-radius: 10px 10px 0 0; text-align: center;">
