@@ -97,6 +97,8 @@ export interface IBookingMilestone extends IQuotationMilestone {
   payoutPendingVat?: number;
   /** Connected account the pending attempt was sent to (a retry must not change it). */
   payoutPendingDestination?: string;
+  /** Settled amount (minor units) of the milestone's charge for the pending attempt. */
+  payoutPendingSettled?: number;
   /** Set when Stripe reversed (or failed) payoutTransferId; the payout is due again. */
   payoutReversedAt?: Date;
   payoutReversedTransferIds?: string[];
@@ -1151,6 +1153,7 @@ const BookingSchema = new Schema({
     payoutPendingGross: { type: Number, min: 0 },
     payoutPendingVat: { type: Number, min: 0 },
     payoutPendingDestination: { type: String },
+    payoutPendingSettled: { type: Number, min: 0 },
     payoutReversedAt: { type: Date },
     payoutReversedTransferIds: { type: [String], default: undefined },
     stripeClientSecret: { type: String },

@@ -15,6 +15,7 @@ import {
   ensureRefundInvoices,
   isBookingStarted,
   leavesBillableRemainder,
+  payOutPartialRefundRemainder,
   pruneFutureResourcePlanDays,
   retainPastBookingCalendar,
 } from '../../utils/refundFinalization';
@@ -967,6 +968,8 @@ export const resolveDispute = async (req: Request, res: Response) => {
               await retainPastBookingCalendar(resolvedBooking);
             }
             waitUntil(ensureRefundInvoices(String(resolvedBooking._id)));
+            // Point 5 round 5: the rest of the professional's share is paid out.
+            waitUntil(payOutPartialRefundRemainder(String(resolvedBooking._id)));
           } else {
             await releaseBookingCalendar(booking._id);
           }

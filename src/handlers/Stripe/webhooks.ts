@@ -508,6 +508,17 @@ async function repairPaymentRow(bookingId: string, paymentIntent: Stripe.Payment
 }
 
 /**
+ * Apply a PaymentIntent that succeeded on Stripe exactly as its
+ * payment_intent.succeeded webhook would (19E round 5: used by the payment
+ * reconciliation when the confirm call and the webhook both missed it).
+ * Idempotent with the webhook and confirmPayment.
+ */
+export async function settleSucceededPaymentIntent(paymentIntent: Stripe.PaymentIntent): Promise<void> {
+  if (paymentIntent.status !== 'succeeded') return;
+  await handlePaymentIntentSucceeded(paymentIntent, `reconcile:${paymentIntent.id}`);
+}
+
+/**
  * Handle payment_intent.succeeded event
  */
 async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent, eventId: string) {
@@ -644,12 +655,17 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent,
         // The writer that won (usually confirmPayment) never applies the
         // checkout benefits and may have stopped before the Payment row or
         // the ledger write; each step is idempotent.
+        // 19E round 5: the ledger entry is this charge's durable record; write
+        // it before the row repair, so a failing row write can never leave a
+        // paid milestone without any recorded charge.
+        await recordPaymentDiscountSnapshot(booking._id, booking.payment, paymentIntent.id, now);
         await repairPaymentRow(bookingId, paymentIntent);
         await applyPaidCheckoutBenefits(bookingId, paymentIntent.id, now);
-        await recordPaymentDiscountSnapshot(booking._id, booking.payment, paymentIntent.id, now);
         return;
       }
 
+      // 19E round 5: durable charge record first (see above).
+      await recordPaymentDiscountSnapshot(booking._id, booking.payment, paymentIntent.id, now);
       // Upsert: a promotion that stopped after creating the Booking left no row.
       await upsertPaymentRow(
         updated,
@@ -708,11 +724,11 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent,
       // confirmPayment flips the status but never applies the checkout
       // benefits, and any earlier writer may have stopped before the Payment
       // row or a benefit: finish what is missing (each step is idempotent).
+      // Duplicate delivery, Stripe retry or confirmPayment won the race: record
+      // the discount snapshot if it is still missing (idempotent), first (19E).
+      await recordPaymentDiscountSnapshot(booking._id, booking.payment, paymentIntent.id, now);
       await repairPaymentRow(bookingId, paymentIntent);
       await applyPaidCheckoutBenefits(bookingId, paymentIntent.id, now);
-      // Duplicate delivery, Stripe retry or confirmPayment won the race: record
-      // the discount snapshot if it is still missing (idempotent).
-      await recordPaymentDiscountSnapshot(booking._id, booking.payment, paymentIntent.id, now);
     }
   } finally {
     // A previous writer or retry may already have settled this milestone.

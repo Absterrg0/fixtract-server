@@ -148,6 +148,32 @@ export const retainPastBookingCalendar = async (booking: any): Promise<void> => 
  * existing artifacts are never regenerated, retries converge, and a stale
  * generation claim recovers through the shared machinery. Never throws.
  */
+/**
+ * Point 5 round 5: a partial refund that ends the booking leaves the rest of
+ * the professional's share (their price minus the refund) to be paid out; it
+ * used to stay "Pending" with nothing transferred. Idempotent: a recorded
+ * transfer is never repeated.
+ */
+export const payOutPartialRefundRemainder = async (bookingId: string): Promise<void> => {
+  try {
+    const Booking = (await import('../models/booking')).default;
+    const booking: any = await Booking.findById(bookingId).select('status payment.status payment.stripeTransferId payment.transferStatus');
+    if (!booking || booking.payment?.status !== 'partially_refunded') return;
+    if (booking.payment.stripeTransferId || booking.payment.transferStatus === 'succeeded') return;
+    if (!['cancelled', 'refunded', 'completed'].includes(String(booking.status))) return;
+    const { captureAndTransferPayment } = await import('../handlers/Stripe/payment');
+    const result = await captureAndTransferPayment(bookingId);
+    if (!result.success) {
+      console.error(`Partial-refund remainder payout failed for booking ${bookingId}:`, result.error);
+    }
+  } catch (error) {
+    console.error(
+      `Partial-refund remainder payout failed for booking ${bookingId}:`,
+      error instanceof Error ? error.message : error,
+    );
+  }
+};
+
 export const ensureRefundInvoices = async (bookingId: string): Promise<void> => {
   try {
     const startedAt = new Date();
@@ -220,6 +246,14 @@ export const utcDaysUntil = (value: Date | string | undefined | null, now: Date 
 /** Drain due durable retries in stable pages; a busy attempt moves into the future. */
 export const retryPendingRefundInvoices = async (now = new Date()): Promise<void> => {
   const Booking = (await import('../models/booking')).default;
+  // A remainder payout that failed after a partial refund is retried here too.
+  const owed = await Booking.find({
+    status: 'cancelled',
+    'payment.status': 'partially_refunded',
+    'payment.stripeTransferId': { $in: [null, ''] },
+    'payment.refundedAt': { $lte: new Date(now.getTime() - 10 * 60 * 1000) },
+  }).select('_id').limit(200);
+  for (const candidate of owed) await payOutPartialRefundRemainder(String(candidate._id));
   let after: unknown;
   while (true) {
     const due = await Booking.find({ 'payment.refundInvoiceRetryAt': { $lte: now },

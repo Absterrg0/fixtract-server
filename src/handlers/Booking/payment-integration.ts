@@ -13,7 +13,7 @@ import Booking, { BookingStatus } from '../../models/booking';
 import { findOpenCheckoutForCustomer, hydrateCheckoutBooking, populateCheckoutBooking } from '../../utils/checkoutSession';
 import Project from '../../models/project';
 import PlatformSettings from '../../models/platformSettings';
-import { createPaymentIntent, captureAndTransferPayment, executeRefund, RefundError } from '../Stripe/payment';
+import { createPaymentIntent, captureAndTransferPayment, executeRefund, RefundError, settleIfAlreadyPaid } from '../Stripe/payment';
 import { computeGrossBookingAmount } from '../../utils/payment';
 import { processReferralCompletion } from '../../utils/referralSystem';
 import { updateProfessionalLevel } from '../../utils/professionalLevelSystem';
@@ -1155,6 +1155,28 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
     const existingOriginalAmount = booking.payment?.discount?.originalAmount ?? booking.payment?.netAmount ?? 0;
     const amountMatches = hasMilestones || Math.abs(expectedGrossAmount - existingOriginalAmount) < 0.01;
 
+    // 19E round 5: an open checkout the customer already paid is applied and
+    // the customer goes to the confirmation, never back to the form.
+    const alreadyPaid = !checkout && booking.payment?.status === 'pending'
+      ? await settleIfAlreadyPaid(booking.payment.stripePaymentIntentId)
+      : null;
+    if (alreadyPaid === 'paid') {
+      return res.json({
+        success: true,
+        data: {
+          message: 'Payment already received',
+          booking: bookingForRequest((await Booking.findById(bookingId)) || booking, (req as any).user),
+          shouldRedirect: true,
+          redirectTo: `/bookings/${bookingId}/payment/success`,
+        },
+      });
+    }
+    if (alreadyPaid === 'processing') {
+      return res.status(409).json({
+        success: false,
+        error: { code: 'PAYMENT_PROCESSING', message: 'Your previous payment is still being processed. Try again in a moment.' },
+      });
+    }
     if (
       booking.payment?.stripeClientSecret &&
       booking.payment.status === 'pending' &&
@@ -1178,6 +1200,24 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
       requestedCodeLabel
     );
     if (!paymentResult.success) {
+      if (paymentResult.error?.code === 'PAYMENT_ALREADY_RECEIVED') {
+        // 19E round 5: the open checkout was already paid; never show the
+        // payment form again.
+        const settled = await Booking.findById(bookingId)
+          .populate('customer', 'name email phone customerType location isAnonymized deletedAt')
+          .populate('professional', 'name email username businessInfo isAnonymized deletedAt')
+          .populate('project', 'title description pricing category service professionalId extraOptions postBookingQuestions');
+        return res.json({
+          success: true,
+          data: {
+            message: 'Payment already received',
+            paymentStatus: settled?.payment?.status,
+            booking: bookingForRequest(settled || booking, (req as any).user),
+            shouldRedirect: true,
+            redirectTo: `/bookings/${bookingId}/payment/success`,
+          },
+        });
+      }
       return res.status(400).json({
         success: false,
         error: paymentResult.error
@@ -2060,5 +2100,44 @@ export const extendBookingExecution = async (req: Request, res: Response) => {
     }
     console.error('Error extending booking execution:', error);
     return res.status(500).json({ success: false, error: { code: 'SERVER_ERROR', message: "We couldn't extend the execution date. Please try again." } });
+  }
+};
+
+/**
+ * POST /api/bookings/:bookingId/payments/reconcile
+ *
+ * 19E round 5: the customer or the professional (or an admin) re-checks the
+ * booking's payments against Stripe without an admin: a charge that succeeded
+ * but was not recorded is recorded, a milestone marked paid without a charge
+ * is reopened so the customer can pay it. Idempotent.
+ */
+export const reconcileBookingPayments = async (req: Request, res: Response) => {
+  try {
+    const { bookingId } = req.params;
+    const user = (req as any).user;
+    const userId = user?._id?.toString();
+    if (!userId) {
+      return res.status(401).json({ success: false, error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
+    }
+    if (!mongoose.Types.ObjectId.isValid(String(bookingId))) {
+      return res.status(400).json({ success: false, error: { code: 'INVALID_BOOKING_ID', message: 'Invalid booking id' } });
+    }
+    const booking = await Booking.findById(bookingId).select('customer professional');
+    if (!booking) {
+      return res.status(404).json({ success: false, error: { code: 'BOOKING_NOT_FOUND', message: 'Booking not found' } });
+    }
+    const isParty = booking.customer?.toString() === userId || booking.professional?.toString() === userId;
+    if (!isParty && user?.role !== 'admin' && user?.isAdmin !== true) {
+      return res.status(403).json({ success: false, error: { code: 'UNAUTHORIZED', message: 'Not authorized' } });
+    }
+    const { reconcileMilestonePayments } = await import('../../utils/milestonePaymentReconcile');
+    const outcome = await reconcileMilestonePayments(String(booking._id));
+    return res.json({ success: true, data: outcome });
+  } catch (error: any) {
+    console.error('Error reconciling booking payments:', error);
+    return res.status(500).json({
+      success: false,
+      error: { code: 'SERVER_ERROR', message: "We couldn't complete this request. Please try again." },
+    });
   }
 };

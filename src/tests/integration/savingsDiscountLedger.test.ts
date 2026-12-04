@@ -414,6 +414,8 @@ describeDb('per-payment savings ledger (disposable Mongo)', () => {
     expect((await createPaymentIntent(String(booking._id), String(customerId), 0, 0, 'REFERRALCOMBO')).success).toBe(true);
     const first = (await Booking.findById(booking._id))!;
     expect(first.payment!.discount!.referralDiscountAmount).toBe(10);
+    // Round 5: a retry checks the open intent first; it is not paid yet.
+    stripeMocks.intentRetrieve.mockResolvedValueOnce({ id: first.payment!.stripePaymentIntentId, status: 'requires_payment_method' });
     expect((await createPaymentIntent(String(booking._id), String(customerId), 0, 0, 'REFERRALCOMBO')).success).toBe(true);
     expect(stripeMocks.intentCreate).toHaveBeenCalledOnce();
     await recordPaymentDiscountSnapshot(String(booking._id), first.payment!, first.payment!.stripePaymentIntentId);
@@ -653,6 +655,9 @@ describeDb('per-payment savings ledger (disposable Mongo)', () => {
     // payment_intent_unexpected_state (swallowed by createPaymentIntent).
     const oldIntent = await createPaymentIntent(bookingId, String(customerId), 0, 0, 'FIRST10');
     stripeMocks.intentCancel.mockRejectedValueOnce(Object.assign(new Error('processing'), { code: 'payment_intent_unexpected_state' }));
+    // Round 5: still unpaid when the checkout is replaced (the customer
+    // confirms it in the same instant); a paid intent is never replaced.
+    stripeMocks.intentRetrieve.mockResolvedValueOnce({ id: oldIntent.paymentIntentId, status: 'requires_payment_method' });
     const newIntent = await createPaymentIntent(bookingId, String(customerId), 0, 0);
     expect(stripeMocks.intentCancel).toHaveBeenCalledWith(oldIntent.paymentIntentId);
     expect(newIntent.paymentIntentId).not.toBe(oldIntent.paymentIntentId);
@@ -736,6 +741,7 @@ describeDb('per-payment savings ledger (disposable Mongo)', () => {
     stripeMocks.intentCancel.mockRejectedValueOnce(Object.assign(new Error('processing'), { code: 'payment_intent_unexpected_state' }));
     // An identical retry correctly reuses its intent. Change the checkout
     // discount to create the superseded-intent scenario under test.
+    stripeMocks.intentRetrieve.mockResolvedValueOnce({ id: oldIntent.paymentIntentId, status: 'requires_payment_method' });
     const newIntent = await createPaymentIntent(bookingId, String(customerId), 0, 0, 'REPLACEMENT5');
     expect(newIntent.success).toBe(true);
     expect(newIntent.paymentIntentId).not.toBe(oldIntent.paymentIntentId);

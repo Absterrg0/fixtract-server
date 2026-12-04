@@ -104,7 +104,11 @@ export const requireProfessionalPayout = (payment: {
     throw new Error('Professional payout exceeds the reconciled customer net amount; transfer is blocked until accounting is corrected.');
   }
   const customerTotal = Number(payment.totalWithVat);
-  if (Number.isFinite(customerTotal) && customerTotal >= 0 && payout > customerTotal + 0.01) {
+  // 13B round 5: the platform-funded discounts count here too. Without them a
+  // booking paid largely with points (BK-2026-000134: 169.53 charged, 237.49
+  // owed) was blocked as "payout exceeds the customer total" and the payout
+  // stayed pending forever, e.g. after a dispute cancelled the extra costs.
+  if (Number.isFinite(customerTotal) && customerTotal >= 0 && payout > customerTotal + platformFunded + 0.01) {
     throw new Error('Professional payout exceeds the reconciled customer total; transfer is blocked until accounting is corrected.');
   }
   return Math.round((payout + Number.EPSILON) * 100) / 100;

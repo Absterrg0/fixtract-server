@@ -104,6 +104,9 @@ export interface IPayment extends Document {
   transferAttempt?: number;
   transferFailureReason?: string;
   transferAttemptedAt?: Date;
+  /** Amount of stripeTransferId in minor units of transferCurrency (19D round 5). */
+  transferAmount?: number;
+  transferCurrency?: string;
 
   refunds: IPaymentRefund[];
 
@@ -287,6 +290,11 @@ const PaymentSchema = new Schema<IPayment>(
     transferAttempt: { type: Number, min: 0, default: 0 },
     transferFailureReason: { type: String, maxlength: 1000 },
     transferAttemptedAt: { type: Date },
+    // 19D round 5: the milestone and booking payout writers always set these,
+    // but without schema paths Mongoose (strict) dropped them, so every
+    // payment record showed "Transfer amount: Not recorded".
+    transferAmount: { type: Number, min: 0 },
+    transferCurrency: { type: String },
 
     refunds: { type: [PaymentRefundSchema], default: [] },
 

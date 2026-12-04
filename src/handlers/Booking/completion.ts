@@ -14,6 +14,7 @@ import {
 } from '../../utils/s3Upload';
 import { getProfessionalDisplayName } from '../../utils/displayName';
 import { captureAndTransferPayment } from '../Stripe/payment';
+import { reconcileMilestonePayments } from '../../utils/milestonePaymentReconcile';
 import { stripe, STRIPE_CONFIG } from '../../services/stripe';
 import {
   generateIdempotencyKey,
@@ -742,7 +743,7 @@ export const customerConfirmCompletion = async (req: Request, res: Response) => 
       });
     }
 
-    const booking = await Booking.findById(bookingId);
+    let booking = await Booking.findById(bookingId);
     if (!booking) {
       return res.status(404).json({
         success: false,
@@ -755,6 +756,26 @@ export const customerConfirmCompletion = async (req: Request, res: Response) => 
         success: false,
         error: { code: 'UNAUTHORIZED', message: 'Only the customer can confirm completion' }
       });
+    }
+
+    // 19E round 5: every paid milestone must have its recorded charge before
+    // the payout; a charge Stripe holds but the booking missed is recorded
+    // now, and a milestone marked paid without any charge is reopened.
+    if (booking.status === 'professional_completed' && Array.isArray(booking.milestonePayments) && booking.milestonePayments.length > 0) {
+      const reconciled = await reconcileMilestonePayments(String(booking._id));
+      if (reconciled.recorded.length || reconciled.reopened.length || reconciled.currentIntentSettled) {
+        booking = (await Booking.findById(bookingId)) || booking;
+      }
+      if (reconciled.unresolved.length > 0) {
+        return res.status(409).json({
+          success: false,
+          error: {
+            code: 'MILESTONE_PAYMENT_UNRECORDED',
+            message: 'A milestone payment could not be verified yet. Our team has been notified; try again later.',
+          },
+          data: { milestones: reconciled.unresolved },
+        });
+      }
     }
 
     if (booking.status === COMPLETED_BOOKING_STATUS && getPendingExtraCostRefund(booking)) {

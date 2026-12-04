@@ -4,7 +4,7 @@ import mongoose from 'mongoose';
 import Booking from '../../models/booking';
 import User from '../../models/user';
 import CancellationRequest from '../../models/cancellationRequest';
-import { clampRefundReason, executeRefund, RefundError } from '../Stripe/payment';
+import { captureAndTransferPayment, clampRefundReason, executeRefund, RefundError } from '../Stripe/payment';
 import { isPreCompletionStatus } from '../../utils/refundFinalization';
 import { getProfessionalDisplayName } from '../../utils/displayName';
 import { params } from '../../utils/requestParams';
@@ -16,10 +16,51 @@ import {
   ensureRefundInvoices,
   isBookingStarted,
   leavesBillableRemainder,
+  payOutPartialRefundRemainder,
   retainPastBookingCalendar,
 } from '../../utils/refundFinalization';
 
 const REFUND_FINALIZED_BOOKING_STATUS = 'cancelled';
+
+const roundOfferMoney = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
+const hasMilestones = (booking: any): boolean =>
+  Array.isArray(booking?.milestonePayments) && booking.milestonePayments.length > 0;
+
+/**
+ * Highest refund a professional may offer (Point 5 round 5). The offer is in
+ * the professional's price, excluding the Fixtract fee (initial briefing):
+ * - milestone booking: the sum of the milestones that are not completed
+ *   (completed milestones are non-refundable);
+ * - otherwise: the professional's share of the payment, minus what was
+ *   already refunded (it used to be the customer net incl. the fee).
+ */
+export const maxRefundOffer = (booking: any): number => {
+  if (hasMilestones(booking)) {
+    return roundOfferMoney(booking.milestonePayments
+      .filter((milestone: any) => milestone?.workStatus !== 'completed')
+      .reduce((sum: number, milestone: any) => sum + (Number(milestone?.amount) || 0), 0));
+  }
+  const share = Number(booking?.payment?.professionalPayout);
+  const base = Number.isFinite(share) && share > 0 ? share : Number(booking?.payment?.amount) || 0;
+  return roundOfferMoney(Math.max(0, base - (Number(booking?.payment?.refundAmount) || 0)));
+};
+
+/**
+ * Cash that can actually go back for a milestone booking: the professional's
+ * share of the current (last paid) checkout when its milestone is not
+ * completed. Unpaid milestones are simply never charged once the booking
+ * ends; completed milestones are never refunded.
+ */
+export const milestoneRefundableCash = (booking: any): number => {
+  const payment = booking?.payment;
+  const index = payment?.milestoneIndex;
+  if (!payment || !Number.isInteger(index)) return 0;
+  const milestone = booking.milestonePayments?.[index];
+  if (!milestone || milestone.status !== 'paid' || milestone.workStatus === 'completed') return 0;
+  if (!['authorized', 'completed', 'partially_refunded'].includes(String(payment.status))) return 0;
+  const share = Number(payment.professionalPayout) || 0;
+  return roundOfferMoney(Math.max(0, share - (Number(payment.refundAmount) || 0)));
+};
 
 const getUserId = (req: Request): string | undefined =>
   (req as any).user?._id ? String((req as any).user._id) : undefined;
@@ -53,14 +94,24 @@ const finalizeRefund = async (
   // Refund reasons embed the requester's description (up to 1000 chars);
   // the booking stores at most 500 (see clampRefundReason).
   reason = clampRefundReason(reason) || 'Refund request approved';
+  // Point 5 round 5: on a milestone booking the offer covers the milestones
+  // that are not completed. Only the paid one among them is refunded in cash
+  // (never more than the professional's share, so Fixtract keeps its fee);
+  // the unpaid ones are not charged anymore once the booking ends.
+  const milestoneBooking = hasMilestones(booking) && amount !== undefined;
+  const cashAmount = milestoneBooking
+    ? roundOfferMoney(Math.min(Number(amount) || 0, milestoneRefundableCash(booking)))
+    : amount;
   let result;
   try {
     // One provider operation per request: a retry after a failure that
     // happened once Stripe had already refunded reconciles that refund
     // instead of issuing a second one.
-    result = await executeRefund(String(booking._id), {
-      amount, reason, actorId, operationKey: `refund-request-${String(request._id)}`,
-    });
+    result = milestoneBooking && !(Number(cashAmount) > 0)
+      ? { amount: 0, refundId: '', refundSource: 'platform' as const }
+      : await executeRefund(String(booking._id), {
+        amount: cashAmount, reason, actorId, operationKey: `refund-request-${String(request._id)}`,
+      });
   } catch (error: any) {
     await CancellationRequest.updateOne(
       { _id: request._id, status: 'processing' },
@@ -126,14 +177,36 @@ const finalizeRefund = async (
     // Registered with waitUntil so a serverless runtime finishes it after
     // the response, as the completion invoices do.
     waitUntil(ensureRefundInvoices(String(booking._id)));
+    // Point 5 round 5: the professional is paid the rest of their share.
+    waitUntil(payOutPartialRefundRemainder(String(booking._id)));
     try {
       if (isBookingStarted(booking)) await retainPastBookingCalendar(booking);
     } catch (sideEffectError) {
       console.error('Partial-refund calendar retention failed:', sideEffectError);
     }
+  } else if (milestoneBooking && !(result.amount > 0)) {
+    // Nothing paid was refundable (only completed or unpaid milestones):
+    // the booking ends and the professional is paid for the paid milestones.
+    waitUntil(payOutEndedMilestoneBooking(String(booking._id)));
+    try {
+      if (isBookingStarted(booking)) await retainPastBookingCalendar(booking);
+    } catch (sideEffectError) {
+      console.error('Milestone refund calendar retention failed:', sideEffectError);
+    }
   }
 
   return { ok: true, refundAmount: result.amount };
+};
+
+const payOutEndedMilestoneBooking = async (bookingId: string): Promise<void> => {
+  try {
+    const transfer = await captureAndTransferPayment(bookingId);
+    if (!transfer.success) console.error(`Payout after milestone refund failed for booking ${bookingId}:`, transfer.error);
+    const { ensureBookingInvoiceArtifacts } = await import('../../services/invoiceArtifacts');
+    await ensureBookingInvoiceArtifacts(bookingId);
+  } catch (error) {
+    console.error(`Payout after milestone refund failed for booking ${bookingId}:`, error instanceof Error ? error.message : error);
+  }
 };
 
 const escalateRequest = async (
@@ -212,7 +285,7 @@ export const getBookingCancellationRequest = async (req: Request, res: Response)
       return res.status(400).json({ success: false, msg: 'Invalid booking id' });
     }
 
-    const booking = await Booking.findById(bookingId).select('customer professional');
+    const booking = await Booking.findById(bookingId).select('customer professional milestonePayments payment.professionalPayout payment.amount payment.refundAmount');
     if (!booking) return res.status(404).json({ success: false, msg: 'Booking not found' });
     const isParty =
       booking.customer?.toString() === userId || booking.professional?.toString() === userId;
@@ -221,7 +294,16 @@ export const getBookingCancellationRequest = async (req: Request, res: Response)
     const request = await CancellationRequest.findOne({ booking: bookingId })
       .sort({ createdAt: -1 })
       .lean();
-    return res.json({ success: true, data: { request: request || null } });
+    const isProfessional = booking.professional?.toString() === userId;
+    return res.json({
+      success: true,
+      data: {
+        request: request || null,
+        // Only the professional makes the offer; the customer never sees the
+        // professional's share.
+        ...(isProfessional ? { maxCounterOffer: maxRefundOffer(booking) } : {}),
+      },
+    });
   } catch (error: any) {
     console.error('getBookingCancellationRequest error:', error);
     return res.status(500).json({ success: false, msg: 'Failed to load cancellation request' });
@@ -252,7 +334,7 @@ export const professionalRespondToCancellation = async (req: Request, res: Respo
       return res.status(400).json({ success: false, msg: 'No pending refund request awaiting your response' });
     }
 
-    const bookingPrice = Number(booking.payment?.amount || 0);
+    const maxOffer = maxRefundOffer(booking);
     request.professionalRespondedAt = new Date();
     request.professionalRespondedBy = new mongoose.Types.ObjectId(userId);
     request.professionalNote = typeof note === 'string' ? note.trim().slice(0, 1000) : undefined;
@@ -285,8 +367,13 @@ export const professionalRespondToCancellation = async (req: Request, res: Respo
 
     if (decision === 'counter') {
       const counter = Number(amount);
-      if (!Number.isFinite(counter) || counter < 1 || counter > bookingPrice) {
-        return res.status(400).json({ success: false, msg: `Counter-offer must be between 1 and the booking price (${bookingPrice.toFixed(2)})` });
+      if (!Number.isFinite(counter) || counter < 1 || counter > maxOffer + 0.001) {
+        return res.status(400).json({
+          success: false,
+          code: 'COUNTER_OFFER_OUT_OF_RANGE',
+          msg: `Counter-offer must be between 1 and ${maxOffer.toFixed(2)}`,
+          data: { maxCounterOffer: maxOffer },
+        });
       }
       request.professionalDecision = 'counter';
       request.counterOfferAmount = Math.round(counter * 100) / 100;
