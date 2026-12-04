@@ -82,6 +82,7 @@ npm run maintenance:backfill-project-geo    # DRY_RUN=1, GOOGLE_MAPS_API_KEY
 npm run maintenance:backfill-translations   # DRY_RUN=1, SCOPE=cms|content, AZURE_TRANSLATOR_KEY
 npm run maintenance:remove-pro-availability
 npm run delete:user -- user@example.com
+npm run upload:tutorial-videos -- ./videos  # AWS_* + S3_BUCKET_NAME; uploads the 8 wizard tutorial files
 ```
 
 ## Environment variables

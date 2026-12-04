@@ -67,7 +67,7 @@ export const ANNOUNCEMENT_EVENT_RATE_LIMIT = 600;
 /** Per-IP budget for public customer price lookups (see handlers/Public/customerPrices). */
 export const PRICE_PREVIEW_RATE_LIMIT = 600;
 
-const createPublicRateLimiter = (limit: number) =>
+export const createPublicRateLimiter = (limit: number) =>
   rateLimit({
     windowMs: PUBLIC_RATE_LIMIT_WINDOW_MS,
     limit,
