@@ -55,7 +55,9 @@ import {
 } from '../../utils/support/bookingCalendar';
 import User from '../../models/user';
 import WarrantyClaim from '../../models/warrantyClaim';
-import { bookingForRequest } from '../../utils/invoiceVisibility';
+import { bookingForRequest, bookingForViewer } from '../../utils/invoiceVisibility';
+import { bookingWithCustomerProjectPrices } from '../../utils/customerPriceView';
+import { getCheckoutCommissionPercent } from '../../utils/checkoutCommission';
 
 const REFUNDABLE_PAYMENT_STATUSES = new Set(['authorized', 'completed', 'partially_refunded']);
 
@@ -1063,6 +1065,36 @@ export const updateBookingStatusWithPayment = async (req: Request, res: Response
 /**
  * Ensure a payment intent exists for a booking (customer-triggered)
  */
+/**
+ * The booking that a payment-intent response hands to the customer's payment
+ * page. The page replaces its booking state with it, so it must be the same
+ * customer payload as GET /bookings/:id: participants populated with the
+ * customer-safe fields (the professional's username for the summary) and the
+ * customer price projection. Without this, reusing an open intent (milestone
+ * 2+) returned the raw booking and the page lost the professional's name.
+ */
+const CUSTOMER_PROFESSIONAL_FIELDS = '_id name username businessInfo.companyName businessInfo.description businessInfo.website businessInfo.city businessInfo.country businessInfo.timezone businessInfo.postalCode timeZone isAnonymized deletedAt';
+const CUSTOMER_PROJECT_FIELDS = 'title description pricing category service team timeMode priceModel rfqQuestions postBookingQuestions professionalId extraOptions termsConditions subprojects minResources minOverlapPercentage executionDuration';
+
+export const paymentPageBooking = async (rawBookingId: unknown, userId: string, fallback: any, hadCheckout: boolean) => {
+  const bookingId = String(rawBookingId);
+  let loaded: any = null;
+  if (hadCheckout) {
+    const openCheckout = await findOpenCheckoutForCustomer(bookingId, userId);
+    loaded = openCheckout ? await populateCheckoutBooking(openCheckout) : null;
+  } else {
+    loaded = await Booking.findById(bookingId)
+      .populate('customer', 'name username email phone customerType location businessName timeZone isAnonymized deletedAt')
+      .populate('professional', CUSTOMER_PROFESSIONAL_FIELDS)
+      .populate('project', CUSTOMER_PROJECT_FIELDS);
+  }
+  const booking = loaded || fallback;
+  return bookingForViewer(
+    await bookingWithCustomerProjectPrices(booking, 'customer', getCheckoutCommissionPercent),
+    'customer',
+  );
+};
+
 export const ensurePaymentIntent = async (req: Request, res: Response) => {
   try {
     const { bookingId } = req.params;
@@ -1110,7 +1142,7 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
         data: {
           message: 'Payment already processed',
           paymentStatus: booking.payment.status,
-          booking: bookingForRequest(booking, (req as any).user),
+          booking: await paymentPageBooking(bookingId, userId, booking, Boolean(checkout)),
           shouldRedirect: true,
           redirectTo: `/bookings/${bookingId}/payment/success`
         }
@@ -1166,7 +1198,7 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
         success: true,
         data: {
           message: 'Payment already received',
-          booking: bookingForRequest((await Booking.findById(bookingId)) || booking, (req as any).user),
+          booking: await paymentPageBooking(bookingId, userId, booking, Boolean(checkout)),
           shouldRedirect: true,
           redirectTo: `/bookings/${bookingId}/payment/success`,
         },
@@ -1189,7 +1221,7 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
         success: true,
         data: {
           clientSecret: booking.payment.stripeClientSecret,
-          booking: bookingForRequest(booking, (req as any).user)
+          booking: await paymentPageBooking(bookingId, userId, booking, Boolean(checkout))
         }
       });
     }
@@ -1204,16 +1236,13 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
       if (paymentResult.error?.code === 'PAYMENT_ALREADY_RECEIVED') {
         // 19E round 5: the open checkout was already paid; never show the
         // payment form again.
-        const settled = await Booking.findById(bookingId)
-          .populate('customer', 'name email phone customerType location isAnonymized deletedAt')
-          .populate('professional', 'name email username businessInfo isAnonymized deletedAt')
-          .populate('project', 'title description pricing category service professionalId extraOptions postBookingQuestions');
+        const settledBooking: any = await paymentPageBooking(bookingId, userId, booking, Boolean(checkout));
         return res.json({
           success: true,
           data: {
             message: 'Payment already received',
-            paymentStatus: settled?.payment?.status,
-            booking: bookingForRequest(settled || booking, (req as any).user),
+            paymentStatus: settledBooking?.payment?.status,
+            booking: settledBooking,
             shouldRedirect: true,
             redirectTo: `/bookings/${bookingId}/payment/success`,
           },
@@ -1225,19 +1254,11 @@ export const ensurePaymentIntent = async (req: Request, res: Response) => {
       });
     }
 
-    const refreshedCheckout = checkout ? await findOpenCheckoutForCustomer(bookingId, userId) : null;
-    const refreshedBooking = refreshedCheckout
-      ? await populateCheckoutBooking(refreshedCheckout)
-      : await Booking.findById(bookingId)
-        .populate('customer', 'name email phone customerType location isAnonymized deletedAt')
-        .populate('professional', 'name email username businessInfo isAnonymized deletedAt')
-        .populate('project', 'title description pricing category service professionalId extraOptions postBookingQuestions');
-
     return res.json({
       success: true,
       data: {
         clientSecret: paymentResult.clientSecret,
-        booking: bookingForRequest(refreshedBooking || booking, (req as any).user)
+        booking: await paymentPageBooking(bookingId, userId, booking, Boolean(checkout))
       }
     });
   } catch (error: any) {
