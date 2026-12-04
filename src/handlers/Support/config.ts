@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
 import connectDB from "../../config/db";
 import type { IUser } from "../../models/user";
+import SupportTicket from "../../models/supportTicket";
+import MeetingRequest from "../../models/meetingRequest";
 import {
   SUPPORT_LOCALES,
   SUPPORT_MEETING_DURATION_MINUTES,
@@ -26,6 +28,14 @@ function supportUser(req: Request): IUser {
   return user;
 }
 
+async function customerHasSupportMeetingHistory(userId: unknown): Promise<boolean> {
+  const [meeting, legacy] = await Promise.all([
+    SupportTicket.exists({ userId, kind: "meeting" }),
+    MeetingRequest.exists({ userId }),
+  ]);
+  return Boolean(meeting || legacy);
+}
+
 export const getSupportCapabilities = async (req: Request, res: Response) => {
   try {
     const user = supportUser(req);
@@ -33,6 +43,12 @@ export const getSupportCapabilities = async (req: Request, res: Response) => {
     const supportChatEnabled = await isSupportChatEnabled();
     const role = user.role as "customer" | "professional";
     const reasonOptions = supportReasonOptionsForUserType(role);
+    // Customers have no meeting tab. The only exception is a former
+    // professional (role changed) who still owns meetings: they keep read and
+    // cancel access to that history, never booking.
+    const hasMeetingHistory = role === "professional"
+      ? true
+      : await customerHasSupportMeetingHistory(user._id);
     return res.status(200).json({
       success: true,
       data: {
@@ -40,6 +56,7 @@ export const getSupportCapabilities = async (req: Request, res: Response) => {
         channels: supportChannelsForRole(role, supportChatEnabled),
         canCreateTicket: true,
         canPlanMeeting: role === "professional",
+        hasMeetingHistory,
         canUseSupportChat: role === "professional" && supportChatEnabled,
         supportChatEnabled,
         // Legacy flag kept for older clients: support meeting booking is available.
