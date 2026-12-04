@@ -3,6 +3,7 @@
  * Extends booking handlers with Stripe payment functionality
  */
 
+import { resolveBookingEmailTimeZone, scheduleHasStartTime } from '../../utils/bookingEmailDates';
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import { stripe } from '../../services/stripe';
@@ -1437,6 +1438,8 @@ export const setBookingSchedule = async (req: Request, res: Response) => {
             bookingId: String(booking._id),
             customerName: customer?.name,
             scheduledStart: (updatedBooking as any).scheduledStartDate,
+            timeZone: resolveBookingEmailTimeZone(updatedBooking as any, professional),
+            showTime: scheduleHasStartTime(updatedBooking as any),
           },
         });
       }
@@ -1603,6 +1606,13 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
       const professional = booking.professional as any;
       const oldDate = booking.rescheduleRequest?.previousSchedule?.scheduledStartDate;
       const newDate = booking.rescheduleRequest?.proposedSchedule?.scheduledStartDate;
+      // Emails print these in the booking's zone; day-mode starts (no start
+      // time) show the date only (round 5 item 7).
+      const dateFormat = {
+        timeZone: resolveBookingEmailTimeZone(booking as any, professional),
+        oldShowTime: scheduleHasStartTime(booking.rescheduleRequest?.previousSchedule as any),
+        newShowTime: scheduleHasStartTime(booking.rescheduleRequest?.proposedSchedule as any),
+      };
       // Notify the party who must respond (not the requester)
       if (isProfessional && customerId) {
         await notify({
@@ -1616,6 +1626,7 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
             professionalName: getProfessionalDisplayName(professional),
             oldDate,
             newDate,
+            ...dateFormat,
             reason: normalizedReason,
             ...(normalizedDescription ? { description: normalizedDescription } : {}),
           },
@@ -1632,6 +1643,7 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
             customerName: customer?.name,
             oldDate,
             newDate,
+            ...dateFormat,
             reason: normalizedReason,
             ...(normalizedDescription ? { description: normalizedDescription } : {}),
           },
