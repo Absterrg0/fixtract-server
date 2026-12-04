@@ -190,6 +190,7 @@ export const en = {
   "account.username_updated_successfully": "Username updated successfully",
   "account.username_was_just_taken_by_someone": "Username was just taken by someone else, please try another",
   "account.valid_iana_time_zone_required": "A valid IANA time zone is required",
+  "account.couldnt_save_availability": "We couldn't save your availability. Please try again.",
   "account.vat_number": "VAT number",
   "account.vat_number_can_only_added_by": "VAT number can only be added by professionals and customers",
   "account.vat_number_removed_successfully": "VAT number removed successfully",

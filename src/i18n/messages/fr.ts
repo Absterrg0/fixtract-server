@@ -190,6 +190,7 @@ export const fr: Record<MessageKey, string> = {
   "account.username_updated_successfully": "Nom d'utilisateur mis à jour avec succès",
   "account.username_was_just_taken_by_someone": "Ce nom d'utilisateur vient d'être pris par quelqu'un d'autre, veuillez en essayer un autre",
   "account.valid_iana_time_zone_required": "Un fuseau horaire IANA valide est obligatoire",
+  "account.couldnt_save_availability": "Nous n'avons pas pu enregistrer vos disponibilités. Veuillez réessayer.",
   "account.vat_number": "Numéro de TVA",
   "account.vat_number_can_only_added_by": "Le numéro de TVA ne peut être ajouté que par les professionnels et les clients",
   "account.vat_number_removed_successfully": "Numéro de TVA supprimé avec succès",

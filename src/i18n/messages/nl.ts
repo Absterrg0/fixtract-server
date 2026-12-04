@@ -190,6 +190,7 @@ export const nl: Record<MessageKey, string> = {
   "account.username_updated_successfully": "Gebruikersnaam bijgewerkt",
   "account.username_was_just_taken_by_someone": "Deze gebruikersnaam is net door iemand anders genomen, probeer een andere",
   "account.valid_iana_time_zone_required": "Een geldige IANA-tijdzone is verplicht",
+  "account.couldnt_save_availability": "We konden je beschikbaarheid niet opslaan. Probeer het opnieuw.",
   "account.vat_number": "btw-nummer",
   "account.vat_number_can_only_added_by": "Een btw-nummer kan alleen door vakmensen en klanten worden toegevoegd",
   "account.vat_number_removed_successfully": "btw-nummer verwijderd",
