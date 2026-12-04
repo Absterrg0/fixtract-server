@@ -76,4 +76,29 @@ describe('support capabilities for manual meeting links', () => {
       meetingLinkMode: 'manual',
     });
   });
+
+  it('hides the professional-only reasons from customers (round 5 S-2)', async () => {
+    const res = mockRes();
+    await getSupportCapabilities(
+      { user: { _id: 'c1', role: 'customer' } } as unknown as Request,
+      res,
+    );
+    const ids = res.body.data.reasons.map((reason: { id: string }) => reason.id);
+    expect(ids).not.toContain('project_creation');
+    expect(ids).not.toContain('customer');
+    expect(ids).not.toContain('availability_service_area');
+    expect(ids).toContain('booking');
+    expect(ids).toContain('other');
+    expect(res.body.data.ticketReasons).toEqual(ids);
+  });
+
+  it('keeps every reason for professionals', async () => {
+    const res = mockRes();
+    await getSupportCapabilities(
+      { user: { _id: 'p1', role: 'professional' } } as unknown as Request,
+      res,
+    );
+    expect(res.body.data.reasons).toHaveLength(13);
+    expect(res.body.data.ticketReasons).toContain('availability_service_area');
+  });
 });

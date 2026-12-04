@@ -973,6 +973,7 @@ export const fr: Record<MessageKey, string> = {
   "support.cancelled_meetings_cannot_updated_with_link": "Les rendez-vous annulés ne peuvent pas être mis à jour avec un lien.",
   "support.choose_meeting_time_future": "Choisissez une heure de rendez-vous dans le futur.",
   "support.choose_one_support_reasons": "Choisissez l'un des motifs d'assistance.",
+  "support.reason_professional_only": "Ce motif est réservé aux comptes professionnels. Choisissez un autre motif.",
   "support.choose_valid_meeting_time_utc_iso": "Choisissez une heure de rendez-vous valide en UTC (ISO 8601).",
   "support.closed_support_tickets_cannot_receive_meeting": "Les tickets d'assistance fermés ne peuvent pas recevoir de lien de rendez-vous.",
   "support.completed_meetings_cannot_cancelled": "Les rendez-vous terminés ne peuvent pas être annulés.",

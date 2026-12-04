@@ -973,6 +973,7 @@ export const en = {
   "support.cancelled_meetings_cannot_updated_with_link": "Cancelled meetings cannot be updated with a link.",
   "support.choose_meeting_time_future": "Choose a meeting time in the future.",
   "support.choose_one_support_reasons": "Choose one of the support reasons.",
+  "support.reason_professional_only": "This reason is only available for professional accounts. Choose another reason.",
   "support.choose_valid_meeting_time_utc_iso": "Choose a valid meeting time in UTC (ISO 8601).",
   "support.closed_support_tickets_cannot_receive_meeting": "Closed support tickets cannot receive a meeting link.",
   "support.completed_meetings_cannot_cancelled": "Completed meetings cannot be cancelled.",

@@ -973,6 +973,7 @@ export const nl: Record<MessageKey, string> = {
   "support.cancelled_meetings_cannot_updated_with_link": "Geannuleerde afspraken kunnen niet met een link worden bijgewerkt.",
   "support.choose_meeting_time_future": "Kies een tijdstip voor de afspraak in de toekomst.",
   "support.choose_one_support_reasons": "Kies een van de supportredenen.",
+  "support.reason_professional_only": "Deze reden is alleen beschikbaar voor professionele accounts. Kies een andere reden.",
   "support.choose_valid_meeting_time_utc_iso": "Kies een geldig tijdstip voor de afspraak in UTC (ISO 8601).",
   "support.closed_support_tickets_cannot_receive_meeting": "Gesloten supporttickets kunnen geen afspraaklink krijgen.",
   "support.completed_meetings_cannot_cancelled": "Afgeronde afspraken kunnen niet worden geannuleerd.",

@@ -5,8 +5,7 @@ import {
   SUPPORT_LOCALES,
   SUPPORT_MEETING_DURATION_MINUTES,
   SUPPORT_REASON_LABELS,
-  SUPPORT_REASON_OPTIONS,
-  SUPPORT_REASON_IDS,
+  supportReasonOptionsForUserType,
 } from "../../constants/support";
 import { UserFacingError } from "../../utils/appErrors";
 import { sendHandlerError } from "../../utils/handlerErrors";
@@ -33,6 +32,7 @@ export const getSupportCapabilities = async (req: Request, res: Response) => {
     await connectDB();
     const supportChatEnabled = await isSupportChatEnabled();
     const role = user.role as "customer" | "professional";
+    const reasonOptions = supportReasonOptionsForUserType(role);
     return res.status(200).json({
       success: true,
       data: {
@@ -51,8 +51,10 @@ export const getSupportCapabilities = async (req: Request, res: Response) => {
         meetingConfirmationRequiresLink: true,
         meetingDurationMinutes: SUPPORT_MEETING_DURATION_MINUTES,
         locales: [...SUPPORT_LOCALES],
-        ticketReasons: [...SUPPORT_REASON_IDS],
-        reasons: SUPPORT_REASON_OPTIONS,
+        // Customers never get the professional-only reasons (project creation,
+        // customer, availability / service area); the create API rejects them.
+        ticketReasons: reasonOptions.map((reason) => reason.id),
+        reasons: reasonOptions,
         reasonLabels: SUPPORT_REASON_LABELS,
       },
     });
