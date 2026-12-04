@@ -65,6 +65,22 @@ export function resolveBookingEmailTimeZone(
   return primaryTimeZoneForCountry(professional?.businessInfo?.country) || DEFAULT_SCHEDULE_TIME_ZONE;
 }
 
+/**
+ * Zone a pending reschedule proposal's start was built in: the zone stored
+ * with the proposal, else the booking's own zone (proposals made before the
+ * zone was stored were built in the booking zone or its fallback).
+ */
+export function rescheduleProposalTimeZone(
+  booking: Parameters<typeof resolveBookingEmailTimeZone>[0] & {
+    rescheduleRequest?: { proposedSchedule?: { scheduleTimeZone?: unknown } | null } | null;
+  } | null | undefined,
+  professional?: Parameters<typeof resolveBookingEmailTimeZone>[1],
+): string {
+  const proposed = booking?.rescheduleRequest?.proposedSchedule?.scheduleTimeZone;
+  if (usableZone(proposed)) return proposed.trim();
+  return resolveBookingEmailTimeZone(booking, professional);
+}
+
 /** True when a schedule carries a real start time (hour mode). */
 export function scheduleHasStartTime(schedule: { scheduledStartTime?: unknown } | null | undefined): boolean {
   return typeof schedule?.scheduledStartTime === "string" && /^\d{2}:\d{2}$/.test(schedule.scheduledStartTime.trim());

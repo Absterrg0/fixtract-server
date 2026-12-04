@@ -4,7 +4,9 @@ import mongoose from 'mongoose';
 import Booking from '../../models/booking';
 import User from '../../models/user';
 import CancellationRequest from '../../models/cancellationRequest';
-import { captureAndTransferPayment, clampRefundReason, executeRefund, RefundError } from '../Stripe/payment';
+import { clampRefundReason, executeRefund, RefundError } from '../Stripe/payment';
+import { loadBasePaymentRows } from '../../utils/paymentRefundLedger';
+import { summarizeBaseRefunds } from '../../utils/paymentRefunds';
 import { isPreCompletionStatus } from '../../utils/refundFinalization';
 import { getProfessionalDisplayName } from '../../utils/displayName';
 import { params } from '../../utils/requestParams';
@@ -16,6 +18,7 @@ import {
   ensureRefundInvoices,
   isBookingStarted,
   leavesBillableRemainder,
+  payOutEndedMilestoneBooking,
   payOutPartialRefundRemainder,
   retainPastBookingCalendar,
 } from '../../utils/refundFinalization';
@@ -39,10 +42,27 @@ const customerVatRate = (payment: any): number => {
 /** A net professional amount with the customer's VAT on it. */
 const withCustomerVat = (net: number, rate: number): number => roundOfferMoney(Math.max(0, net) * (1 + rate / 100));
 
+/**
+ * Cash already refunded on the current checkout's charge, counted as
+ * executeRefund counts it: every booking AND extra-cost refund on the base
+ * intent, plus the booking aggregate beyond the recorded facts. Extra-cost
+ * refunds reduce what the charge can still return, never the professional
+ * share (that deduction stays payment.refundAmount).
+ */
+export const chargeRefundedTotal = async (booking: any): Promise<number> => {
+  const payment = booking?.payment;
+  const aggregate = Number(payment?.refundAmount) || 0;
+  if (!booking?._id || !payment?.stripePaymentIntentId) return roundOfferMoney(aggregate);
+  const summary = summarizeBaseRefunds(await loadBasePaymentRows(booking, payment.stripePaymentIntentId));
+  const residual = Math.max(0, roundOfferMoney(aggregate - summary.bookingTotal));
+  return roundOfferMoney(summary.allTotal + residual);
+};
+
 /** Cash still refundable on the current checkout's charge. */
-const refundableOnCurrentCharge = (payment: any): number => {
+const refundableOnCurrentCharge = (payment: any, chargeRefunded?: number): number => {
   const total = Number(payment?.totalWithVat ?? payment?.amount) || 0;
-  return roundOfferMoney(Math.max(0, total - (Number(payment?.refundAmount) || 0)));
+  const refunded = chargeRefunded ?? (Number(payment?.refundAmount) || 0);
+  return roundOfferMoney(Math.max(0, total - refunded));
 };
 
 const currentMilestoneOpen = (booking: any): boolean => {
@@ -64,7 +84,7 @@ const currentMilestoneOpen = (booking: any): boolean => {
  *   and never more than is still refundable on the charge.
  * Under reverse charge (VAT 0) this is the professional price (BK-150: 375).
  */
-export const maxRefundOffer = (booking: any): number => {
+export const maxRefundOffer = (booking: any, chargeRefunded?: number): number => {
   const payment = booking?.payment;
   const rate = customerVatRate(payment);
   if (hasMilestones(booking)) {
@@ -82,7 +102,7 @@ export const maxRefundOffer = (booking: any): number => {
     ? withCustomerVat(share, rate)
     : Number(payment?.totalWithVat ?? payment?.amount) || 0;
   const left = Math.max(0, shareWithVat - (Number(payment?.refundAmount) || 0));
-  return roundOfferMoney(Math.min(left, refundableOnCurrentCharge(payment)));
+  return roundOfferMoney(Math.min(left, refundableOnCurrentCharge(payment, chargeRefunded)));
 };
 
 /**
@@ -92,7 +112,7 @@ export const maxRefundOffer = (booking: any): number => {
  * (the only charge a refund can reach). Unpaid milestones are simply never
  * charged once the booking ends; completed milestones are never refunded.
  */
-export const milestoneRefundableCash = (booking: any): number => {
+export const milestoneRefundableCash = (booking: any, chargeRefunded?: number): number => {
   if (!currentMilestoneOpen(booking)) return 0;
   const payment = booking.payment;
   const rate = customerVatRate(payment);
@@ -105,7 +125,7 @@ export const milestoneRefundableCash = (booking: any): number => {
     return sum + withCustomerVat(net, rate);
   }, 0);
   const left = Math.max(0, paidOpen - (Number(payment.refundAmount) || 0));
-  return roundOfferMoney(Math.min(left, refundableOnCurrentCharge(payment)));
+  return roundOfferMoney(Math.min(left, refundableOnCurrentCharge(payment, chargeRefunded)));
 };
 
 /** True when another milestone than the current checkout was paid (and not refunded). */
@@ -134,6 +154,26 @@ const finalizeRefund = async (
     return { ok: true, refundAmount: request.refundAmount || 0 };
   }
 
+  // Refund reasons embed the requester's description (up to 1000 chars);
+  // the booking stores at most 500 (see clampRefundReason).
+  reason = clampRefundReason(reason) || 'Refund request approved';
+  const operationKey = `refund-request-${String(request._id)}`;
+  // Point 5 round 5 / QA1 F3: the offer is cash incl. VAT. On a milestone
+  // booking it covers the milestones that are not completed; only the paid
+  // ones among them are refunded in cash (their professional share incl.
+  // VAT, so Fixtract keeps its fee); the unpaid ones are not charged anymore
+  // once the booking ends. Completed milestones are never refunded, also on
+  // an Approve (no amount): it refunds the current checkout only while its
+  // milestone is not completed, else nothing.
+  const milestoneBooking = hasMilestones(booking);
+  const chargeRefunded = milestoneBooking ? await chargeRefundedTotal(booking) : undefined;
+  let cashAmount: number | undefined = amount;
+  if (milestoneBooking) {
+    cashAmount = amount !== undefined
+      ? roundOfferMoney(Math.min(Number(amount) || 0, milestoneRefundableCash(booking, chargeRefunded)))
+      : (currentMilestoneOpen(booking) ? refundableOnCurrentCharge(booking.payment, chargeRefunded) : 0);
+  }
+
   const claimed = await CancellationRequest.findOneAndUpdate(
     { _id: request._id, status: { $in: ['pending', 'negotiating'] } },
     { $set: { status: 'processing' } }
@@ -141,19 +181,18 @@ const finalizeRefund = async (
   if (!claimed) {
     return { ok: false, status: 409, message: 'This refund request is already being processed' };
   }
-
-  // Refund reasons embed the requester's description (up to 1000 chars);
-  // the booking stores at most 500 (see clampRefundReason).
-  reason = clampRefundReason(reason) || 'Refund request approved';
-  // Point 5 round 5 / QA1 F3: the offer is cash incl. VAT. On a milestone
-  // booking it covers the milestones that are not completed; only the paid
-  // ones among them are refunded in cash (their professional share incl.
-  // VAT, so Fixtract keeps its fee); the unpaid ones are not charged anymore
-  // once the booking ends.
-  const milestoneBooking = hasMilestones(booking) && amount !== undefined;
-  const cashAmount = milestoneBooking
-    ? roundOfferMoney(Math.min(Number(amount) || 0, milestoneRefundableCash(booking)))
-    : amount;
+  if (milestoneBooking) {
+    // A previous attempt of this request refunded on the provider and saved
+    // the booking, then failed to write its ledger row: the cap above is
+    // already reduced by that refund (possibly to 0). Replay the attempt's
+    // own amount so executeRefund reconciles the provider refund.
+    const priorAttempt = Number((claimed as any).refundCashAttempt);
+    if (booking.payment?.refundOperationKey === operationKey && priorAttempt > 0) {
+      cashAmount = priorAttempt;
+    } else if (Number(cashAmount) > 0) {
+      await CancellationRequest.updateOne({ _id: request._id }, { $set: { refundCashAttempt: cashAmount } });
+    }
+  }
   // Refunding the whole current checkout while completed milestones stay
   // paid is still a partial refund of the booking (they are invoiced and
   // paid out).
@@ -166,7 +205,7 @@ const finalizeRefund = async (
     result = milestoneBooking && !(Number(cashAmount) > 0)
       ? { amount: 0, refundId: '', refundSource: 'platform' as const }
       : await executeRefund(String(booking._id), {
-        amount: cashAmount, reason, actorId, operationKey: `refund-request-${String(request._id)}`,
+        amount: cashAmount, reason, actorId, operationKey,
         ...(keepPartial ? { keepPartial: true } : {}),
       });
   } catch (error: any) {
@@ -218,6 +257,13 @@ const finalizeRefund = async (
     updatedBy: resolvedBy || request.requestedBy,
     note: `Refund issued (${result.amount}) — ${reason}`.slice(0, 500),
   });
+  const partialRemainder = booking.payment?.status === 'partially_refunded'
+    && (leavesBillableRemainder(booking.payment.totalWithVat ?? booking.payment.amount, booking.payment.refundAmount)
+      || (milestoneBooking && keepPartial));
+  const endedMilestonePayout = !partialRemainder && milestoneBooking && !(result.amount > 0);
+  // Durable marker: the paid milestones stay owed until they are paid out
+  // (retried by the daily job), also when the current checkout is unpaid.
+  if (endedMilestonePayout && booking.payment) booking.payment.milestonePayoutDue = true;
   // Same reason as the request save above: the money has moved already.
   await booking.save();
 
@@ -227,9 +273,7 @@ const finalizeRefund = async (
   // On a started booking only future days are unplanned while past days stay
   // blocked. Best-effort: the refund above already succeeded, so these steps
   // must not fail the response.
-  if (booking.payment?.status === 'partially_refunded'
-    && (leavesBillableRemainder(booking.payment.totalWithVat ?? booking.payment.amount, booking.payment.refundAmount)
-      || (milestoneBooking && keepPartial))) {
+  if (partialRemainder) {
     // Money has settled: invoice routing must survive calendar failures and
     // account removal fences. executeRefund already pruned and saved the plan.
     // Registered with waitUntil so a serverless runtime finishes it after
@@ -242,7 +286,7 @@ const finalizeRefund = async (
     } catch (sideEffectError) {
       console.error('Partial-refund calendar retention failed:', sideEffectError);
     }
-  } else if (milestoneBooking && !(result.amount > 0)) {
+  } else if (endedMilestonePayout) {
     // Nothing paid was refundable (only completed or unpaid milestones):
     // the booking ends and the professional is paid for the paid milestones.
     waitUntil(payOutEndedMilestoneBooking(String(booking._id)));
@@ -254,17 +298,6 @@ const finalizeRefund = async (
   }
 
   return { ok: true, refundAmount: result.amount };
-};
-
-const payOutEndedMilestoneBooking = async (bookingId: string): Promise<void> => {
-  try {
-    const transfer = await captureAndTransferPayment(bookingId);
-    if (!transfer.success) console.error(`Payout after milestone refund failed for booking ${bookingId}:`, transfer.error);
-    const { ensureBookingInvoiceArtifacts } = await import('../../services/invoiceArtifacts');
-    await ensureBookingInvoiceArtifacts(bookingId);
-  } catch (error) {
-    console.error(`Payout after milestone refund failed for booking ${bookingId}:`, error instanceof Error ? error.message : error);
-  }
 };
 
 const escalateRequest = async (
@@ -321,13 +354,17 @@ export const listProfessionalRefundRequests = async (req: Request, res: Response
       .sort({ createdAt: -1 })
       .lean();
 
-    const visibleRequests = requests.map((request: any) =>
+    const visibleRequests = await Promise.all(requests.map(async (request: any) =>
       request?.booking && typeof request.booking === 'object'
         // QA1 F3: the highest offer (cash incl. VAT) the backend accepts,
         // so the dashboard form validates the same maximum as the booking page.
-        ? { ...request, maxCounterOffer: maxRefundOffer(request.booking), booking: bookingForViewer(request.booking, 'professional') }
+        ? {
+          ...request,
+          maxCounterOffer: maxRefundOffer(request.booking, await chargeRefundedTotal(request.booking)),
+          booking: bookingForViewer(request.booking, 'professional'),
+        }
         : request
-    );
+    ));
 
     return res.json({ success: true, data: { requests: visibleRequests } });
   } catch (error: any) {
@@ -345,7 +382,7 @@ export const getBookingCancellationRequest = async (req: Request, res: Response)
       return res.status(400).json({ success: false, msg: 'Invalid booking id' });
     }
 
-    const booking = await Booking.findById(bookingId).select('customer professional milestonePayments payment.professionalPayout payment.amount payment.refundAmount payment.totalWithVat payment.netAmount payment.vatAmount payment.vatRate payment.reverseCharge payment.milestoneIndex payment.status');
+    const booking = await Booking.findById(bookingId).select('customer professional milestonePayments payment.professionalPayout payment.amount payment.refundAmount payment.totalWithVat payment.netAmount payment.vatAmount payment.vatRate payment.reverseCharge payment.milestoneIndex payment.status payment.stripePaymentIntentId');
     if (!booking) return res.status(404).json({ success: false, msg: 'Booking not found' });
     const isParty =
       booking.customer?.toString() === userId || booking.professional?.toString() === userId;
@@ -361,7 +398,7 @@ export const getBookingCancellationRequest = async (req: Request, res: Response)
         request: request || null,
         // Only the professional makes the offer; the customer never sees the
         // professional's share.
-        ...(isProfessional ? { maxCounterOffer: maxRefundOffer(booking) } : {}),
+        ...(isProfessional ? { maxCounterOffer: maxRefundOffer(booking, await chargeRefundedTotal(booking)) } : {}),
       },
     });
   } catch (error: any) {
@@ -394,7 +431,7 @@ export const professionalRespondToCancellation = async (req: Request, res: Respo
       return res.status(400).json({ success: false, msg: 'No pending refund request awaiting your response' });
     }
 
-    const maxOffer = maxRefundOffer(booking);
+    const maxOffer = maxRefundOffer(booking, await chargeRefundedTotal(booking));
     request.professionalRespondedAt = new Date();
     request.professionalRespondedBy = new mongoose.Types.ObjectId(userId);
     request.professionalNote = typeof note === 'string' ? note.trim().slice(0, 1000) : undefined;

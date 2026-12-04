@@ -589,7 +589,10 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent,
 
     if (booking.payment.status === 'pending' || isMilestone) {
       const updateFields: Record<string, any> = {};
-      const filter: Record<string, any> = { _id: booking._id };
+      // Only while the booking still stores THIS intent as its current one: a
+      // replacement saved after the snapshot above must not be marked paid
+      // with this intent's charge.
+      const filter: Record<string, any> = { _id: booking._id, 'payment.stripePaymentIntentId': paymentIntent.id };
 
       if (booking.payment.status === 'pending') {
         updateFields['payment.status'] = 'authorized';
@@ -638,6 +641,23 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent,
         const fresh = await Booking.findById(bookingId).select(
           'payment.status payment.stripePaymentIntentId payment.amount payment.totalWithVat payment.milestoneIndex',
         );
+        if (fresh?.payment?.stripePaymentIntentId && fresh.payment.stripePaymentIntentId !== paymentIntent.id) {
+          // Replaced after the snapshot: this intent is no longer the booking's
+          // payment. Never repair its row or grant its benefits from it; an
+          // operator item records the money (reconciliation adopts it).
+          const marked = await recordSupersededIntentReconciliation(
+            eventId,
+            'payment_intent.succeeded',
+            booking._id as mongoose.Types.ObjectId,
+            paymentIntent,
+            fresh.payment.stripePaymentIntentId,
+          );
+          console.error(
+            `[WEBHOOK] payment_intent.succeeded ${paymentIntent.id} was replaced by ${fresh.payment.stripePaymentIntentId} on booking ${bookingId}; not applied`
+              + (marked ? `, reconciliation item ${reconciliationItemEventId(paymentIntent.id)} recorded` : ''),
+          );
+          return;
+        }
         if (
           fresh?.payment &&
           fresh.payment.stripePaymentIntentId === paymentIntent.id &&
@@ -1104,7 +1124,11 @@ async function handleChargeRefunded(charge: Stripe.Charge) {
     // into a full refund (it did on staging: BK-2026-000090).
     const otherMilestonePaid = (booking.milestonePayments || []).some((milestone: any, index: number) =>
       index !== booking.payment!.milestoneIndex && milestone?.status === 'paid');
-    const keepsPartial = booking.payment.status === 'partially_refunded' && otherMilestonePaid;
+    // Also when this webhook arrives first (a provider-dashboard refund never
+    // goes through executeRefund): another paid milestone keeps the booking
+    // partially refunded. A full-booking refund recorded separately
+    // (executeRefund set "refunded") is kept.
+    const keepsPartial = otherMilestonePaid && booking.payment.status !== 'refunded';
     if (bookingRefundAmount >= totalAmount - 0.01 && !keepsPartial) {
       booking.payment.status = 'refunded';
       booking.status = 'refunded';

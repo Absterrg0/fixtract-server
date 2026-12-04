@@ -203,13 +203,15 @@ export const capturePayment = async (req: Request, res: Response) => {
       transferStatus,
       stripeTransferId: payment.stripeTransferId,
       metadata: payment.metadata,
-    }) || canPayOutPartialRefundRemainder({
+    });
+    // A partial-refund remainder that was never attempted is a first payout.
+    const payingRefundRemainder = !retryingFailedTransfer && canPayOutPartialRefundRemainder({
       status: payment.status,
       transferStatus,
       stripeTransferId: payment.stripeTransferId,
       metadata: payment.metadata,
     });
-    if (payment.status !== 'authorized' && !retryingFailedTransfer) {
+    if (payment.status !== 'authorized' && !retryingFailedTransfer && !payingRefundRemainder) {
       return res.status(400).json({
         success: false,
         msg: `Cannot release payment with status "${payment.status}". Only authorized payments or failed transfers can be released.`
@@ -244,11 +246,29 @@ export const capturePayment = async (req: Request, res: Response) => {
       });
     }
 
+    // Nothing left to pay (the refund took the professional's whole share):
+    // settled without a transfer, which is not a transfer or a retry.
+    if (result.outcome === 'no_transfer_due') {
+      return res.json({
+        success: true,
+        msg: "Nothing left to transfer: the refund covered the professional's share. The payout is recorded as settled.",
+        data: {
+          bookingId,
+          captureSucceeded: true,
+          transferSucceeded: false,
+          noTransferDue: true,
+          transferStatus: 'succeeded',
+        },
+      });
+    }
+
     return res.json({
       success: true,
       msg: retryingFailedTransfer
         ? 'Transfer retried and completed successfully'
-        : 'Payment captured and transferred successfully',
+        : payingRefundRemainder
+          ? 'Remaining payout transferred successfully'
+          : 'Payment captured and transferred successfully',
       data: {
         bookingId,
         captureSucceeded: true,

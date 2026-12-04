@@ -297,7 +297,7 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
       },
     });
     stripeMocks.chargeRetrieve.mockResolvedValue(charge('ch_bk134', 16953));
-    expect(await captureAndTransferPayment(String(id))).toEqual({ success: true });
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
     const [params] = stripeMocks.transferCreate.mock.calls[0];
     // Before: blocked as "does not reconcile" and nothing was recorded.
     expect(params.amount).toBe(25174);
@@ -321,7 +321,7 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     for (const index of [0, 1, 2]) await milestoneRow(id, index, { status: 'authorized', stripePaymentIntentId: `pi_m${index}` });
     stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => ({ id: intentId, latest_charge: { id: intentId.replace('pi_', 'ch_') } }));
     stripeMocks.chargeRetrieve.mockImplementation(async (chargeId: string) => charge(chargeId, 66550));
-    expect(await captureAndTransferPayment(String(id))).toEqual({ success: true });
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
     // 500.00 + 21 % = 605.00 per milestone, each from its own charge.
     expect(stripeMocks.transferCreate.mock.calls.map(([params]) => [params.source_transaction, params.amount])).toEqual([
       ['ch_m0', 60500], ['ch_m1', 60500], ['ch_m2', 60500],
@@ -409,9 +409,10 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
   it('19E: the confirm call of a paid but replaced checkout reports success and records it', async () => {
     const id = await seedOpenCheckout();
     // The customer paid pi_paid; the booking moved on to pi_open meanwhile.
+    // pi_paid was created for milestone 1 (its metadata), like the open one.
     stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => (intentId === 'pi_paid'
-      ? succeeded('pi_paid', id)
-      : { id: intentId, status: 'requires_payment_method', amount: 66550, currency: 'eur', metadata: { bookingId: String(id) } }));
+      ? { ...succeeded('pi_paid', id), metadata: { bookingId: String(id), milestoneIndex: '1' } }
+      : { id: intentId, status: 'requires_payment_method', amount: 66550, currency: 'eur', metadata: { bookingId: String(id), milestoneIndex: '1' } }));
     const res = response();
     await confirmPayment({ user: { _id: customerId }, body: { bookingId: String(id), paymentIntentId: 'pi_paid' } } as any, res);
     // Before: 400 PAYMENT_INTENT_MISMATCH, hidden by the page, form shown again.

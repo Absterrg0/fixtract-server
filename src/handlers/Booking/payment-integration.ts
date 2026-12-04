@@ -3,7 +3,7 @@
  * Extends booking handlers with Stripe payment functionality
  */
 
-import { resolveBookingEmailTimeZone, scheduleHasStartTime } from '../../utils/bookingEmailDates';
+import { rescheduleProposalTimeZone, resolveBookingEmailTimeZone, scheduleHasStartTime } from '../../utils/bookingEmailDates';
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import { stripe } from '../../services/stripe';
@@ -1082,11 +1082,16 @@ export const paymentPageBooking = async (rawBookingId: unknown, userId: string, 
   if (hadCheckout) {
     const openCheckout = await findOpenCheckoutForCustomer(bookingId, userId);
     loaded = openCheckout ? await populateCheckoutBooking(openCheckout) : null;
-  } else {
-    loaded = await Booking.findById(bookingId)
+  }
+  // A checkout promoted to its Booking during this request is no longer open:
+  // return the promoted Booking, never the pre-promotion checkout snapshot.
+  if (!loaded) {
+    const promoted: any = await Booking.findById(bookingId)
       .populate('customer', 'name username email phone customerType location businessName timeZone isAnonymized deletedAt')
       .populate('professional', CUSTOMER_PROFESSIONAL_FIELDS)
       .populate('project', CUSTOMER_PROJECT_FIELDS);
+    const ownerId = promoted?.customer?._id?.toString?.() || promoted?.customer?.toString?.();
+    loaded = promoted && ownerId === String(userId) ? promoted : null;
   }
   const booking = loaded || fallback;
   return bookingForViewer(
@@ -1606,6 +1611,9 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
         scheduledEndTime: proposedSchedule.data.scheduledEndTime,
         assignedTeamMembers: proposedSchedule.data.assignedTeamMembers,
         resourcePlan: proposedSchedule.data.resourcePlan,
+        // The zone the proposed start was built in: emails print it in that
+        // zone and accepting the proposal moves the booking to it.
+        ...(proposedSchedule.data.scheduleTimeZone ? { scheduleTimeZone: proposedSchedule.data.scheduleTimeZone } : {}),
       },
     } as any;
     booking.statusHistory = booking.statusHistory || [];
@@ -1631,6 +1639,7 @@ export const requestBookingReschedule = async (req: Request, res: Response) => {
       // time) show the date only (round 5 item 7).
       const dateFormat = {
         timeZone: resolveBookingEmailTimeZone(booking as any, professional),
+        newTimeZone: rescheduleProposalTimeZone(booking as any, professional),
         oldShowTime: scheduleHasStartTime(booking.rescheduleRequest?.previousSchedule as any),
         newShowTime: scheduleHasStartTime(booking.rescheduleRequest?.proposedSchedule as any),
       };
@@ -1795,6 +1804,9 @@ export const respondToBookingReschedule = async (req: Request, res: Response) =>
       if (responseNote !== undefined) booking.rescheduleRequest!.responseNote = responseNote;
       booking.rescheduleRequest!.status = 'accepted';
       const previousResourcePlan = booking.resourcePlan;
+      // The accepted start was built in the proposal's zone; keep reading it
+      // in that zone (emails, reminders, documents).
+      if ((proposedSchedule as any).scheduleTimeZone) booking.scheduleTimeZone = (proposedSchedule as any).scheduleTimeZone;
       applyScheduleFields(booking, proposedSchedule || {});
       // Client bug list #9b: the new start date overrules earlier manual
       // planning (day-mode only; hour-mode planning stays untouched).
@@ -2155,11 +2167,13 @@ export const reconcileBookingPayments = async (req: Request, res: Response) => {
     if (!mongoose.Types.ObjectId.isValid(String(bookingId))) {
       return res.status(400).json({ success: false, error: { code: 'INVALID_BOOKING_ID', message: 'Invalid booking id' } });
     }
-    const booking = await Booking.findById(bookingId).select('customer professional');
+    const booking = await Booking.findById(bookingId).select('customer professional project');
     if (!booking) {
       return res.status(404).json({ success: false, error: { code: 'BOOKING_NOT_FOUND', message: 'Booking not found' } });
     }
-    const isParty = booking.customer?.toString() === userId || booking.professional?.toString() === userId;
+    // A project booking can carry its professional on the project only; the
+    // same resolver as the other handlers (direct assignment first).
+    const isParty = booking.customer?.toString() === userId || (await getProfessionalId(booking)) === userId;
     if (!isParty && user?.role !== 'admin' && user?.isAdmin !== true) {
       return res.status(403).json({ success: false, error: { code: 'UNAUTHORIZED', message: 'Not authorized' } });
     }

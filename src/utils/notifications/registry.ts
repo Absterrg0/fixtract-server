@@ -122,6 +122,7 @@ export interface EventDef {
 /** Booking zone and day/hour mode passed by the reschedule handlers (round 5 item 7). */
 const rescheduleDateFormat = (ctx: Record<string, unknown>) => ({
   timeZone: typeof ctx.timeZone === 'string' ? ctx.timeZone : undefined,
+  newTimeZone: typeof ctx.newTimeZone === 'string' ? ctx.newTimeZone : undefined,
   oldShowTime: typeof ctx.oldShowTime === 'boolean' ? ctx.oldShowTime : undefined,
   newShowTime: typeof ctx.newShowTime === 'boolean' ? ctx.newShowTime : undefined,
 });

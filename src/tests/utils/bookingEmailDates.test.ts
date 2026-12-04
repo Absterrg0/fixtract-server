@@ -6,6 +6,7 @@ vi.mock('../../utils/emailLogger', () => ({
 
 import {
   formatEmailScheduleStart,
+  rescheduleProposalTimeZone,
   resolveBookingEmailTimeZone,
   scheduleHasStartTime,
 } from '../../utils/bookingEmailDates';
@@ -58,6 +59,16 @@ describe('resolveBookingEmailTimeZone', () => {
     expect(resolveBookingEmailTimeZone(null)).toBe('Europe/Brussels');
   });
 
+  it('reads a reschedule proposal in the zone it was built in (CodeRabbit round 5)', () => {
+    const booking = { scheduleTimeZone: 'Europe/Brussels', rescheduleRequest: { proposedSchedule: { scheduleTimeZone: 'America/New_York' } } };
+    expect(rescheduleProposalTimeZone(booking)).toBe('America/New_York');
+    expect(resolveBookingEmailTimeZone(booking)).toBe('Europe/Brussels');
+    // Proposals stored before the zone was kept: the booking zone.
+    expect(rescheduleProposalTimeZone({ scheduleTimeZone: 'Europe/Paris', rescheduleRequest: { proposedSchedule: {} } })).toBe('Europe/Paris');
+    expect(rescheduleProposalTimeZone({ rescheduleRequest: { proposedSchedule: { scheduleTimeZone: 'UTC' } } },
+      { businessInfo: { country: 'Netherlands' } })).toBe('Europe/Amsterdam');
+  });
+
   it('reads the hour-mode flag from the schedule start time', () => {
     expect(scheduleHasStartTime({ scheduledStartTime: '09:00' })).toBe(true);
     expect(scheduleHasStartTime({})).toBe(false);
@@ -101,6 +112,16 @@ describe('booking date emails', () => {
     expect(html()).toContain('<strong>Proposed Start:</strong> 11 Dec 2026, 14:30</p>');
   });
 
+  it('reschedule request: the proposed start is printed in the proposal zone (CodeRabbit round 5)', async () => {
+    await sendRescheduleRequestedEmail(
+      'customer@example.com', 'Jan', 'piet', HOUR_MODE_OLD, HOUR_MODE_NEW, 'Weather', 'b5', undefined,
+      { timeZone: 'Europe/Brussels', newTimeZone: 'America/New_York', oldShowTime: true, newShowTime: true },
+    );
+    expect(html()).toContain('<strong>Original Start:</strong> 02 Dec 2026, 09:00</p>');
+    // 13:30Z is 08:30 in New York, where the proposal was made.
+    expect(html()).toContain('<strong>Proposed Start:</strong> 11 Dec 2026, 08:30</p>');
+  });
+
   it('booking scheduled email uses the booking zone', async () => {
     await sendBookingScheduledProfessionalEmail('pro@example.com', 'piet', 'Jan', DAY_MODE_OLD, 'b3', {
       timeZone: 'Europe/Brussels',
@@ -124,5 +145,15 @@ describe('booking date emails', () => {
     await built.sendEmail!({ email: 'customer@example.com', name: 'Jan' } as any);
     expect(html()).toContain('<strong>Original Start:</strong> 02 Dec 2026</p>');
     expect(html()).toContain('<strong>Proposed Start:</strong> 11 Dec 2026, 14:30</p>');
+  });
+
+  it('the registry forwards the proposal zone of a reschedule (CodeRabbit round 5)', async () => {
+    const def = getEventDef('professional.reschedule_requested');
+    const built = def!.build({
+      bookingId: 'b6', customerName: 'Jan', oldDate: HOUR_MODE_OLD, newDate: HOUR_MODE_NEW, reason: 'Weather',
+      timeZone: 'Europe/Brussels', newTimeZone: 'America/New_York', oldShowTime: true, newShowTime: true,
+    } as any);
+    await built.sendEmail!({ email: 'pro@example.com', name: 'piet' } as any);
+    expect(html()).toContain('<strong>Proposed Start:</strong> 11 Dec 2026, 08:30</p>');
   });
 });

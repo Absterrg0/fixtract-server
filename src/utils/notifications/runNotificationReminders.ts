@@ -1,4 +1,4 @@
-import { resolveBookingEmailTimeZone, scheduleHasStartTime } from '../bookingEmailDates';
+import { rescheduleProposalTimeZone, resolveBookingEmailTimeZone, scheduleHasStartTime } from '../bookingEmailDates';
 import { retryPendingRefundInvoices } from '../refundFinalization';
 import Booking from '../../models/booking';
 import User from '../../models/user';
@@ -173,6 +173,11 @@ export async function runNotificationReminders(): Promise<ReminderJobCounts> {
             context: { bookingId: String(booking._id) },
           });
         } else if (professionalId) {
+          // Legacy bookings without a stored zone fall back to the
+          // professional's zone, as the original reschedule email did.
+          const professional: any = await User.findById(professionalId)
+            .select('businessInfo.timezone businessInfo.country')
+            .lean();
           await notify({
             userId: professionalId,
             eventKey: 'professional.reschedule_requested',
@@ -187,7 +192,8 @@ export async function runNotificationReminders(): Promise<ReminderJobCounts> {
               oldDate: (booking as any).rescheduleRequest?.previousSchedule?.scheduledStartDate,
               newDate: (booking as any).rescheduleRequest?.proposedSchedule?.scheduledStartDate,
               reason: (booking as any).rescheduleRequest?.reason,
-              timeZone: resolveBookingEmailTimeZone(booking as any),
+              timeZone: resolveBookingEmailTimeZone(booking as any, professional),
+              newTimeZone: rescheduleProposalTimeZone(booking as any, professional),
               oldShowTime: scheduleHasStartTime((booking as any).rescheduleRequest?.previousSchedule),
               newShowTime: scheduleHasStartTime((booking as any).rescheduleRequest?.proposedSchedule),
             },

@@ -2726,10 +2726,18 @@ export async function ensurePartialRefundCreditArtifacts(
       if (delta < 0.01 || prior.some(fact => fact.key === key)) continue;
       // Supplier credits use the VAT and amount on the ISSUED document,
       // never a newly resolved supplier tax setting.
-      const refundShare = issued.customer?.totalWithVat
-        ? Math.min(1, Math.max(0, (cumulativeRefund - original.refundAmount) / issued.customer.totalWithVat)) : 0;
-      const targetNet = side === "supplier" ? roundCreditMoney(original.netAmount * refundShare) : original.netAmount - remaining.netAmount;
-      const targetVat = side === "supplier" ? roundCreditMoney(original.vatAmount * refundShare) : original.vatAmount - remaining.vatAmount;
+      // The supplier credit is the capped supplier refund deduction (what the
+      // professional's share lost: issued minus remaining supplier net), the
+      // same amount a self-bill generated after the refund leaves out, with
+      // the VAT treatment of the ISSUED supplier invoice. A proportional
+      // share of the customer total credited too much (BK150: 228.28 of 375
+      // for a 250 refund instead of 250).
+      const supplierNet = side === "supplier"
+        ? roundCreditMoney(Math.min(original.netAmount, Math.max(0, original.netAmount - remaining.netAmount))) : 0;
+      const targetNet = side === "supplier" ? supplierNet : original.netAmount - remaining.netAmount;
+      const targetVat = side === "supplier"
+        ? (original.netAmount > 0 ? roundCreditMoney(supplierNet * original.vatAmount / original.netAmount) : 0)
+        : original.vatAmount - remaining.vatAmount;
       const net = roundCreditMoney(targetNet - prior.reduce((sum, fact) => sum + fact.netAmount, 0));
       const vat = roundCreditMoney(targetVat - prior.reduce((sum, fact) => sum + fact.vatAmount, 0));
       if (side === "customer" && Math.abs(net + vat - delta) >= 0.005) {

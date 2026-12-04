@@ -154,6 +154,36 @@ export const retainPastBookingCalendar = async (booking: any): Promise<void> => 
  * used to stay "Pending" with nothing transferred. Idempotent: a recorded
  * transfer is never repeated.
  */
+/** First background payout retry after a failure; doubles up to a day. */
+const PAYOUT_RETRY_BASE_MS = 15 * 60 * 1000;
+const PAYOUT_RETRY_MAX_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * A failed background payout is due again only after a backoff, so bookings
+ * that keep failing cannot fill every bounded batch of the daily retry.
+ */
+export const schedulePayoutRetry = async (bookingId: string, now = new Date()): Promise<void> => {
+  try {
+    const Booking = (await import('../models/booking')).default;
+    const current: any = await Booking.findById(bookingId).select('payment.payoutRetryCount').lean();
+    const count = Math.max(0, Math.floor(Number(current?.payment?.payoutRetryCount) || 0)) + 1;
+    const delay = Math.min(PAYOUT_RETRY_MAX_MS, PAYOUT_RETRY_BASE_MS * 2 ** Math.min(count - 1, 20));
+    await Booking.updateOne({ _id: bookingId }, { $set: {
+      'payment.payoutRetryAt': new Date(now.getTime() + delay),
+      'payment.payoutRetryCount': count,
+    } });
+  } catch (error) {
+    console.error(`Could not schedule the payout retry for booking ${bookingId}:`, error instanceof Error ? error.message : error);
+  }
+};
+
+const clearPayoutRetry = async (bookingId: string, extraUnset: Record<string, ''> = {}): Promise<void> => {
+  const Booking = (await import('../models/booking')).default;
+  await Booking.updateOne({ _id: bookingId }, { $unset: {
+    'payment.payoutRetryAt': '', 'payment.payoutRetryCount': '', ...extraUnset,
+  } }).catch((error: any) => console.error(`Could not clear the payout retry for booking ${bookingId}:`, error?.message || error));
+};
+
 export const payOutPartialRefundRemainder = async (bookingId: string): Promise<void> => {
   try {
     const Booking = (await import('../models/booking')).default;
@@ -165,12 +195,52 @@ export const payOutPartialRefundRemainder = async (bookingId: string): Promise<v
     const result = await captureAndTransferPayment(bookingId);
     if (!result.success) {
       console.error(`Partial-refund remainder payout failed for booking ${bookingId}:`, result.error);
+      await schedulePayoutRetry(bookingId);
+    } else {
+      await clearPayoutRetry(bookingId);
     }
   } catch (error) {
     console.error(
       `Partial-refund remainder payout failed for booking ${bookingId}:`,
       error instanceof Error ? error.message : error,
     );
+    await schedulePayoutRetry(bookingId);
+  }
+};
+
+/**
+ * A milestone booking ended by a refund request with no cash to refund (only
+ * completed or unpaid milestones): an unpaid checkout still open is cancelled
+ * (it must not be payable after the booking ended) and the professional is
+ * paid for the paid milestones. Retried by retryPendingRefundInvoices while
+ * `payment.milestonePayoutDue` is set.
+ */
+export const payOutEndedMilestoneBooking = async (bookingId: string): Promise<void> => {
+  try {
+    const Booking = (await import('../models/booking')).default;
+    const booking: any = await Booking.findById(bookingId).select('payment.status payment.stripePaymentIntentId payment.milestonePayoutDue').lean();
+    if (!booking?.payment?.milestonePayoutDue) return;
+    if (booking.payment.status === 'pending' && booking.payment.stripePaymentIntentId) {
+      const { stripe } = await import('../services/stripe');
+      await Promise.resolve().then(() => stripe.paymentIntents.cancel(booking.payment.stripePaymentIntentId)).catch((error: any) => {
+        // Already cancelled or gone is fine; a success that raced is applied
+        // by its webhook and paid out with the booking.
+        console.warn(`Could not cancel the open checkout of ended booking ${bookingId}:`, error?.message || error);
+      });
+    }
+    const { captureAndTransferPayment } = await import('../handlers/Stripe/payment');
+    const transfer = await captureAndTransferPayment(bookingId);
+    if (!transfer.success) {
+      console.error(`Payout after milestone refund failed for booking ${bookingId}:`, transfer.error);
+      await schedulePayoutRetry(bookingId);
+      return;
+    }
+    await clearPayoutRetry(bookingId, { 'payment.milestonePayoutDue': '' });
+    const { ensureBookingInvoiceArtifacts } = await import('../services/invoiceArtifacts');
+    await ensureBookingInvoiceArtifacts(bookingId);
+  } catch (error) {
+    console.error(`Payout after milestone refund failed for booking ${bookingId}:`, error instanceof Error ? error.message : error);
+    await schedulePayoutRetry(bookingId);
   }
 };
 
@@ -249,14 +319,22 @@ export const retryPendingRefundInvoices = async (now = new Date()): Promise<void
   // A remainder payout that failed after a partial refund is retried here too.
   // QA1 F2: a failed attempt keeps "partially_refunded" now, so it is found
   // again; the booking states are the ones payOutPartialRefundRemainder pays.
+  // Bounded batch in due order: a booking whose payout failed waits for its
+  // backoff (payment.payoutRetryAt), so repeated failures cannot starve the
+  // bookings behind them.
+  const due = { $or: [{ 'payment.payoutRetryAt': null }, { 'payment.payoutRetryAt': { $lte: now } }] };
   const owed = await Booking.find({
     status: { $in: ['cancelled', 'refunded', 'completed'] },
     'payment.status': 'partially_refunded',
     'payment.stripeTransferId': { $in: [null, ''] },
     'payment.transferStatus': { $ne: 'succeeded' },
     'payment.refundedAt': { $lte: new Date(now.getTime() - 10 * 60 * 1000) },
-  }).select('_id').limit(200);
+    ...due,
+  }).select('_id').sort({ 'payment.payoutRetryAt': 1, _id: 1 }).limit(200);
   for (const candidate of owed) await payOutPartialRefundRemainder(String(candidate._id));
+  const endedMilestoneBookings = await Booking.find({ 'payment.milestonePayoutDue': true, ...due })
+    .select('_id').sort({ 'payment.payoutRetryAt': 1, _id: 1 }).limit(200);
+  for (const candidate of endedMilestoneBookings) await payOutEndedMilestoneBooking(String(candidate._id));
   let after: unknown;
   while (true) {
     const due = await Booking.find({ 'payment.refundInvoiceRetryAt': { $lte: now },

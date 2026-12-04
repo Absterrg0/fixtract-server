@@ -294,6 +294,8 @@ export interface IBookingScheduleSnapshot {
   scheduledEndTime?: string;
   assignedTeamMembers?: Types.ObjectId[];
   resourcePlan?: { resourceId: Types.ObjectId; days: Date[] }[];
+  /** Zone the proposed start was built in (reschedule proposals only). */
+  scheduleTimeZone?: string;
 }
 
 export interface IBooking extends Document {
@@ -439,6 +441,26 @@ export interface IBooking extends Document {
     transferAttempt?: number;
     transferFailureReason?: string;
     transferAttemptedAt?: Date;
+    /**
+     * Request of a transfer attempt whose outcome is unknown (network error,
+     * Stripe 5xx). A retry resends exactly this request under the stored
+     * idempotency key until it is recorded or definitively rejected.
+     */
+    transferPendingAmount?: number;
+    transferPendingCurrency?: string;
+    transferPendingDestination?: string;
+    /** Charge id, or "platform-balance" for a platform-funded transfer. */
+    transferPendingSource?: string;
+    transferPendingGross?: number;
+    transferPendingVat?: number;
+    /** Background payout retry: next due time and failed attempts (backoff). */
+    payoutRetryAt?: Date;
+    payoutRetryCount?: number;
+    /**
+     * A milestone booking ended by a refund request without cash to refund:
+     * its paid milestones are still owed to the professional.
+     */
+    milestonePayoutDue?: boolean;
 
     // Financial breakdown
     stripeFeeAmount?: number;
@@ -1327,6 +1349,15 @@ const BookingSchema = new Schema({
     transferAttempt: { type: Number, min: 0, default: 0 },
     transferFailureReason: { type: String, maxlength: 1000 },
     transferAttemptedAt: { type: Date },
+    transferPendingAmount: { type: Number, min: 0 },
+    transferPendingCurrency: { type: String },
+    transferPendingDestination: { type: String },
+    transferPendingSource: { type: String },
+    transferPendingGross: { type: Number, min: 0 },
+    transferPendingVat: { type: Number, min: 0 },
+    payoutRetryAt: { type: Date },
+    payoutRetryCount: { type: Number, min: 0 },
+    milestonePayoutDue: { type: Boolean },
 
     // Financial breakdown
     stripeFeeAmount: { type: Number },
@@ -1544,6 +1575,7 @@ const BookingSchema = new Schema({
       scheduledBufferUnit: { type: String, enum: ['hours', 'days'] },
       scheduledStartTime: { type: String, match: TIME_24H_REGEX },
       scheduledEndTime: { type: String, match: TIME_24H_REGEX },
+      scheduleTimeZone: { type: String, trim: true, maxlength: 64 },
       resourcePlan: { type: [{ resourceId: { type: Schema.Types.ObjectId, ref: 'User', required: true }, days: [Date] }], default: undefined },
       assignedTeamMembers: [{
         type: Schema.Types.ObjectId,
@@ -1582,6 +1614,7 @@ const BookingSchema = new Schema({
       scheduledBufferUnit: { type: String, enum: ['hours', 'days'] },
       scheduledStartTime: { type: String, match: TIME_24H_REGEX },
       scheduledEndTime: { type: String, match: TIME_24H_REGEX },
+      scheduleTimeZone: { type: String, trim: true, maxlength: 64 },
       resourcePlan: { type: [{ resourceId: { type: Schema.Types.ObjectId, ref: 'User', required: true }, days: [Date] }], default: undefined },
       assignedTeamMembers: [{ type: Schema.Types.ObjectId, ref: 'User' }],
     },

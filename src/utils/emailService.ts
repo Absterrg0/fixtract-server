@@ -1961,7 +1961,10 @@ const formatDateTime = (
 
 /** Zone and day/hour mode of the two starts in a reschedule email. */
 export interface RescheduleEmailDateFormat {
+  /** Zone of the original start (the booking's zone). */
   timeZone?: string | null;
+  /** Zone the proposed start was built in; defaults to timeZone. */
+  newTimeZone?: string | null;
   oldShowTime?: boolean;
   newShowTime?: boolean;
 }
@@ -2291,7 +2294,7 @@ export const sendRescheduleRequestedEmail = async (
         </p>
         <div style="background: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; margin: 20px 0;">
           <p style="color: #333; margin: 0 0 8px 0;"><strong>Original Start:</strong> ${escapeHtml(formatDateTime(oldDate, { timeZone: dateFormat?.timeZone, showTime: dateFormat?.oldShowTime }))}</p>
-          <p style="color: #333; margin: 0 0 8px 0;"><strong>Proposed Start:</strong> ${escapeHtml(formatDateTime(newDate, { timeZone: dateFormat?.timeZone, showTime: dateFormat?.newShowTime }))}</p>
+          <p style="color: #333; margin: 0 0 8px 0;"><strong>Proposed Start:</strong> ${escapeHtml(formatDateTime(newDate, { timeZone: dateFormat?.newTimeZone || dateFormat?.timeZone, showTime: dateFormat?.newShowTime }))}</p>
           <p style="color: #333; margin: 0;"><strong>Reason:</strong> ${escapeHtml(reason)}</p>${rescheduleDescriptionRow(description)}
         </div>
         <p style="color: #666; line-height: 1.6;">
@@ -2968,7 +2971,7 @@ export const sendRescheduleRequestedByCustomerEmail = async (
         </p>
         <div style="background: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; margin: 20px 0;">
           <p style="color: #333; margin: 0 0 8px 0;"><strong>Original Start:</strong> ${escapeHtml(formatDateTime(oldDate, { timeZone: dateFormat?.timeZone, showTime: dateFormat?.oldShowTime }))}</p>
-          <p style="color: #333; margin: 0 0 8px 0;"><strong>Proposed Start:</strong> ${escapeHtml(formatDateTime(newDate, { timeZone: dateFormat?.timeZone, showTime: dateFormat?.newShowTime }))}</p>
+          <p style="color: #333; margin: 0 0 8px 0;"><strong>Proposed Start:</strong> ${escapeHtml(formatDateTime(newDate, { timeZone: dateFormat?.newTimeZone || dateFormat?.timeZone, showTime: dateFormat?.newShowTime }))}</p>
           <p style="color: #333; margin: 0;"><strong>Reason:</strong> ${escapeHtml(reason)}</p>${rescheduleDescriptionRow(description)}
         </div>
         ${buildEmailButton(buildBookingLink(bookingId), 'Review Request', '#ffc107')}

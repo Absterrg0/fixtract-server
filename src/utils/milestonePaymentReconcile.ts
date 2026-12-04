@@ -68,6 +68,19 @@ const retrieveIntent = async (intentId: string): Promise<StripeIntent | null> =>
 const intentAmount = (intent: StripeIntent): number =>
   roundMoney(convertFromStripeAmount(intent.amount, intent.currency || 'eur'));
 
+/**
+ * The milestone a PaymentIntent was created for (its `milestoneIndex`
+ * metadata); null when it carries none (a whole-booking checkout, or an
+ * intent created before the metadata existed). An amount match alone never
+ * identifies the milestone: two milestones can cost the same.
+ */
+export const intentMilestoneIndex = (intent: StripeIntent): number | null => {
+  const raw = intent.metadata?.milestoneIndex;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  const index = Number(raw);
+  return Number.isInteger(index) && index >= 0 ? index : null;
+};
+
 /** Whether a Payment row or ledger entry records a charge for this milestone. */
 export const milestoneChargeRecorded = (booking: any, rows: any[], index: number): boolean => {
   const row = rows.find((candidate) => Number(candidate.milestoneIndex) === index);
@@ -136,14 +149,28 @@ const recordMilestoneCharge = async (bookingId: any, index: number, intent: Stri
     [`milestonePayments.${index}.paidStripePaymentIntentId`]: intent.id,
   };
   if (!booking.milestonePayments[index].paidAt) milestoneSet[`milestonePayments.${index}.paidAt`] = now;
-  if (isCurrent && UNSETTLED_ROW_STATUSES.includes(String(booking.payment?.status))) {
-    milestoneSet['payment.status'] = 'authorized';
-    milestoneSet['payment.authorizedAt'] = booking.payment.authorizedAt || now;
-    milestoneSet['payment.capturedAt'] = booking.payment.capturedAt || now;
-    if (chargeId) milestoneSet['payment.stripeChargeId'] = chargeId;
-    if (['quote_accepted', 'payment_pending'].includes(String(booking.status))) milestoneSet.status = 'booked';
-  }
   await Booking.updateOne({ _id: booking._id }, { $set: milestoneSet });
+  if (isCurrent && UNSETTLED_ROW_STATUSES.includes(String(booking.payment?.status))) {
+    // Booking-level payment fields only while the booking still stores this
+    // intent: a replacement checkout saved after the read above stays
+    // unpaid and never gets this intent's charge.
+    const paymentSet: Record<string, any> = {
+      'payment.status': 'authorized',
+      'payment.authorizedAt': booking.payment.authorizedAt || now,
+      'payment.capturedAt': booking.payment.capturedAt || now,
+    };
+    if (chargeId) paymentSet['payment.stripeChargeId'] = chargeId;
+    await Booking.updateOne(
+      { _id: booking._id, 'payment.stripePaymentIntentId': intent.id, 'payment.status': { $in: UNSETTLED_ROW_STATUSES } },
+      { $set: paymentSet },
+    );
+    if (['quote_accepted', 'payment_pending'].includes(String(booking.status))) {
+      await Booking.updateOne(
+        { _id: booking._id, 'payment.stripePaymentIntentId': intent.id, status: { $in: ['quote_accepted', 'payment_pending'] } },
+        { $set: { status: 'booked' } },
+      );
+    }
+  }
 
   const ledger: any[] = Array.isArray(booking.paymentDiscountLedger) ? booking.paymentDiscountLedger : [];
   const hasEntry = ledger.some((entry) => entry?.paymentIntentId === intent.id || Number(entry?.milestoneIndex) === index);
@@ -210,8 +237,13 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
       //    (same amount, never paid): adopt the paid intent instead.
       const rows: any[] = await Payment.find({ booking: booking._id }).lean();
       const expected = Number(booking.payment?.totalWithVat);
+      const currentMilestone = Number.isInteger(booking.payment?.milestoneIndex) ? Number(booking.payment.milestoneIndex) : null;
+      // Same amount AND the same milestone (or a whole-booking checkout for
+      // a booking without milestones); the current checkout is cancelled
+      // only once such a match is confirmed.
       const paid = (await unappliedSucceededIntents(booking, rows))
-        .filter((candidate) => Number.isFinite(expected) && Math.abs(intentAmount(candidate) - expected) < 0.01);
+        .filter((candidate) => Number.isFinite(expected) && Math.abs(intentAmount(candidate) - expected) < 0.01)
+        .filter((candidate) => intentMilestoneIndex(candidate) === currentMilestone);
       if (paid.length === 1) {
         let replacedIsUnpaid = intent.status === 'canceled';
         if (!replacedIsUnpaid) {
@@ -250,22 +282,43 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
   const rows: any[] = await Payment.find({ booking: booking._id, milestoneIndex: { $ne: null } }).lean();
   const orphans = await unappliedSucceededIntents(booking, rows);
 
+  const belongsHere = (intent: StripeIntent | null, index: number): intent is StripeIntent =>
+    Boolean(intent && intent.status === 'succeeded' && intent.metadata?.bookingId === String(booking._id)
+      && [null, index].includes(intentMilestoneIndex(intent)));
+
   for (let index = 0; index < milestones.length; index += 1) {
     const milestone = milestones[index];
-    if (milestone?.status !== 'paid' || milestoneChargeRecorded(booking, rows, index)) continue;
+    if (milestone?.status !== 'paid') continue;
     const ownIntentId = str(milestone.paidStripePaymentIntentId) || str(milestone.stripePaymentIntentId);
+    if (milestoneChargeRecorded(booking, rows, index)) {
+      // The Payment row may have been settled with another (adopted) intent
+      // while the booking write that followed failed: finish that repair
+      // from the row. A row and milestone that agree are done.
+      const row = rows.find((candidate) => Number(candidate.milestoneIndex) === index);
+      const rowIntentId = str(row?.stripePaymentIntentId);
+      if (!rowIntentId || !ownIntentId || rowIntentId === ownIntentId
+        || !SETTLED_ROW_STATUSES.includes(String(row?.status))) continue;
+      const rowIntent = await retrieveIntent(rowIntentId);
+      if (belongsHere(rowIntent, index) && await recordMilestoneCharge(booking._id, index, rowIntent)) {
+        outcome.recorded.push(index);
+        const orphanAt = orphans.findIndex((intent) => intent.id === rowIntent.id);
+        if (orphanAt >= 0) orphans.splice(orphanAt, 1);
+      }
+      continue;
+    }
     const ownIntent = ownIntentId ? await retrieveIntent(ownIntentId) : null;
     let recorded = false;
-    if (ownIntent?.status === 'succeeded' && ownIntent.metadata?.bookingId === String(booking._id)) {
+    if (belongsHere(ownIntent, index)) {
       recorded = await recordMilestoneCharge(booking._id, index, ownIntent);
     }
     if (!recorded) {
-      // A replaced checkout that succeeded: the one whose amount is this
-      // milestone's recorded charge.
+      // A replaced checkout that succeeded: created for this milestone and
+      // charging this milestone's recorded amount.
       const row = rows.find((candidate) => Number(candidate.milestoneIndex) === index);
       const expected = Number(row?.totalWithVat);
       const match = Number.isFinite(expected) && expected > 0
-        ? orphans.filter((intent) => Math.abs(intentAmount(intent) - expected) < 0.01)
+        ? orphans.filter((intent) => intentMilestoneIndex(intent) === index
+          && Math.abs(intentAmount(intent) - expected) < 0.01)
         : [];
       if (match.length === 1) {
         recorded = await recordMilestoneCharge(booking._id, index, match[0]);
@@ -278,23 +331,37 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
     }
     if (ownIntent && ['requires_payment_method', 'canceled', 'requires_confirmation', 'requires_action'].includes(ownIntent.status)
       && orphans.length === 0) {
-      // Marked paid but never charged: reopen it so the customer can pay.
-      const reopened = await Booking.updateOne(
-        { _id: booking._id, [`milestonePayments.${index}.status`]: 'paid', [`milestonePayments.${index}.payoutTransferId`]: null },
-        { $set: { [`milestonePayments.${index}.status`]: 'pending' },
-          $unset: { [`milestonePayments.${index}.paidAt`]: '', [`milestonePayments.${index}.paidStripePaymentIntentId`]: '' } },
-      );
-      if (reopened.modifiedCount === 1) {
-        outcome.reopened.push(index);
-        console.warn(`[RECONCILE] Booking ${booking._id} milestone ${index} was marked paid but intent ${ownIntentId} is ${ownIntent.status}; reopened for payment.`);
-        // QA1 N6: the never-paid checkout must not stay payable next to the
-        // new one the customer gets for the reopened milestone. Best effort.
-        if (ownIntentId && ownIntent.status !== 'canceled') {
-          await Promise.resolve().then(() => stripe.paymentIntents.cancel(ownIntentId)).catch((cancelError: any) => {
-            console.warn(`[RECONCILE] Could not cancel the never-paid intent ${ownIntentId}:`, cancelError?.message || cancelError);
-          });
+      // Marked paid but never charged. QA1 N6: the never-paid intent must not
+      // stay payable next to the new checkout of the reopened milestone, so
+      // it is reopened only once Stripe confirms the cancellation (only then
+      // can the intent no longer be charged).
+      let cancelled = ownIntent.status === 'canceled';
+      if (!cancelled) {
+        try {
+          const result: any = await stripe.paymentIntents.cancel(ownIntentId);
+          cancelled = result?.status === 'canceled';
+        } catch (cancelError: any) {
+          console.warn(`[RECONCILE] Could not cancel the never-paid intent ${ownIntentId}:`, cancelError?.message || cancelError);
+          // It may have succeeded in the meantime: record it then.
+          const reread = await retrieveIntent(ownIntentId).catch(() => null);
+          if (belongsHere(reread, index) && await recordMilestoneCharge(booking._id, index, reread)) {
+            outcome.recorded.push(index);
+            continue;
+          }
+          cancelled = reread?.status === 'canceled';
         }
-        continue;
+      }
+      if (cancelled) {
+        const reopened = await Booking.updateOne(
+          { _id: booking._id, [`milestonePayments.${index}.status`]: 'paid', [`milestonePayments.${index}.payoutTransferId`]: null },
+          { $set: { [`milestonePayments.${index}.status`]: 'pending' },
+            $unset: { [`milestonePayments.${index}.paidAt`]: '', [`milestonePayments.${index}.paidStripePaymentIntentId`]: '' } },
+        );
+        if (reopened.modifiedCount === 1) {
+          outcome.reopened.push(index);
+          console.warn(`[RECONCILE] Booking ${booking._id} milestone ${index} was marked paid but intent ${ownIntentId} is ${ownIntent.status}; cancelled and reopened for payment.`);
+          continue;
+        }
       }
     }
     outcome.unresolved.push(index);
