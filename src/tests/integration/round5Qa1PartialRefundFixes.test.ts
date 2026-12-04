@@ -30,6 +30,7 @@ const stripeMocks = vi.hoisted(() => ({
   transferCreate: vi.fn(),
   refundCreate: vi.fn(),
   refundList: vi.fn(),
+  constructEvent: vi.fn(),
   supplierVat: { rate: 0, reverseCharge: true } as { rate: number; reverseCharge: boolean },
 }));
 
@@ -40,7 +41,7 @@ vi.mock('../../services/stripe', () => ({
     balanceTransactions: { retrieve: stripeMocks.balanceRetrieve },
     transfers: { create: stripeMocks.transferCreate, createReversal: vi.fn() },
     refunds: { create: stripeMocks.refundCreate, list: stripeMocks.refundList },
-    webhooks: { constructEvent: vi.fn() },
+    webhooks: { constructEvent: stripeMocks.constructEvent },
   },
   STRIPE_CONFIG: {
     environment: 'test',
@@ -73,6 +74,8 @@ import { captureAndTransferPayment } from '../../handlers/Stripe/payment';
 import { capturePayment } from '../../handlers/Admin/payments';
 import { payOutPartialRefundRemainder, retryPendingRefundInvoices } from '../../utils/refundFinalization';
 import { reconcileMilestonePayments } from '../../utils/milestonePaymentReconcile';
+import { handleWebhook } from '../../handlers/Stripe/webhooks';
+import StripeEvent from '../../models/stripeEvent';
 import {
   customerRespondToCounterOffer,
   maxRefundOffer,
@@ -224,7 +227,7 @@ const counterAndAccept = async (id: Types.ObjectId, amount: number) => {
 describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mongo)', () => {
   beforeAll(async () => {
     await mongoose.connect(testUri!, { dbName: `r5_qa1_${process.pid}_${Date.now().toString(36)}` });
-    await Payment.syncIndexes();
+    await Promise.all([Payment.syncIndexes(), StripeEvent.syncIndexes()]);
     await PlatformSettings.getCurrentConfig();
     await PlatformSettings.updateOne({}, { $set: { commissionPercent: 0 } });
     customerId = new Types.ObjectId();
@@ -497,6 +500,17 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 24200, source_transaction: 'ch_v0' });
     expect(stored.milestonePayments[0].payoutTransferId).toBe('tr_1');
     expect(stored.milestonePayments[1].payoutTransferId).toBeUndefined();
+
+    // Stripe then reports the Phase 1 charge as fully refunded. Staging
+    // (BK-2026-000090): the webhook turned the booking into a full refund.
+    const refund = { id: 're_1', amount: 36300, status: 'succeeded', currency: 'eur', created: Math.floor(Date.now() / 1000), metadata: { bookingId: String(id), refundKind: 'booking' } };
+    stripeMocks.refundList.mockResolvedValue({ data: [refund], has_more: false });
+    stripeMocks.constructEvent.mockReturnValue({ id: `evt_${new Types.ObjectId()}`, type: 'charge.refunded', created: Math.floor(Date.now() / 1000),
+      data: { object: { id: 'ch_p1', payment_intent: 'pi_p1', currency: 'eur', amount: 36300, amount_refunded: 36300, refunds: { data: [refund] } } } });
+    const hook: any = response(); hook.send = function (body: unknown) { this.body = body; return this; };
+    await handleWebhook({ headers: { 'stripe-signature': 'sig' }, body: Buffer.from('{}') } as any, hook);
+    const afterHook: any = await Booking.findById(id).lean();
+    expect(afterHook).toMatchObject({ status: 'cancelled', payment: { status: 'partially_refunded', refundAmount: 363 } });
   });
 
   it('F3: reverse charge (BK-150) is unchanged: max 375, refund 250, the professional keeps 125', async () => {

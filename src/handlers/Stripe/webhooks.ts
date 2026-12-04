@@ -1097,7 +1097,15 @@ async function handleChargeRefunded(charge: Stripe.Charge) {
   const currentBookingRefundAmount = Number(booking.payment.refundAmount) || 0;
   const bookingRefundChanged = Math.abs(bookingRefundAmount - currentBookingRefundAmount) > 0.01;
   if (hasBookingRefund) {
-    if (bookingRefundAmount >= totalAmount - 0.01) {
+    // QA1 F3 (round 5): a negotiated refund can return a whole milestone
+    // checkout while a completed milestone stays paid. executeRefund records
+    // that as a partial refund of the booking (the completed milestones are
+    // still invoiced and paid out); this charge-level view must not turn it
+    // into a full refund (it did on staging: BK-2026-000090).
+    const otherMilestonePaid = (booking.milestonePayments || []).some((milestone: any, index: number) =>
+      index !== booking.payment!.milestoneIndex && milestone?.status === 'paid');
+    const keepsPartial = booking.payment.status === 'partially_refunded' && otherMilestonePaid;
+    if (bookingRefundAmount >= totalAmount - 0.01 && !keepsPartial) {
       booking.payment.status = 'refunded';
       booking.status = 'refunded';
     } else {
