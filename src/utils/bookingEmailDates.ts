@@ -111,3 +111,32 @@ export function formatEmailScheduleStart(
   if (!showTime) return day;
   return `${day}, ${local.hour}:${local.minute}`;
 }
+
+/**
+ * Date-only label for customer documents (invoice PDF, UBL notes), in the
+ * booking's zone: "02/12/2026" (dmy) or "2026-12-02" (iso). A start stored as
+ * Brussels midnight (1 Dec 23:00Z) used to print as 01/12/2026 on a UTC host.
+ * Values stored as a UTC midnight (date-only values) keep their own day.
+ */
+export function formatBookingDocumentDate(
+  value: Date | string | null | undefined,
+  timeZone?: string | null,
+  style: "dmy" | "iso" = "dmy",
+): string | undefined {
+  if (!value) return undefined;
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return undefined;
+  const zone = date.getTime() % UTC_DAY_MS === 0
+    ? "UTC"
+    : isValidScheduleTimeZone(timeZone) ? timeZone.trim() : DEFAULT_SCHEDULE_TIME_ZONE;
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: zone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const pick = (type: string) => parts.find((part) => part.type === type)?.value ?? "";
+  return style === "iso"
+    ? `${pick("year")}-${pick("month")}-${pick("day")}`
+    : `${pick("day")}/${pick("month")}/${pick("year")}`;
+}

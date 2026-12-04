@@ -36,6 +36,7 @@ import { resolveInvoiceCommissionPercent } from "../utils/invoiceCommission";
 import { commissionedExtraCostAmount, customerUnitPrice } from "../utils/customerPricing";
 import { getInvoicePayment } from "../utils/invoiceSettlement";
 import ServiceConfiguration from "../models/serviceConfiguration";
+import { formatBookingDocumentDate, resolveBookingEmailTimeZone } from "../utils/bookingEmailDates";
 
 interface InvoiceData {
   invoiceNumber: string;
@@ -92,6 +93,8 @@ interface InvoiceData {
   discounts?: { label: string; amount: number }[];
   actualStartDate?: Date;
   actualEndDate?: Date;
+  /** IANA zone the booking is planned in; dates print as that local day. */
+  timeZone?: string;
   /** Partial-refund facts, rendered as an original-total/refund block. */
   refund?: {
     date?: Date | string;
@@ -508,9 +511,10 @@ export async function generateInvoicePDF(data: InvoiceData): Promise<Buffer> {
       doc.text(data.serviceDescription || " ", 50, 300, { width: descriptionWidth });
 
       const dateLines = [
-        data.actualStartDate ? `Actual start date: ${new Date(data.actualStartDate).toLocaleDateString("en-GB")}` : undefined,
-        data.actualEndDate ? `Actual end date: ${new Date(data.actualEndDate).toLocaleDateString("en-GB")}` : undefined,
-      ].filter(Boolean);
+        data.actualStartDate ? formatBookingDocumentDate(data.actualStartDate, data.timeZone) : undefined,
+        data.actualEndDate ? formatBookingDocumentDate(data.actualEndDate, data.timeZone) : undefined,
+      ].map((label, index) => label ? `${index === 0 ? "Actual start date" : "Actual end date"}: ${label}` : undefined)
+        .filter(Boolean);
 
       // Bottom of the usable content area. The document's bottom margin already
       // reserves the footer band, so content simply stops at maxY/page bottom.
@@ -593,10 +597,8 @@ export async function generateInvoicePDF(data: InvoiceData): Promise<Buffer> {
       // label wraps inside the description column (it used to run over the
       // quantity and unit price columns); no separate "Original total" line.
       if (data.refund && data.refund.amount > 0) {
-        const refundDate = data.refund.date ? new Date(data.refund.date) : undefined;
-        const refundDateLabel = refundDate && !Number.isNaN(refundDate.getTime())
-          ? ` (${refundDate.toLocaleDateString("en-GB")})`
-          : "";
+        const refundDateText = formatBookingDocumentDate(data.refund.date, data.timeZone);
+        const refundDateLabel = refundDateText ? ` (${refundDateText})` : "";
         const refundLabel = `Refund${data.refund.reason ? `: ${data.refund.reason}` : ""}${refundDateLabel}`;
         const refundRowHeight = Math.max(20, doc.heightOfString(refundLabel, { width: 300 }) + 6);
         ensureSpace(refundRowHeight);
@@ -1356,6 +1358,7 @@ export async function generateBookingInvoice(
     discounts,
     actualStartDate: booking.actualStartDate,
     actualEndDate: booking.actualEndDate,
+    timeZone: resolveBookingEmailTimeZone(booking as any, booking.professional as any),
     selfBilling,
     issuer,
 

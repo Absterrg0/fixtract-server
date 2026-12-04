@@ -47,6 +47,7 @@ import { isUserFacingError, UserFacingError } from "../utils/appErrors";
 import { safeErrorSummary } from "../utils/safeErrorLog";
 import { notify } from "../utils/notifications/notify";
 import type { InvoiceArtifactHistoryEntry } from "../Types/invoice";
+import { formatBookingDocumentDate, resolveBookingEmailTimeZone } from "../utils/bookingEmailDates";
 
 export const SELF_BILLING_NOTE = "Prepared and sent on behalf of the supplier.";
 const SELF_BILLING_CUSTOMIZATION_ID =
@@ -1094,6 +1095,7 @@ const describeRefundForUbl = (booking: any, currency: string): string | undefine
     date: refund.date,
     reason: refund.reason,
     description: refund.description,
+    timeZone: resolveBookingEmailTimeZone(booking, booking?.professional),
   });
 };
 
@@ -2509,11 +2511,11 @@ export const buildPartialRefundDescription = (args: {
   date?: Date | string;
   reason?: string;
   description?: string;
+  /** Booking zone; the refund day prints as that local day. */
+  timeZone?: string;
 }): string => {
-  const date = args.date ? new Date(args.date) : undefined;
-  const dateLabel = date && !Number.isNaN(date.getTime())
-    ? ` on ${date.toISOString().slice(0, 10)}`
-    : "";
+  const dateText = formatBookingDocumentDate(args.date, args.timeZone, "iso");
+  const dateLabel = dateText ? ` on ${dateText}` : "";
   const reasonLabel = args.reason ? `: ${args.reason}` : "";
   const descriptionLabel = args.description ? ` — ${args.description}` : "";
   return `Partial refund of ${args.amount.toFixed(2)} ${args.currency}${dateLabel}${reasonLabel}${descriptionLabel}`;
@@ -2737,7 +2739,8 @@ export async function ensurePartialRefundCreditArtifacts(
       const currency = booking.payment.currency || "EUR";
       const description = buildPartialRefundDescription({ amount: delta, currency,
         date: booking.payment.refundedAt, reason: booking.payment.refundReason,
-        description: resolveInvoiceRefundDescription(booking, booking.payment.refundReason) });
+        description: resolveInvoiceRefundDescription(booking, booking.payment.refundReason),
+        timeZone: resolveBookingEmailTimeZone(booking as any, (booking as any).professional) });
       const artifact = await createManualInvoiceArtifact(bookingId, undefined, buildPartialRefundCreditInput({
         side, net, vat, vatRate: effectiveVatRateForCredit(net, vat, booking.payment.vatRate),
         reverseCharge: vat === 0 && Boolean(side === "customer" ? booking.payment.reverseCharge : getSupplierVatContext(booking, platform).reverseCharge),
