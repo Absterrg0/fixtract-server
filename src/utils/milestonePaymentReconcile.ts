@@ -5,6 +5,12 @@ import StripeEvent from '../models/stripeEvent';
 import { stripe } from '../services/stripe';
 import { convertFromStripeAmount } from './payment';
 import { buildPaymentDiscountLedgerEntry } from './paymentDiscountLedger';
+import User from '../models/user';
+import { buildMilestoneChargePlan } from './milestoneCharges';
+import { computeGrossBookingAmount } from './payment';
+import { calculateAutoDiscount, calculateDiscountedPayouts } from './discountEngine';
+import { withReferralDiscount } from './referralDiscount';
+import { getCheckoutCommissionPercent } from './checkoutCommission';
 
 /**
  * 19E round 5: self-healing of milestone charges, without an admin.
@@ -89,6 +95,97 @@ export const milestoneChargeRecorded = (booking: any, rows: any[], index: number
   return ledger.some((entry) => Number(entry?.milestoneIndex) === index && Number(entry?.totalWithVat) > 0);
 };
 
+const DISCOUNT_KEYS = ['loyaltyAmount', 'repeatBuyerAmount', 'pointsDiscountAmount', 'codeDiscountAmount', 'referralDiscountAmount'] as const;
+const cents = (value: unknown): number => roundMoney(Number(value) || 0);
+
+/**
+ * A discount snapshot explains a charge when it has a positive original
+ * amount, its parts add up to its total, and the original minus that total is
+ * the net the customer was charged.
+ */
+const snapshotExplainsNet = (discount: any, net: number): boolean => {
+  if (!discount || !(Number(discount.originalAmount) > 0)) return false;
+  const parts = roundMoney(DISCOUNT_KEYS.reduce((sum, key) => sum + cents(discount[key]), 0));
+  return Math.abs(parts - cents(discount.totalDiscount)) < 0.01
+    && Math.abs(cents(discount.originalAmount) - cents(discount.totalDiscount) - net) < 0.01;
+};
+
+/**
+ * F1 round 5: rebuild the discount a milestone checkout gave when no stored
+ * snapshot exists (Payment rows written before they kept one). The checkout
+ * charged the milestone's plan amount minus its share of the booking's
+ * loyalty, repeat-buyer and referral discounts: a prorated share, or for the
+ * last milestone the remainder after the earlier recorded shares. That
+ * computation is repeated here, and a candidate is accepted only when it
+ * reproduces the row exactly: the net charged, the professional payout and
+ * the platform commission. Anything else (points, a code, a changed tier or
+ * commission) returns null, and the charge is left for an operator instead of
+ * being recorded as "no discount".
+ */
+export const recoverMilestoneDiscount = async (booking: any, index: number, row: any): Promise<Record<string, any> | null> => {
+  const net = cents(row?.netAmount);
+  if (!(net > 0)) return null;
+  const commissions = [...new Set([
+    Number(row?.commissionPercent), Number(booking.payment?.commissionPercent),
+    await getCheckoutCommissionPercent().catch(() => NaN),
+  ].filter((value) => Number.isFinite(value) && value >= 0))];
+  const customerId = String(booking.customer?._id || booking.customer || '');
+  const professionalId = String(booking.professional?._id || booking.professional || '');
+  const projectId = booking.project ? String(booking.project?._id || booking.project) : null;
+  if (!customerId || !professionalId) return null;
+  const customer: any = await User.findById(customerId).select('totalSpent').lean();
+  const ledger: any[] = Array.isArray(booking.paymentDiscountLedger) ? booking.paymentDiscountLedger : [];
+  const earlier = ledger.filter((entry) => Number.isInteger(entry?.milestoneIndex) && entry.milestoneIndex !== index);
+  for (const commissionPercent of commissions) {
+    const original = buildMilestoneChargePlan(booking, commissionPercent).find((entry) => entry.index === index)?.expectedCustomerGross;
+    const fullAmount = computeGrossBookingAmount(booking, commissionPercent);
+    if (!(Number(original) > 0) || !(fullAmount > 0) || original! < net) continue;
+    const full = await withReferralDiscount(
+      await calculateAutoDiscount(customerId, professionalId, projectId, fullAmount, customer?.totalSpent || 0, 0, null),
+      customerId, String(booking._id), false,
+    );
+    const fullParts = {
+      loyaltyAmount: full.loyaltyDiscount.amount || 0,
+      repeatBuyerAmount: full.repeatBuyerDiscount.amount || 0,
+      referralDiscountAmount: full.referralDiscount?.amount || 0,
+    };
+    const ratio = original! / fullAmount;
+    const prorated = Object.fromEntries(Object.entries(fullParts).map(([key, amount]) => [key, roundMoney(amount * ratio)]));
+    const remainder = Object.fromEntries(Object.entries(fullParts).map(([key, amount]) =>
+      [key, Math.max(0, roundMoney(amount - earlier.reduce((sum, entry) => sum + cents(entry?.[key]), 0)))]));
+    for (const parts of [prorated, remainder]) {
+      const totalDiscount = roundMoney(parts.loyaltyAmount + parts.repeatBuyerAmount + parts.referralDiscountAmount);
+      const discount = {
+        loyaltyTier: full.loyaltyDiscount.tier,
+        loyaltyPercentage: full.loyaltyDiscount.percentage,
+        loyaltyAmount: parts.loyaltyAmount,
+        repeatBuyerPercentage: full.repeatBuyerDiscount.percentage,
+        repeatBuyerAmount: parts.repeatBuyerAmount,
+        pointsRedeemed: 0,
+        pointsDiscountAmount: 0,
+        referralDiscountAmount: parts.referralDiscountAmount,
+        codeDiscountAmount: 0,
+        totalDiscount,
+        originalAmount: original!,
+      };
+      if (!snapshotExplainsNet(discount, net)) continue;
+      const payouts = calculateDiscountedPayouts({
+        originalAmount: original!,
+        finalAmount: net,
+        loyaltyDiscount: { amount: parts.loyaltyAmount },
+        repeatBuyerDiscount: { amount: parts.repeatBuyerAmount },
+        pointsDiscount: { discountAmount: 0 },
+        referralDiscount: { amount: parts.referralDiscountAmount },
+      }, commissionPercent);
+      if (Math.abs(payouts.professionalPayout - cents(row.professionalPayout)) < 0.01
+        && Math.abs(payouts.platformCommission - cents(row.platformCommission)) < 0.01) {
+        return discount;
+      }
+    }
+  }
+  return null;
+};
+
 /**
  * Record a succeeded PaymentIntent as milestone `index`'s charge: milestone,
  * Payment row, per-payment ledger and (when it is the current checkout) the
@@ -109,6 +206,28 @@ const recordMilestoneCharge = async (bookingId: any, index: number, intent: Stri
     return false;
   }
   const rowAmountsMatch = row && Math.abs((Number(row.totalWithVat) || 0) - gross) < 0.01;
+  const currentMatches = isCurrent && Number(booking.payment?.milestoneIndex) === index
+    && Math.abs((Number(booking.payment?.totalWithVat) || 0) - gross) < 0.01;
+  // F1 round 5: the ledger entry needs the discount this charge's checkout
+  // gave. `booking.payment` holds it only while this is the current checkout;
+  // otherwise the row's own snapshot, else a rebuilt one. A charge whose
+  // discount cannot be established is not recorded: an entry with no
+  // discount let the next milestone give the same discount again.
+  const ledger: any[] = Array.isArray(booking.paymentDiscountLedger) ? booking.paymentDiscountLedger : [];
+  const hasEntry = ledger.some((entry) => entry?.paymentIntentId === intent.id || Number(entry?.milestoneIndex) === index);
+  let source: any = null;
+  if (!hasEntry && (rowAmountsMatch || currentMatches)) {
+    const charged = currentMatches && !rowAmountsMatch ? booking.payment : row;
+    const plain = (value: any) => (value?.toObject?.() || value);
+    const candidates = [currentMatches ? plain(booking.payment)?.discount : undefined, plain(row?.discount)];
+    const stored = candidates.find((discount) => snapshotExplainsNet(discount, cents(charged?.netAmount)));
+    const discount = stored || await recoverMilestoneDiscount(booking, index, charged);
+    if (!discount) {
+      console.error(`[RECONCILE] Booking ${booking._id} milestone ${index}: the discount of intent ${intent.id} cannot be established; left for an operator.`);
+      return false;
+    }
+    source = { ...plain(charged), discount };
+  }
   if (row && rowAmountsMatch) {
     await Payment.updateOne(
       { _id: row._id, status: { $in: [...UNSETTLED_ROW_STATUSES, null] } },
@@ -120,8 +239,7 @@ const recordMilestoneCharge = async (bookingId: any, index: number, intent: Stri
         capturedAt: row.capturedAt || now,
       } },
     );
-  } else if (isCurrent && Number(booking.payment?.milestoneIndex) === index
-    && Math.abs((Number(booking.payment?.totalWithVat) || 0) - gross) < 0.01) {
+  } else if (currentMatches) {
     const { buildPaymentUpsertBase } = await import('../handlers/Stripe/payment');
     const base = buildPaymentUpsertBase(booking, {
       status: 'authorized',
@@ -172,10 +290,7 @@ const recordMilestoneCharge = async (bookingId: any, index: number, intent: Stri
     }
   }
 
-  const ledger: any[] = Array.isArray(booking.paymentDiscountLedger) ? booking.paymentDiscountLedger : [];
-  const hasEntry = ledger.some((entry) => entry?.paymentIntentId === intent.id || Number(entry?.milestoneIndex) === index);
-  if (!hasEntry) {
-    const source = isCurrent ? { ...(booking.payment?.toObject?.() || booking.payment) } : { ...row };
+  if (source) {
     const entry = buildPaymentDiscountLedgerEntry({ ...source, stripePaymentIntentId: intent.id, milestoneIndex: index }, now);
     if (entry) {
       await Booking.updateOne(

@@ -87,6 +87,7 @@ const ALLOWED_PAYMENT_OVERRIDE_KEYS = new Set([
   'totalWithVat',
   'reverseCharge',
   'vatBreakdown',
+  'discount',
   'platformCommission',
   'professionalPayout',
   'professionalPayoutAfterRefund',
@@ -147,6 +148,15 @@ const ALLOWED_PAYMENT_OVERRIDE_KEYS = new Set([
   'extraCostTransferFailureReason',
   'extraCostTransferAttemptedAt',
 ]);
+
+/** The public part of a checkout's discount snapshot, as stored on its Payment row. */
+export const paymentRowDiscountSnapshot = (discount: any) => {
+  if (!discount || typeof discount !== 'object') return undefined;
+  const keys = ['loyaltyTier', 'loyaltyPercentage', 'loyaltyAmount', 'repeatBuyerPercentage', 'repeatBuyerAmount',
+    'pointsRedeemed', 'pointsDiscountAmount', 'referralDiscountAmount', 'codeDiscountAmount', 'codeLabel',
+    'totalDiscount', 'originalAmount'];
+  return Object.fromEntries(keys.filter((key) => discount[key] != null).map((key) => [key, discount[key]]));
+};
 
 const filterPaymentOverrides = (overrides: Record<string, any>) =>
   Object.entries(overrides).reduce((acc, [key, value]) => {
@@ -1010,6 +1020,10 @@ export const createPaymentIntent = async (
       totalWithVat: totalAmount,
       reverseCharge: vatCalculation.reverseCharge,
       vatBreakdown: (vatCalculation as any).vatBreakdown,
+      // F1 round 5: the row keeps this charge's discount, so a later
+      // reconcile records the true breakdown after the next checkout has
+      // replaced `booking.payment`. Reservation tokens and keys stay on the booking.
+      discount: paymentRowDiscountSnapshot(paymentRecord.discount),
       platformCommission,
       professionalPayout,
       stripePaymentIntentId: paymentIntent.id,
