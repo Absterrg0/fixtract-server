@@ -12,7 +12,7 @@ import Booking from '../../models/booking';
 import CheckoutSession from '../../models/checkoutSession';
 import { abandonCheckoutSession } from '../../utils/checkoutSession';
 import { promoteCheckoutSession } from './checkoutPromotion';
-import { upsertPaymentRow } from './payment';
+import { adoptUnsettledPaymentRow, upsertPaymentRow } from './payment';
 import Payment from '../../models/payment';
 import { paymentRowFilter } from '../../utils/paymentRowFilter';
 import User from '../../models/user';
@@ -498,6 +498,7 @@ async function repairPaymentRow(bookingId: string, paymentIntent: Stripe.Payment
   ) {
     return;
   }
+  await adoptUnsettledPaymentRow(booking, paymentIntent.id);
   await upsertPaymentRow(booking, {}, {
     status: booking.payment.status,
     stripePaymentIntentId: paymentIntent.id,
@@ -687,6 +688,7 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent,
       // 19E round 5: durable charge record first (see above).
       await recordPaymentDiscountSnapshot(booking._id, booking.payment, paymentIntent.id, now);
       // Upsert: a promotion that stopped after creating the Booking left no row.
+      await adoptUnsettledPaymentRow(updated, paymentIntent.id);
       await upsertPaymentRow(
         updated,
         {

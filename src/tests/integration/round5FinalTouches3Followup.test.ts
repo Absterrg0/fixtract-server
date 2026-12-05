@@ -76,6 +76,7 @@ import CancellationRequest from '../../models/cancellationRequest';
 import { captureAndTransferPayment, confirmPayment, createPaymentIntent } from '../../handlers/Stripe/payment';
 import { payOutPartialRefundRemainder } from '../../utils/refundFinalization';
 import { reconcileMilestonePayments, unrecordedPaidMilestones } from '../../utils/milestonePaymentReconcile';
+import { settleSucceededPaymentIntent } from '../../handlers/Stripe/webhooks';
 import {
   customerRespondToCounterOffer,
   maxRefundOffer,
@@ -403,6 +404,27 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     expect(stored.milestonePayments[1]).toMatchObject({ status: 'paid', paidStripePaymentIntentId: 'pi_late' });
   });
 
+  it('19E (CodeRabbit review 2): a milestone whose row was settled meanwhile is not reopened', async () => {
+    const id = await seedMilestoneBooking(
+      [
+        { status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0' },
+        { status: 'paid', workStatus: 'in_progress', paidAt: new Date(), paidStripePaymentIntentId: 'pi_unpaid', stripePaymentIntentId: 'pi_unpaid' },
+        { workStatus: 'pending' },
+      ],
+      { status: 'authorized', milestoneIndex: 0, stripePaymentIntentId: 'pi_v0' },
+    );
+    await milestoneRow(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await milestoneRow(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_unpaid' });
+    stripeMocks.intentRetrieve.mockResolvedValue({ id: 'pi_unpaid', status: 'requires_payment_method', amount: 66550, currency: 'eur', metadata: { bookingId: String(id) } });
+    stripeMocks.intentCancel.mockImplementationOnce(async (intentId: string) => {
+      // Another recorder wrote the row and stopped before the milestone.
+      await Payment.updateOne({ booking: id, milestoneIndex: 1 }, { $set: { status: 'authorized', stripePaymentIntentId: 'pi_late' } });
+      return { id: intentId, status: 'canceled' };
+    });
+    expect(await reconcileMilestonePayments(String(id))).toMatchObject({ reopened: [] });
+    expect(((await Booking.findById(id).lean()) as any).milestonePayments[1].status).toBe('paid');
+  });
+
   const seedOpenCheckout = async () => {
     const id = await seedMilestoneBooking(
       [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0' }, { workStatus: 'in_progress' }, { workStatus: 'pending' }],
@@ -462,6 +484,15 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     expect(await Payment.findOne({ booking: id, milestoneIndex: 1 }).lean()).toMatchObject({ status: 'authorized', stripePaymentIntentId: 'pi_paid' });
     const stored: any = await Booking.findById(id).lean();
     expect(stored.milestonePayments[1]).toMatchObject({ status: 'paid', paidStripePaymentIntentId: 'pi_paid' });
+  });
+
+  it('19E (CodeRabbit review 2): a webhook settling an adopted intent first takes the stale row over', async () => {
+    const id = await seedOpenCheckout();
+    // The booking adopted pi_paid; the row write failed and still names pi_open.
+    await Booking.updateOne({ _id: id }, { $set: { 'payment.stripePaymentIntentId': 'pi_paid' }, $unset: { 'payment.stripeClientSecret': '' } });
+    await settleSucceededPaymentIntent({ ...succeeded('pi_paid', id), metadata: { bookingId: String(id), milestoneIndex: '1' } } as any);
+    expect(await Payment.findOne({ booking: id, milestoneIndex: 1 }).lean()).toMatchObject({ status: 'authorized', stripePaymentIntentId: 'pi_paid' });
+    expect(await Payment.countDocuments({ booking: id, milestoneIndex: 1 })).toBe(1);
   });
 
   it('19E: a failing Payment row write no longer fails the confirm call after the milestone is paid', async () => {

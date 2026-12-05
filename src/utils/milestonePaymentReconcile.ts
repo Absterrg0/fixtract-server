@@ -232,12 +232,8 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
       // An adoption interrupted after the booking write leaves the row of
       // this checkout on the replaced intent; settlement only sets the
       // intent on insert, so point the unsettled row at it first.
-      const currentRowIndex = Number.isInteger(booking.payment?.milestoneIndex) ? Number(booking.payment.milestoneIndex) : null;
-      await Payment.updateOne(
-        { booking: booking._id, milestoneIndex: currentRowIndex, stripePaymentIntentId: { $ne: intent.id },
-          status: { $in: UNSETTLED_ROW_STATUSES } },
-        { $set: { stripePaymentIntentId: intent.id } },
-      );
+      const { adoptUnsettledPaymentRow } = await import('../handlers/Stripe/payment');
+      await adoptUnsettledPaymentRow(booking, intent.id);
       await settleSucceededPaymentIntent(intent as any);
       outcome.currentIntentSettled = true;
       booking = await Booking.findById(bookingId).select('+paymentDiscountLedger').lean();
@@ -382,7 +378,11 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
           cancelled = reread?.status === 'canceled';
         }
       }
-      if (cancelled) {
+      // recordMilestoneCharge writes the row before the milestone: a row
+      // settled meanwhile with another charge means it was paid.
+      const settledRow = cancelled && await Payment.exists({ booking: booking._id, milestoneIndex: index,
+        status: { $in: SETTLED_ROW_STATUSES }, stripePaymentIntentId: { $nin: [ownIntentId, null, ''] } });
+      if (cancelled && !settledRow) {
         // Only while the milestone still holds the intents read above: a
         // charge recorded meanwhile (webhook, another run) changes them and
         // must never be reopened.

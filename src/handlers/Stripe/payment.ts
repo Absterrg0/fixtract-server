@@ -248,6 +248,21 @@ export const buildPaymentUpsertBase = (booking: any, overrides: Record<string, a
  * existing row is never changed, so a late signal can repair a missing row
  * without rolling back a newer status.
  */
+/**
+ * Points the unsettled row of the booking's current checkout at the intent
+ * the booking now holds. An adoption of a paid replaced checkout that stopped
+ * after the booking write left the row on the cancelled intent, and
+ * upsertPaymentRow sets the intent only on insert. Settled rows are never
+ * taken over.
+ */
+export const adoptUnsettledPaymentRow = async (booking: any, intentId: string) => {
+  if (!intentId || booking?.payment?.stripePaymentIntentId !== intentId) return;
+  await Payment.updateOne(
+    { ...paymentRowFilter(booking), stripePaymentIntentId: { $nin: [intentId, null] }, status: { $in: UNSETTLED_PAYMENT_STATUSES } },
+    { $set: { stripePaymentIntentId: intentId } },
+  );
+};
+
 export const upsertPaymentRow = async (
   booking: any,
   set: Record<string, any>,
