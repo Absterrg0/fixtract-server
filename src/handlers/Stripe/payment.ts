@@ -1826,6 +1826,17 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
         }, booking.professional as any),
         { upsert: true }
       );
+      // An earlier milestone payout reversed after this zero settlement is
+      // still owed: pay it instead of reporting nothing due on every retry.
+      const unpaidEarlier = (await paidMilestonePayouts(booking)).filter((entry) => !entry.isCurrent && !entry.transferred);
+      if (unpaidEarlier.length > 0) {
+        const destination = (booking.professional as any)?.stripe?.accountId;
+        if (!destination) {
+          return { success: false, error: { code: 'PROFESSIONAL_STRIPE_ACCOUNT_MISSING', message: 'Professional Stripe account missing or deauthorized' } };
+        }
+        const repaid = await payEarlierMilestonePayouts(booking, unpaidEarlier, await supplierVatForPayout(booking._id), destination);
+        return repaid.ok ? { success: true, outcome: 'transferred' } : { success: false, error: repaid.error };
+      }
       return { success: true, outcome: 'no_transfer_due' };
     }
 

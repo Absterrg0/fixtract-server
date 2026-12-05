@@ -229,6 +229,15 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
     const intent = await retrieveIntent(currentIntentId);
     const { settleSucceededPaymentIntent } = await import('../handlers/Stripe/webhooks');
     if (intent?.status === 'succeeded') {
+      // An adoption interrupted after the booking write leaves the row of
+      // this checkout on the replaced intent; settlement only sets the
+      // intent on insert, so point the unsettled row at it first.
+      const currentRowIndex = Number.isInteger(booking.payment?.milestoneIndex) ? Number(booking.payment.milestoneIndex) : null;
+      await Payment.updateOne(
+        { booking: booking._id, milestoneIndex: currentRowIndex, stripePaymentIntentId: { $ne: intent.id },
+          status: { $in: UNSETTLED_ROW_STATUSES } },
+        { $set: { stripePaymentIntentId: intent.id } },
+      );
       await settleSucceededPaymentIntent(intent as any);
       outcome.currentIntentSettled = true;
       booking = await Booking.findById(bookingId).select('+paymentDiscountLedger').lean();
@@ -374,8 +383,14 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
         }
       }
       if (cancelled) {
+        // Only while the milestone still holds the intents read above: a
+        // charge recorded meanwhile (webhook, another run) changes them and
+        // must never be reopened.
+        const sameIntent = (value: unknown) => str(value) || { $in: [null, ''] };
         const reopened = await Booking.updateOne(
-          { _id: booking._id, [`milestonePayments.${index}.status`]: 'paid', [`milestonePayments.${index}.payoutTransferId`]: null },
+          { _id: booking._id, [`milestonePayments.${index}.status`]: 'paid', [`milestonePayments.${index}.payoutTransferId`]: null,
+            [`milestonePayments.${index}.paidStripePaymentIntentId`]: sameIntent(milestone.paidStripePaymentIntentId),
+            [`milestonePayments.${index}.stripePaymentIntentId`]: sameIntent(milestone.stripePaymentIntentId) },
           { $set: { [`milestonePayments.${index}.status`]: 'pending' },
             $unset: { [`milestonePayments.${index}.paidAt`]: '', [`milestonePayments.${index}.paidStripePaymentIntentId`]: '' } },
         );

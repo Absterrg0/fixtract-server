@@ -77,6 +77,7 @@ import { payOutPartialRefundRemainder, retryPendingRefundInvoices } from '../../
 import { reconcileMilestonePayments } from '../../utils/milestonePaymentReconcile';
 import { handleWebhook } from '../../handlers/Stripe/webhooks';
 import StripeEvent from '../../models/stripeEvent';
+import { ensureBookingInvoiceArtifacts } from '../../services/invoiceArtifacts';
 import {
   customerRespondToCounterOffer,
   maxRefundOffer,
@@ -792,6 +793,47 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     // Before: 0 (the earlier 200 was dropped from the booking's payout total).
     expect(stored.payment).toMatchObject({ transferStatus: 'succeeded', transferAmount: 0, payoutTransferredGross: 200 });
     expect(await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean()).toMatchObject({ stripeTransferId: 'tr_old', transferStatus: 'succeeded' });
+  });
+
+  it('CR5 review 2: an earlier payout reversed after a zero settlement is paid again, not reported as nothing due', async () => {
+    const id = await milestoneBooking([
+      voorschot({ payoutTransferId: 'tr_old', payoutReversedAt: new Date(), payoutGross: 200 }),
+      { title: 'Phase 1', amount: 300, order: 1, dueCondition: 'on_milestone_start', status: 'paid', workStatus: 'in_progress', paidStripePaymentIntentId: 'pi_p1' },
+    ], { status: 'partially_refunded', milestoneIndex: 1, stripePaymentIntentId: 'pi_p1', stripeChargeId: 'ch_p1',
+      amount: 300, netAmount: 300, vatAmount: 63, vatRate: 21, totalWithVat: 363, professionalPayout: 300,
+      refundAmount: 363, refundedAt: new Date(Date.now() - 60 * 60 * 1000),
+      transferStatus: 'succeeded', transferAmount: 0, transferredAt: new Date() }, 'cancelled');
+    await voorschotRow(id);
+    charges.ch_v0 = stripeCharge('ch_v0', { amount: 24200 });
+    stripeMocks.intentRetrieve.mockResolvedValue({ id: 'pi_v0', status: 'succeeded', latest_charge: 'ch_v0' });
+    const result = await captureAndTransferPayment(String(id));
+    expect(result).toMatchObject({ success: true, outcome: 'transferred' });
+    expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(1);
+    expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 20000, source_transaction: 'ch_v0' });
+  });
+
+  it('CR5 review 2: an ended milestone booking keeps its payout marker until its invoice is generated', async () => {
+    const id = await milestoneBooking(
+      [voorschot(), { title: 'Phase 1', amount: 300, order: 1, dueCondition: 'on_milestone_start', status: 'pending', workStatus: 'pending' }],
+      { status: 'pending', milestoneIndex: 1, stripePaymentIntentId: 'pi_open', milestonePayoutDue: true,
+        amount: 300, netAmount: 300, vatAmount: 63, vatRate: 21, totalWithVat: 363, professionalPayout: 300 },
+      'cancelled',
+    );
+    await voorschotRow(id);
+    charges.ch_v0 = stripeCharge('ch_v0', { amount: 24200 });
+    stripeMocks.intentRetrieve.mockResolvedValue({ id: 'pi_v0', status: 'succeeded', latest_charge: 'ch_v0' });
+    vi.mocked(ensureBookingInvoiceArtifacts).mockRejectedValueOnce(new Error('S3 unavailable'));
+    await retryPendingRefundInvoices(new Date());
+    let stored: any = await Booking.findById(id).lean();
+    // Paid out, but the invoice failed: the daily sweep still selects it.
+    expect(stored.milestonePayments[0].payoutTransferId).toBeTruthy();
+    expect(stored.payment.milestonePayoutDue).toBe(true);
+    await retryPendingRefundInvoices(new Date(Date.now() + 16 * 60 * 1000));
+    stored = await Booking.findById(id).lean();
+    expect(stored.payment.milestonePayoutDue).toBeUndefined();
+    expect(ensureBookingInvoiceArtifacts).toHaveBeenCalledTimes(2);
+    // The retry generated the invoice without paying the milestone twice.
+    expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(1);
   });
 
   it('CR5: an admin release of a share settled without a transfer repairs the row and says no transfer was made', async () => {
