@@ -58,7 +58,8 @@ vi.mock('../../utils/notifications/notifyBookingCancelledAndRefunded', () => ({ 
 vi.mock('../../services/invoiceArtifacts', () => ({
   CREDIT_GENERATION_CLAIM_TTL_MS: 900000,
   ensurePartialRefundCreditArtifacts: vi.fn(async () => 'generate'),
-  ensureBookingInvoiceArtifacts: vi.fn(async () => undefined),
+  // Like the real one once both documents exist.
+  ensureBookingInvoiceArtifacts: vi.fn(async () => ({ invoiceNumber: 'FIX-2026-000001', supplierInvoiceNumber: 'SUP-2026-000001' })),
 }));
 vi.mock('../../utils/supplierPayoutVat', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../utils/supplierPayoutVat')>();
@@ -812,7 +813,7 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     expect(stripeMocks.transferCreate.mock.calls[0][0]).toMatchObject({ amount: 20000, source_transaction: 'ch_v0' });
   });
 
-  it('CR5 review 2: an ended milestone booking keeps its payout marker until its invoice is generated', async () => {
+  it('CR5 review 2: an ended milestone booking keeps its payout marker until both invoices exist', async () => {
     const id = await milestoneBooking(
       [voorschot(), { title: 'Phase 1', amount: 300, order: 1, dueCondition: 'on_milestone_start', status: 'pending', workStatus: 'pending' }],
       { status: 'pending', milestoneIndex: 1, stripePaymentIntentId: 'pi_open', milestonePayoutDue: true,
@@ -822,7 +823,12 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     await voorschotRow(id);
     charges.ch_v0 = stripeCharge('ch_v0', { amount: 24200 });
     stripeMocks.intentRetrieve.mockResolvedValue({ id: 'pi_v0', status: 'succeeded', latest_charge: 'ch_v0' });
-    vi.mocked(ensureBookingInvoiceArtifacts).mockRejectedValueOnce(new Error('S3 unavailable'));
+    const invoices = { invoiceNumber: 'FIX-2026-000900', supplierInvoiceNumber: 'SUP-2026-000900' } as any;
+    vi.mocked(ensureBookingInvoiceArtifacts)
+      .mockRejectedValueOnce(new Error('S3 unavailable'))
+      // Another worker holds the self-bill claim: only the customer invoice.
+      .mockResolvedValueOnce({ invoiceNumber: 'FIX-2026-000900' } as any)
+      .mockResolvedValueOnce(invoices);
     await retryPendingRefundInvoices(new Date());
     let stored: any = await Booking.findById(id).lean();
     // Paid out, but the invoice failed: the daily sweep still selects it.
@@ -830,8 +836,12 @@ describeDb('round 5 QA1: partial refund payouts and refund offers (disposable Mo
     expect(stored.payment.milestonePayoutDue).toBe(true);
     await retryPendingRefundInvoices(new Date(Date.now() + 16 * 60 * 1000));
     stored = await Booking.findById(id).lean();
+    // No self-bill yet: still selected.
+    expect(stored.payment.milestonePayoutDue).toBe(true);
+    await retryPendingRefundInvoices(new Date(Date.now() + 24 * 60 * 60 * 1000));
+    stored = await Booking.findById(id).lean();
     expect(stored.payment.milestonePayoutDue).toBeUndefined();
-    expect(ensureBookingInvoiceArtifacts).toHaveBeenCalledTimes(2);
+    expect(ensureBookingInvoiceArtifacts).toHaveBeenCalledTimes(3);
     // The retry generated the invoice without paying the milestone twice.
     expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(1);
   });

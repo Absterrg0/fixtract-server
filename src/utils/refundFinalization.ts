@@ -235,11 +235,15 @@ export const payOutEndedMilestoneBooking = async (bookingId: string): Promise<vo
       await schedulePayoutRetry(bookingId);
       return;
     }
-    // The invoice comes before the marker is cleared: a failed generation
-    // keeps the booking in the daily sweep, which retries the payout
-    // (already recorded, so nothing is paid twice) and the invoice.
+    // The marker is cleared only once the customer invoice and the self-bill
+    // both exist: until then the daily sweep retries the payout (already
+    // recorded, so nothing is paid twice) and the invoices.
     const { ensureBookingInvoiceArtifacts } = await import('../services/invoiceArtifacts');
-    await ensureBookingInvoiceArtifacts(bookingId);
+    const invoices = await ensureBookingInvoiceArtifacts(bookingId);
+    if (!invoices?.invoiceNumber || !invoices?.supplierInvoiceNumber) {
+      await schedulePayoutRetry(bookingId);
+      return;
+    }
     await clearPayoutRetry(bookingId, { 'payment.milestonePayoutDue': '' });
   } catch (error) {
     console.error(`Payout after milestone refund failed for booking ${bookingId}:`, error instanceof Error ? error.message : error);
