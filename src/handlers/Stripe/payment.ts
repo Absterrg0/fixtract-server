@@ -2406,6 +2406,16 @@ export const executeRefund = async (
   if (!booking.payment?.stripePaymentIntentId) {
     throw new RefundError('NO_PAYMENT', 'No payment to refund');
   }
+  // CodeRabbit round 5: a payout transfer with an unknown outcome is resent
+  // later exactly as it was saved. A refund now would lower the professional's
+  // share while that request still carries the old amount, and no reversal
+  // runs without a transfer id. The payout retry must resolve it first; the
+  // refund then reverses what the transfer paid above the new share.
+  if (getTransferStatus({ transferStatus: booking.payment.transferStatus, stripeTransferId: booking.payment.stripeTransferId,
+    metadata: (booking.payment as any).metadata }) === 'failed' && ambiguousTransferAttempt(booking.payment)) {
+    throw new RefundError('REFUND_RECONCILIATION_REQUIRED',
+      'A payout transfer of this payment has no confirmed outcome yet. Retry the payout before refunding.', 409);
+  }
 
   const wasStarted = isBookingStarted(booking);
 

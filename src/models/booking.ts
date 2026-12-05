@@ -358,6 +358,12 @@ export interface IBooking extends Document {
   lastReminderSentAt?: Date;
   customerRejectionReason?: string;
   milestonePayments?: IBookingMilestone[];
+  /**
+   * CodeRabbit round 5: a refund request holding this lease is computing and
+   * issuing its refund. Milestone completion waits until it ends or expires,
+   * so a milestone completed mid-refund is never refunded.
+   */
+  refundLease?: { requestId?: Types.ObjectId; until?: Date };
   /** Per-payment discount snapshots (see IPaymentDiscountLedgerEntry). Not selected by default. */
   paymentDiscountLedger?: IPaymentDiscountLedgerEntry[];
   selectedSubprojectIndex?: number;
@@ -1183,6 +1189,10 @@ const BookingSchema = new Schema({
     completedAt: { type: Date },
     paidAt: { type: Date }
   }],
+  refundLease: {
+    type: new Schema({ requestId: { type: Schema.Types.ObjectId }, until: { type: Date } }, { _id: false }),
+    default: undefined,
+  },
   // Customer-only financial history: excluded from default reads so booking
   // payloads never carry it; the savings read model selects it explicitly.
   // No default, so loading a booking without it and saving never rewrites it.

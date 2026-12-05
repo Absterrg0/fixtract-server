@@ -1811,9 +1811,25 @@ export const updateMilestoneWorkStatus = async (req: Request, res: Response) => 
       }
     }
 
-    await withAnonymizationWriteFence([userId], async (session) => {
-      await booking.save(session ? { session } : undefined);
-    });
+    if (action === 'complete') {
+      // CodeRabbit round 5: a refund request computing its amount holds the
+      // booking's refund lease. Completing now could leave this milestone in
+      // that refund, so the save matches only while no lease is active.
+      (booking as any).$where = { $or: [{ 'refundLease.until': null }, { 'refundLease.until': { $lte: now } }] };
+    }
+    try {
+      await withAnonymizationWriteFence([userId], async (session) => {
+        await booking.save(session ? { session } : undefined);
+      });
+    } catch (saveError: any) {
+      // A save that matched nothing (versioned docs raise VersionError) while
+      // a live refund lease exists was stopped by the lease.
+      if (action === 'complete' && ['DocumentNotFoundError', 'VersionError'].includes(saveError?.name)
+        && await Booking.exists({ _id: booking._id, 'refundLease.until': { $gt: now } })) {
+        return res.status(409).json({ success: false, error: { code: 'REFUND_IN_PROGRESS', message: 'A refund of this booking is being processed. Try again in a moment.' } });
+      }
+      throw saveError;
+    }
 
     const customerId = booking.customer?.toString?.();
     if (customerId && customerEvent) {

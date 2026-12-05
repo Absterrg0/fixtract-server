@@ -12,7 +12,7 @@ import Booking from '../../models/booking';
 import CheckoutSession from '../../models/checkoutSession';
 import { abandonCheckoutSession } from '../../utils/checkoutSession';
 import { promoteCheckoutSession } from './checkoutPromotion';
-import { adoptUnsettledPaymentRow, upsertPaymentRow } from './payment';
+import { adoptUnsettledPaymentRow, UNSETTLED_PAYMENT_STATUSES, upsertPaymentRow } from './payment';
 import Payment from '../../models/payment';
 import { paymentRowFilter } from '../../utils/paymentRowFilter';
 import User from '../../models/user';
@@ -499,13 +499,22 @@ async function repairPaymentRow(bookingId: string, paymentIntent: Stripe.Payment
     return;
   }
   await adoptUnsettledPaymentRow(booking, paymentIntent.id);
-  await upsertPaymentRow(booking, {}, {
+  const settled = {
     status: booking.payment.status,
     stripePaymentIntentId: paymentIntent.id,
     stripeChargeId: booking.payment.stripeChargeId || (paymentIntent.latest_charge as string) || undefined,
     authorizedAt: booking.payment.authorizedAt,
     capturedAt: booking.payment.capturedAt,
-  });
+  };
+  await upsertPaymentRow(booking, {}, settled);
+  // CodeRabbit round 5: confirm can authorize the booking while the row still
+  // holds the replaced intent; the adoption above then leaves it pending.
+  // Settle it from the paid booking, only while it is still the unsettled row
+  // of this intent (a settled row is never overwritten).
+  await Payment.updateOne(
+    { ...paymentRowFilter(booking), stripePaymentIntentId: paymentIntent.id, status: { $in: UNSETTLED_PAYMENT_STATUSES } },
+    { $set: Object.fromEntries(Object.entries(settled).filter(([, value]) => value != null)) },
+  );
 }
 
 /**

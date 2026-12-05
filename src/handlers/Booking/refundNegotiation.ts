@@ -24,6 +24,8 @@ import {
 } from '../../utils/refundFinalization';
 
 const REFUND_FINALIZED_BOOKING_STATUS = 'cancelled';
+/** How long a refund request may hold the booking's refund lease (see finalizeRefund). */
+const REFUND_LEASE_MS = 15 * 60 * 1000;
 
 const roundOfferMoney = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
 const hasMilestones = (booking: any): boolean =>
@@ -166,13 +168,6 @@ const finalizeRefund = async (
   // an Approve (no amount): it refunds the current checkout only while its
   // milestone is not completed, else nothing.
   const milestoneBooking = hasMilestones(booking);
-  const chargeRefunded = milestoneBooking ? await chargeRefundedTotal(booking) : undefined;
-  let cashAmount: number | undefined = amount;
-  if (milestoneBooking) {
-    cashAmount = amount !== undefined
-      ? roundOfferMoney(Math.min(Number(amount) || 0, milestoneRefundableCash(booking, chargeRefunded)))
-      : (currentMilestoneOpen(booking) ? refundableOnCurrentCharge(booking.payment, chargeRefunded) : 0);
-  }
 
   const claimed = await CancellationRequest.findOneAndUpdate(
     { _id: request._id, status: { $in: ['pending', 'negotiating'] } },
@@ -180,6 +175,36 @@ const finalizeRefund = async (
   );
   if (!claimed) {
     return { ok: false, status: 409, message: 'This refund request is already being processed' };
+  }
+  const releaseClaim = () => CancellationRequest.updateOne(
+    { _id: request._id, status: 'processing' },
+    { $set: { status: claimed.status } }
+  ).catch(() => null);
+  const releaseLease = () => Booking.updateOne(
+    { _id: booking._id, 'refundLease.requestId': request._id },
+    { $unset: { refundLease: '' } },
+  ).catch(() => null);
+  let cashAmount: number | undefined = amount;
+  if (milestoneBooking) {
+    // CodeRabbit round 5: a milestone completed while this refund runs must
+    // not be refunded. The lease is taken on the booking before the amount is
+    // read, and milestone completion saves only while no lease is active, so
+    // the amount below always sees every completion.
+    const now = new Date();
+    const leased = await Booking.updateOne(
+      { _id: booking._id, $or: [{ 'refundLease.until': null }, { 'refundLease.until': { $lte: now } }, { 'refundLease.requestId': request._id }] },
+      { $set: { refundLease: { requestId: request._id, until: new Date(now.getTime() + REFUND_LEASE_MS) } } },
+    );
+    const fresh = leased.matchedCount === 1 ? await Booking.findById(booking._id) : null;
+    if (!fresh) {
+      await releaseClaim();
+      return { ok: false, status: 409, message: 'Another refund of this booking is being processed. Try again in a moment.' };
+    }
+    booking = fresh;
+    const chargeRefunded = await chargeRefundedTotal(booking);
+    cashAmount = amount !== undefined
+      ? roundOfferMoney(Math.min(Number(amount) || 0, milestoneRefundableCash(booking, chargeRefunded)))
+      : (currentMilestoneOpen(booking) ? refundableOnCurrentCharge(booking.payment, chargeRefunded) : 0);
   }
   if (milestoneBooking) {
     // A previous attempt of this request refunded on the provider and saved
@@ -197,22 +222,23 @@ const finalizeRefund = async (
   // paid is still a partial refund of the booking (they are invoiced and
   // paid out).
   const keepPartial = milestoneBooking && hasOtherPaidMilestone(booking);
+  // No cash goes back: nothing moves at the provider, so the request and the
+  // booking are committed together below (or not at all).
+  const zeroCash = milestoneBooking && !(Number(cashAmount) > 0);
   let result;
   try {
     // One provider operation per request: a retry after a failure that
     // happened once Stripe had already refunded reconciles that refund
     // instead of issuing a second one.
-    result = milestoneBooking && !(Number(cashAmount) > 0)
+    result = zeroCash
       ? { amount: 0, refundId: '', refundSource: 'platform' as const }
       : await executeRefund(String(booking._id), {
         amount: cashAmount, reason, actorId, operationKey,
         ...(keepPartial ? { keepPartial: true } : {}),
       });
   } catch (error: any) {
-    await CancellationRequest.updateOne(
-      { _id: request._id, status: 'processing' },
-      { $set: { status: claimed.status } }
-    ).catch(() => null);
+    await releaseClaim();
+    await releaseLease();
     if (error instanceof RefundError) {
       return { ok: false, status: error.httpStatus, message: error.message, code: error.code };
     }
@@ -234,7 +260,7 @@ const finalizeRefund = async (
   // The provider refund has already settled. Recording it must not depend on
   // either party's account state: a fence rejection here would leave a real
   // refund unrecorded and unretryable (the claim filter rejects a re-run).
-  await request.save();
+  if (!zeroCash) await request.save();
 
   booking.status = isPreCompletionStatus(booking.status)
     ? REFUND_FINALIZED_BOOKING_STATUS
@@ -264,8 +290,29 @@ const finalizeRefund = async (
   // Durable marker: the paid milestones stay owed until they are paid out
   // (retried by the daily job), also when the current checkout is unpaid.
   if (endedMilestonePayout && booking.payment) booking.payment.milestonePayoutDue = true;
-  // Same reason as the request save above: the money has moved already.
-  await booking.save();
+  if (milestoneBooking) booking.refundLease = undefined;
+  if (zeroCash) {
+    // CodeRabbit round 5: approval, cancellation and payout marker in one
+    // transaction. A failure leaves the request retryable (claim released)
+    // instead of approved with the booking still open and no payout marker.
+    const session = await mongoose.startSession();
+    try {
+      session.startTransaction();
+      await request.save({ session });
+      await booking.save({ session });
+      await session.commitTransaction();
+    } catch (error) {
+      await session.abortTransaction().catch(() => null);
+      await releaseClaim();
+      await releaseLease();
+      throw error;
+    } finally {
+      await session.endSession();
+    }
+  } else {
+    // Same reason as the request save above: the money has moved already.
+    await booking.save();
+  }
 
   // A partial refund keeps the remainder billable. When no invoice exists
   // yet it is generated net of the refund; when the booking was already

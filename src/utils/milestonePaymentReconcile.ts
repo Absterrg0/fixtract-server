@@ -140,26 +140,38 @@ export const recoverMilestoneDiscount = async (booking: any, index: number, row:
     const original = buildMilestoneChargePlan(booking, commissionPercent).find((entry) => entry.index === index)?.expectedCustomerGross;
     const fullAmount = computeGrossBookingAmount(booking, commissionPercent);
     if (!(Number(original) > 0) || !(fullAmount > 0) || original! < net) continue;
-    const full = await withReferralDiscount(
-      await calculateAutoDiscount(customerId, professionalId, projectId, fullAmount, customer?.totalSpent || 0, 0, null),
-      customerId, String(booking._id), false,
-    );
-    const fullParts = {
-      loyaltyAmount: full.loyaltyDiscount.amount || 0,
-      repeatBuyerAmount: full.repeatBuyerDiscount.amount || 0,
-      referralDiscountAmount: full.referralDiscount?.amount || 0,
-    };
-    const ratio = original! / fullAmount;
-    const prorated = Object.fromEntries(Object.entries(fullParts).map(([key, amount]) => [key, roundMoney(amount * ratio)]));
-    const remainder = Object.fromEntries(Object.entries(fullParts).map(([key, amount]) =>
-      [key, Math.max(0, roundMoney(amount - earlier.reduce((sum, entry) => sum + cents(entry?.[key]), 0)))]));
-    for (const parts of [prorated, remainder]) {
+    const none = { loyaltyAmount: 0, repeatBuyerAmount: 0, referralDiscountAmount: 0 };
+    let full: any = null;
+    let candidates: Array<Record<string, number>> = [none];
+    if (Math.abs(original! - net) >= 0.01) {
+      // Charged below the plan amount: repeat the checkout's discount.
+      try {
+        full = await withReferralDiscount(
+          await calculateAutoDiscount(customerId, professionalId, projectId, fullAmount, customer?.totalSpent || 0, 0, null),
+          customerId, String(booking._id), false,
+        );
+      } catch (error: any) {
+        console.error(`[RECONCILE] Booking ${booking._id} milestone ${index}: discount rebuild failed:`, error?.message || error);
+        return null;
+      }
+      const fullParts = {
+        loyaltyAmount: full.loyaltyDiscount.amount || 0,
+        repeatBuyerAmount: full.repeatBuyerDiscount.amount || 0,
+        referralDiscountAmount: full.referralDiscount?.amount || 0,
+      };
+      const ratio = original! / fullAmount;
+      candidates = [
+        Object.fromEntries(Object.entries(fullParts).map(([key, amount]) => [key, roundMoney(amount * ratio)])),
+        Object.fromEntries(Object.entries(fullParts).map(([key, amount]) =>
+          [key, Math.max(0, roundMoney(amount - earlier.reduce((sum, entry) => sum + cents(entry?.[key]), 0)))])),
+      ];
+    }
+    for (const parts of candidates) {
       const totalDiscount = roundMoney(parts.loyaltyAmount + parts.repeatBuyerAmount + parts.referralDiscountAmount);
       const discount = {
-        loyaltyTier: full.loyaltyDiscount.tier,
-        loyaltyPercentage: full.loyaltyDiscount.percentage,
+        ...(full ? { loyaltyTier: full.loyaltyDiscount.tier, loyaltyPercentage: full.loyaltyDiscount.percentage,
+          repeatBuyerPercentage: full.repeatBuyerDiscount.percentage } : {}),
         loyaltyAmount: parts.loyaltyAmount,
-        repeatBuyerPercentage: full.repeatBuyerDiscount.percentage,
         repeatBuyerAmount: parts.repeatBuyerAmount,
         pointsRedeemed: 0,
         pointsDiscountAmount: 0,
@@ -228,6 +240,22 @@ const recordMilestoneCharge = async (bookingId: any, index: number, intent: Stri
     }
     source = { ...plain(charged), discount };
   }
+  if (!rowAmountsMatch && !currentMatches) {
+    console.error(`[RECONCILE] Booking ${booking._id} milestone ${index}: intent ${intent.id} (${gross}) has no matching recorded amounts.`);
+    return false;
+  }
+  // CodeRabbit round 5: the milestone is marked paid with this intent BEFORE
+  // its row is settled. A reopen of the milestone matches only while the
+  // milestone still holds the intents it read, so once this write lands it
+  // can no longer reopen a milestone whose charge is being recorded; a stop
+  // between the two writes leaves a paid milestone that the next run records.
+  const milestoneSet: Record<string, any> = {
+    [`milestonePayments.${index}.status`]: 'paid',
+    [`milestonePayments.${index}.stripePaymentIntentId`]: intent.id,
+    [`milestonePayments.${index}.paidStripePaymentIntentId`]: intent.id,
+  };
+  if (!booking.milestonePayments[index].paidAt) milestoneSet[`milestonePayments.${index}.paidAt`] = now;
+  await Booking.updateOne({ _id: booking._id }, { $set: milestoneSet });
   if (row && rowAmountsMatch) {
     await Payment.updateOne(
       { _id: row._id, status: { $in: [...UNSETTLED_ROW_STATUSES, null] } },
@@ -239,7 +267,7 @@ const recordMilestoneCharge = async (bookingId: any, index: number, intent: Stri
         capturedAt: row.capturedAt || now,
       } },
     );
-  } else if (currentMatches) {
+  } else {
     const { buildPaymentUpsertBase } = await import('../handlers/Stripe/payment');
     const base = buildPaymentUpsertBase(booking, {
       status: 'authorized',
@@ -255,19 +283,7 @@ const recordMilestoneCharge = async (bookingId: any, index: number, intent: Stri
       { $set: base, $setOnInsert: { booking: booking._id } },
       { upsert: true },
     );
-  } else {
-    console.error(`[RECONCILE] Booking ${booking._id} milestone ${index}: intent ${intent.id} (${gross}) has no matching recorded amounts.`);
-    return false;
   }
-  row = await Payment.findOne({ booking: booking._id, milestoneIndex: index }).lean();
-
-  const milestoneSet: Record<string, any> = {
-    [`milestonePayments.${index}.status`]: 'paid',
-    [`milestonePayments.${index}.stripePaymentIntentId`]: intent.id,
-    [`milestonePayments.${index}.paidStripePaymentIntentId`]: intent.id,
-  };
-  if (!booking.milestonePayments[index].paidAt) milestoneSet[`milestonePayments.${index}.paidAt`] = now;
-  await Booking.updateOne({ _id: booking._id }, { $set: milestoneSet });
   if (isCurrent && UNSETTLED_ROW_STATUSES.includes(String(booking.payment?.status))) {
     // Booking-level payment fields only while the booking still stores this
     // intent: a replacement checkout saved after the read above stays
@@ -505,7 +521,12 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
         const reopened = await Booking.updateOne(
           { _id: booking._id, [`milestonePayments.${index}.status`]: 'paid', [`milestonePayments.${index}.payoutTransferId`]: null,
             [`milestonePayments.${index}.paidStripePaymentIntentId`]: sameIntent(milestone.paidStripePaymentIntentId),
-            [`milestonePayments.${index}.stripePaymentIntentId`]: sameIntent(milestone.stripePaymentIntentId) },
+            [`milestonePayments.${index}.stripePaymentIntentId`]: sameIntent(milestone.stripePaymentIntentId),
+            // CodeRabbit round 5: never while the booking's current checkout
+            // pays this milestone with another intent. Confirm and the webhook
+            // write that checkout's paid status to the booking before its row,
+            // so this one write sees every recorder (see recordMilestoneCharge).
+            $or: [{ 'payment.milestoneIndex': { $ne: index } }, { 'payment.stripePaymentIntentId': ownIntentId }] },
           { $set: { [`milestonePayments.${index}.status`]: 'pending' },
             $unset: { [`milestonePayments.${index}.paidAt`]: '', [`milestonePayments.${index}.paidStripePaymentIntentId`]: '' } },
         );
