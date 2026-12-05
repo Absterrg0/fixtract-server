@@ -137,7 +137,9 @@ const succeeded = (id: string, bookingId: Types.ObjectId, milestoneIndex?: numbe
 describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
   beforeAll(async () => {
     await mongoose.connect(testUri!, { dbName: `r5_locks_${process.pid}_${Date.now().toString(36)}` });
-    await Promise.all([Payment.syncIndexes(), StripeEvent.syncIndexes(), CancellationRequest.syncIndexes()]);
+    // Build every index first: a transaction on a collection whose indexes
+    // are still being built fails with a transient "catalog changes" error.
+    await Promise.all([Booking.syncIndexes(), User.syncIndexes(), Payment.syncIndexes(), StripeEvent.syncIndexes(), CancellationRequest.syncIndexes()]);
     await PlatformSettings.getCurrentConfig();
     await PlatformSettings.updateOne({}, { $set: { commissionPercent: 0 } });
     customerId = new Types.ObjectId();
