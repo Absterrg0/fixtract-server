@@ -602,7 +602,7 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
         // Only while the milestone still holds the intents read above: a
         // charge recorded meanwhile (webhook, another run) changes them and
         // must never be reopened.
-              const reopened = await Booking.updateOne(
+        const reopened = await Booking.updateOne(
           { _id: booking._id, [`milestonePayments.${index}.status`]: 'paid', [`milestonePayments.${index}.payoutTransferId`]: null,
             [`milestonePayments.${index}.paidStripePaymentIntentId`]: sameIntent(milestone.paidStripePaymentIntentId),
             [`milestonePayments.${index}.stripePaymentIntentId`]: sameIntent(milestone.stripePaymentIntentId),

@@ -466,6 +466,16 @@ export const settleIfAlreadyPaid = async (intentId: string | undefined): Promise
   return null;
 };
 
+const ALREADY_PAID_ERRORS = {
+  paid: { code: 'PAYMENT_ALREADY_RECEIVED', message: 'This payment was already received. Refresh the booking.' },
+  processing: { code: 'PAYMENT_PROCESSING', message: 'Your previous payment is still being processed. Try again in a moment.' },
+  unknown: { code: 'PAYMENT_STATE_UNKNOWN', message: "We couldn't check your previous payment. Try again in a moment." },
+} as const;
+
+/** The checkout error for a settleIfAlreadyPaid result, or null when the intent is unpaid. */
+const alreadyPaidError = (state: Awaited<ReturnType<typeof settleIfAlreadyPaid>>) =>
+  (state ? { success: false as const, error: { ...ALREADY_PAID_ERRORS[state] } } : null);
+
 export const createPaymentIntent = async (
   bookingId: string,
   userId: string,
@@ -640,10 +650,7 @@ export const createPaymentIntent = async (
         const orphan: any = intentId ? await stripe.paymentIntents.retrieve(intentId).catch(() => null) : null;
         if (orphan?.status === 'succeeded' && orphan.metadata?.bookingId === String(booking._id)
           && String(orphan.metadata?.milestoneIndex) === String(milestoneIndex)) {
-          return {
-            success: false,
-            error: { code: 'PAYMENT_ALREADY_RECEIVED', message: 'This payment was already received. Refresh the booking.' },
-          };
+          return alreadyPaidError('paid')!;
         }
       }
     }
@@ -664,25 +671,8 @@ export const createPaymentIntent = async (
       // charge (the webhook ignores a superseded intent) and let the customer
       // pay the milestone twice.
       if (booking.payment.status === 'pending' && !isCheckout) {
-        const paidState = await settleIfAlreadyPaid(booking.payment.stripePaymentIntentId);
-        if (paidState === 'paid') {
-          return {
-            success: false,
-            error: { code: 'PAYMENT_ALREADY_RECEIVED', message: 'This payment was already received. Refresh the booking.' },
-          };
-        }
-        if (paidState === 'processing') {
-          return {
-            success: false,
-            error: { code: 'PAYMENT_PROCESSING', message: 'Your previous payment is still being processed. Try again in a moment.' },
-          };
-        }
-        if (paidState === 'unknown') {
-          return {
-            success: false,
-            error: { code: 'PAYMENT_STATE_UNKNOWN', message: "We couldn't check your previous payment. Try again in a moment." },
-          };
-        }
+        const paidError = alreadyPaidError(await settleIfAlreadyPaid(booking.payment.stripePaymentIntentId));
+        if (paidError) return paidError;
       }
       const isMatchingPendingMilestoneIntent =
         typeof requestedMilestoneIndex === 'number'
@@ -721,25 +711,8 @@ export const createPaymentIntent = async (
           }
           // The intent may have succeeded since it was checked: a replacement
           // would let the customer pay the same milestone twice.
-          const afterCancel = !isCheckout ? await settleIfAlreadyPaid(booking.payment.stripePaymentIntentId) : null;
-          if (afterCancel === 'paid') {
-            return {
-              success: false,
-              error: { code: 'PAYMENT_ALREADY_RECEIVED', message: 'This payment was already received. Refresh the booking.' },
-            };
-          }
-          if (afterCancel === 'processing') {
-            return {
-              success: false,
-              error: { code: 'PAYMENT_PROCESSING', message: 'Your previous payment is still being processed. Try again in a moment.' },
-            };
-          }
-          if (afterCancel === 'unknown') {
-            return {
-              success: false,
-              error: { code: 'PAYMENT_STATE_UNKNOWN', message: "We couldn't check your previous payment. Try again in a moment." },
-            };
-          }
+          const afterCancel = alreadyPaidError(!isCheckout ? await settleIfAlreadyPaid(booking.payment.stripePaymentIntentId) : null);
+          if (afterCancel) return afterCancel;
         }
       }
     }
