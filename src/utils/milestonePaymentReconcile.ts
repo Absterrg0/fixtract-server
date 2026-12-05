@@ -8,6 +8,7 @@ import { buildPaymentDiscountLedgerEntry } from './paymentDiscountLedger';
 import User from '../models/user';
 import PointTransaction from '../models/pointTransaction';
 import DiscountCodeUsage from '../models/discountCodeUsage';
+import Referral from '../models/referral';
 import { buildMilestoneChargePlan } from './milestoneCharges';
 import { computeGrossBookingAmount } from './payment';
 import { calculateAutoDiscount, calculateDiscountedPayouts } from './discountEngine';
@@ -161,11 +162,13 @@ export const recoverMilestoneDiscount = async (booking: any, index: number, row:
       // CodeRabbit round 5: the totals alone cannot tell loyalty from points
       // or a code, and the current tier may not be the one that priced this
       // charge. Rebuild only with evidence: no points or code on this
-      // booking, and another discount snapshot of this booking that records
-      // the same tier and percentages.
-      const [pointsUsed, codeUsed, siblings] = await Promise.all([
+      // booking, no referral bound to it, and another discount snapshot of
+      // this booking that records the same tier and percentages. A legacy row
+      // never stored its own split, so this is the strongest proof left.
+      const [pointsUsed, codeUsed, referralUsed, siblings] = await Promise.all([
         PointTransaction.exists({ relatedBooking: booking._id, source: 'redemption' }),
         DiscountCodeUsage.exists({ booking: booking._id }),
+        Referral.exists({ discountBooking: booking._id }),
         Payment.find({ booking: booking._id, milestoneIndex: { $ne: index }, discount: { $exists: true } }).select('discount').lean(),
       ]);
       const pct = (value: unknown) => Number(value) || 0;
@@ -174,7 +177,7 @@ export const recoverMilestoneDiscount = async (booking: any, index: number, row:
         && pct(snapshot.loyaltyPercentage) === pct(full.loyaltyDiscount.percentage)
         && pct(snapshot.repeatBuyerPercentage) === pct(full.repeatBuyerDiscount.percentage);
       const snapshots = [booking.payment?.discount, ...(siblings as any[]).map((sibling) => sibling.discount)];
-      if (pointsUsed || codeUsed || !snapshots.some(sameTerms)) {
+      if (pointsUsed || codeUsed || referralUsed || !snapshots.some(sameTerms)) {
         console.error(`[RECONCILE] Booking ${booking._id} milestone ${index}: no evidence for the discount split; left for an operator.`);
         return null;
       }
@@ -501,10 +504,17 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
       if (rowIntentId && SETTLED_ROW_STATUSES.includes(String(row?.status))
         && !ledgerEntries.some((entry) => Number(entry?.milestoneIndex) === index)) {
         const rowIntent = await retrieveIntent(rowIntentId);
-        if (belongsHere(rowIntent, index) && await recordMilestoneCharge(booking._id, index, rowIntent)) {
-          outcome.recorded.push(index);
-          const orphanAt = orphans.findIndex((intent) => intent.id === rowIntent.id);
-          if (orphanAt >= 0) orphans.splice(orphanAt, 1);
+        if (belongsHere(rowIntent, index)) {
+          if (await recordMilestoneCharge(booking._id, index, rowIntent)) {
+            outcome.recorded.push(index);
+            const orphanAt = orphans.findIndex((intent) => intent.id === rowIntent.id);
+            if (orphanAt >= 0) orphans.splice(orphanAt, 1);
+          } else {
+            // A confirmed charge whose discount cannot be established: an
+            // operator. (The last checkout prorates while an earlier entry is
+            // missing, so it never gives a discount twice meanwhile.)
+            outcome.unresolved.push(index);
+          }
         }
         continue;
       }

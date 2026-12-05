@@ -290,4 +290,16 @@ describeDb('round 5 QA6 F1: a re-recorded milestone keeps its discount (disposab
     expect(await reconcileMilestonePayments(String(id))).toMatchObject({ recorded: [0] });
     expect((await ledgerOf(id))[0]).toMatchObject({ paymentIntentId: first.id, originalAmount: 200, loyaltyAmount: 4, totalDiscount: 4 });
   });
+
+  it('a settled legacy row whose discount cannot be rebuilt is reported unresolved', async () => {
+    const id = await seedBk096();
+    await payMilestone(id, 0);
+    await Payment.updateOne({ booking: id, milestoneIndex: 0 }, { $unset: { discount: '' } });
+    await Booking.updateOne({ _id: id }, {
+      $pull: { paymentDiscountLedger: { milestoneIndex: 0 } }, $unset: { 'payment.discount': '' },
+    } as any);
+    // Before: the failed repair was not reported and completion went ahead.
+    expect(await reconcileMilestonePayments(String(id))).toMatchObject({ recorded: [], unresolved: [0] });
+    expect(await ledgerOf(id)).toEqual([]);
+  });
 });
