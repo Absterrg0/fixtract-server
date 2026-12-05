@@ -35,6 +35,8 @@ const UNSETTLED_ROW_STATUSES = ['pending', 'failed'];
 
 const roundMoney = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
 const str = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+/** Filter value matching a stored intent id as read (a missing id matches a missing one). */
+const sameIntent = (value: unknown) => str(value) || { $in: [null, ''] };
 
 export type MilestoneReconcileOutcome = {
   /** Milestones whose succeeded charge is now recorded. */
@@ -254,8 +256,22 @@ const recordMilestoneCharge = async (bookingId: any, index: number, intent: Stri
     [`milestonePayments.${index}.stripePaymentIntentId`]: intent.id,
     [`milestonePayments.${index}.paidStripePaymentIntentId`]: intent.id,
   };
-  if (!booking.milestonePayments[index].paidAt) milestoneSet[`milestonePayments.${index}.paidAt`] = now;
-  await Booking.updateOne({ _id: booking._id }, { $set: milestoneSet });
+  const read = booking.milestonePayments[index];
+  if (!read.paidAt) milestoneSet[`milestonePayments.${index}.paidAt`] = now;
+  // Compare-and-set on the milestone this run read: a reopen (or another
+  // recorder) that landed meanwhile wins, and this charge stays for an
+  // operator instead of marking a reopened milestone paid next to its new
+  // checkout.
+  const marked = await Booking.updateOne({
+    _id: booking._id,
+    [`milestonePayments.${index}.status`]: read.status,
+    [`milestonePayments.${index}.paidStripePaymentIntentId`]: sameIntent(read.paidStripePaymentIntentId),
+    [`milestonePayments.${index}.stripePaymentIntentId`]: sameIntent(read.stripePaymentIntentId),
+  }, { $set: milestoneSet });
+  if (marked.matchedCount !== 1) {
+    console.warn(`[RECONCILE] Booking ${booking._id} milestone ${index} changed while recording intent ${intent.id}; not recorded.`);
+    return false;
+  }
   if (row && rowAmountsMatch) {
     await Payment.updateOne(
       { _id: row._id, status: { $in: [...UNSETTLED_ROW_STATUSES, null] } },
@@ -436,6 +452,26 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
       // from the row. A row and milestone that agree are done.
       const row = rows.find((candidate) => Number(candidate.milestoneIndex) === index);
       const rowIntentId = str(row?.stripePaymentIntentId);
+      // CodeRabbit round 5: confirm wrote the ledger entry, but the row still
+      // held the replaced intent and the webhook arrived after the next
+      // checkout (so it skipped this intent). Settle that row from Stripe,
+      // only while it is still the unsettled row this run read.
+      const ledgerEntries: any[] = Array.isArray(booking.paymentDiscountLedger) ? booking.paymentDiscountLedger : [];
+      if (row && ownIntentId && UNSETTLED_ROW_STATUSES.includes(String(row.status))
+        && ledgerEntries.some((entry) => str(entry?.paymentIntentId) === ownIntentId)) {
+        const paid = await retrieveIntent(ownIntentId);
+        if (belongsHere(paid, index) && Math.abs(intentAmount(paid) - (Number(row.totalWithVat) || 0)) < 0.01) {
+          const chargeId = chargeIdOf(paid);
+          const now = new Date();
+          const settled = await Payment.updateOne(
+            { _id: row._id, status: { $in: UNSETTLED_ROW_STATUSES }, stripePaymentIntentId: rowIntentId || { $in: [null, ''] } },
+            { $set: { status: 'authorized', stripePaymentIntentId: ownIntentId, ...(chargeId ? { stripeChargeId: chargeId } : {}),
+              authorizedAt: row.authorizedAt || now, capturedAt: row.capturedAt || now } },
+          );
+          if (settled.modifiedCount === 1) outcome.recorded.push(index);
+        }
+        continue;
+      }
       if (!rowIntentId || !ownIntentId || rowIntentId === ownIntentId
         || !SETTLED_ROW_STATUSES.includes(String(row?.status))) continue;
       const rowIntent = await retrieveIntent(rowIntentId);
@@ -517,8 +553,7 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
         // Only while the milestone still holds the intents read above: a
         // charge recorded meanwhile (webhook, another run) changes them and
         // must never be reopened.
-        const sameIntent = (value: unknown) => str(value) || { $in: [null, ''] };
-        const reopened = await Booking.updateOne(
+              const reopened = await Booking.updateOne(
           { _id: booking._id, [`milestonePayments.${index}.status`]: 'paid', [`milestonePayments.${index}.payoutTransferId`]: null,
             [`milestonePayments.${index}.paidStripePaymentIntentId`]: sameIntent(milestone.paidStripePaymentIntentId),
             [`milestonePayments.${index}.stripePaymentIntentId`]: sameIntent(milestone.stripePaymentIntentId),

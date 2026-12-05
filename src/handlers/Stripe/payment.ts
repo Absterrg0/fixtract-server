@@ -6,6 +6,7 @@
 import { Request, Response } from 'express';
 import { waitUntil } from '@vercel/functions';
 import mongoose from 'mongoose';
+import { randomUUID } from 'crypto';
 import Stripe from 'stripe';
 import { stripe, STRIPE_CONFIG } from '../../services/stripe';
 import Booking from '../../models/booking';
@@ -52,6 +53,7 @@ import { calculateAutoDiscount, validateDiscountCode, MINIMUM_PAYMENT_AMOUNT } f
 // deductPoints moved to webhook handler (handlePaymentIntentSucceeded)
 import { calculateDiscountedPayouts } from '../../utils/discountEngine';
 import { recordPaymentDiscountSnapshot } from '../../utils/paymentDiscountLedger';
+import { acquireRefundLease, noLiveRefundLease, releaseRefundLease } from '../../utils/refundLease';
 import { commissionedPricingLines, commissionedQuoteAmount } from '../../utils/customerPricing';
 import { auditLog } from '../../utils/auditLogger';
 import { notifyBookingPaymentConfirmed } from '../../utils/notifications/bookingPaymentNotify';
@@ -2148,7 +2150,20 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
     booking.payment.transferAttemptedAt = transferAttemptedAt;
     booking.payment.transferIdempotencyKey = transferIdempotencyKey;
     booking.payment.stripeChargeId = latestChargeId;
-    await booking.save();
+    // CodeRabbit round 5: the saved key marks this transfer as in flight, which
+    // stops new refunds. It is saved only while no refund holds the lease, so
+    // a refund and this transfer never compute from the same old share.
+    (booking as any).$where = noLiveRefundLease();
+    try {
+      await booking.save();
+    } catch (leaseError: any) {
+      if (!['DocumentNotFoundError', 'VersionError'].includes(leaseError?.name)
+        || !await Booking.exists({ _id: booking._id, 'refundLease.until': { $gt: new Date() } })) throw leaseError;
+      return {
+        success: false,
+        error: { code: 'REFUND_IN_PROGRESS', message: 'A refund of this booking is being processed. Retry the payout once it is done.' },
+      };
+    }
 
     let transfer;
     try {
@@ -2364,7 +2379,38 @@ export interface RefundResult {
   refundSource: 'platform' | 'professional' | 'mixed';
 }
 
-export const executeRefund = async (
+type ExecuteRefundOptions = Parameters<typeof executeRefundLocked>[1] & {
+  /** A lease the caller already holds (see utils/refundLease); else one is taken here. */
+  leaseHolder?: string;
+};
+
+/**
+ * Refund under the booking's refund lease (CodeRabbit round 5). The lease is
+ * refused while a payout transfer of this charge has no confirmed outcome:
+ * the transfer would still carry the share from before this refund, and no
+ * reversal can run without its transfer id. The payout retry resolves it first.
+ */
+export const executeRefund = async (bookingId: string, opts: ExecuteRefundOptions): Promise<RefundResult> => {
+  const { leaseHolder, ...refundOpts } = opts;
+  if (typeof bookingId !== 'string' || !mongoose.Types.ObjectId.isValid(bookingId)) return executeRefundLocked(bookingId, refundOpts);
+  const holder = leaseHolder || `refund:${randomUUID()}`;
+  const lease = await acquireRefundLease(bookingId, holder);
+  if (lease === 'missing') return executeRefundLocked(bookingId, refundOpts);
+  if (lease === 'payout_in_flight') {
+    throw new RefundError('REFUND_RECONCILIATION_REQUIRED',
+      'A payout transfer of this payment has no confirmed outcome yet. Retry the payout before refunding.', 409);
+  }
+  if (lease === 'busy') {
+    throw new RefundError('REFUND_IN_PROGRESS', 'Another refund of this booking is being processed. Try again in a moment.', 409);
+  }
+  try {
+    return await executeRefundLocked(bookingId, refundOpts);
+  } finally {
+    if (!leaseHolder) await releaseRefundLease(bookingId, holder);
+  }
+};
+
+const executeRefundLocked = async (
   bookingId: string,
   opts: {
     amount?: number;
@@ -2406,17 +2452,6 @@ export const executeRefund = async (
   if (!booking.payment?.stripePaymentIntentId) {
     throw new RefundError('NO_PAYMENT', 'No payment to refund');
   }
-  // CodeRabbit round 5: a payout transfer with an unknown outcome is resent
-  // later exactly as it was saved. A refund now would lower the professional's
-  // share while that request still carries the old amount, and no reversal
-  // runs without a transfer id. The payout retry must resolve it first; the
-  // refund then reverses what the transfer paid above the new share.
-  if (getTransferStatus({ transferStatus: booking.payment.transferStatus, stripeTransferId: booking.payment.stripeTransferId,
-    metadata: (booking.payment as any).metadata }) === 'failed' && ambiguousTransferAttempt(booking.payment)) {
-    throw new RefundError('REFUND_RECONCILIATION_REQUIRED',
-      'A payout transfer of this payment has no confirmed outcome yet. Retry the payout before refunding.', 409);
-  }
-
   const wasStarted = isBookingStarted(booking);
 
   // Legacy bookings predate totalWithVat; fall back to the captured amount so

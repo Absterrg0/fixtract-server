@@ -10,6 +10,7 @@ import { resolveBookingAdminAccess } from '../../utils/bookingDetails/adminAcces
 
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
+import { noLiveRefundLease } from '../../utils/refundLease';
 import Booking, { IQuoteVersion, IQuotationMilestone, IBookingMilestone } from '../../models/booking';
 import User from '../../models/user';
 import Conversation from '../../models/conversation';
@@ -1815,7 +1816,7 @@ export const updateMilestoneWorkStatus = async (req: Request, res: Response) => 
       // CodeRabbit round 5: a refund request computing its amount holds the
       // booking's refund lease. Completing now could leave this milestone in
       // that refund, so the save matches only while no lease is active.
-      (booking as any).$where = { $or: [{ 'refundLease.until': null }, { 'refundLease.until': { $lte: now } }] };
+      (booking as any).$where = noLiveRefundLease(now);
     }
     try {
       await withAnonymizationWriteFence([userId], async (session) => {

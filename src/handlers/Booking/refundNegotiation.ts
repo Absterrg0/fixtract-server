@@ -5,6 +5,7 @@ import Booking from '../../models/booking';
 import User from '../../models/user';
 import CancellationRequest from '../../models/cancellationRequest';
 import { clampRefundReason, executeRefund, RefundError } from '../Stripe/payment';
+import { acquireRefundLease, releaseRefundLease } from '../../utils/refundLease';
 import { loadBasePaymentRows } from '../../utils/paymentRefundLedger';
 import { summarizeBaseRefunds } from '../../utils/paymentRefunds';
 import { isPreCompletionStatus } from '../../utils/refundFinalization';
@@ -24,8 +25,7 @@ import {
 } from '../../utils/refundFinalization';
 
 const REFUND_FINALIZED_BOOKING_STATUS = 'cancelled';
-/** How long a refund request may hold the booking's refund lease (see finalizeRefund). */
-const REFUND_LEASE_MS = 15 * 60 * 1000;
+
 
 const roundOfferMoney = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
 const hasMilestones = (booking: any): boolean =>
@@ -180,31 +180,34 @@ const finalizeRefund = async (
     { _id: request._id, status: 'processing' },
     { $set: { status: claimed.status } }
   ).catch(() => null);
-  const releaseLease = () => Booking.updateOne(
-    { _id: booking._id, 'refundLease.requestId': request._id },
-    { $unset: { refundLease: '' } },
-  ).catch(() => null);
+  const leaseHolder = `request:${String(request._id)}`;
+  const releaseLease = () => releaseRefundLease(booking._id, leaseHolder);
   let cashAmount: number | undefined = amount;
   if (milestoneBooking) {
     // CodeRabbit round 5: a milestone completed while this refund runs must
     // not be refunded. The lease is taken on the booking before the amount is
-    // read, and milestone completion saves only while no lease is active, so
-    // the amount below always sees every completion.
-    const now = new Date();
-    const leased = await Booking.updateOne(
-      { _id: booking._id, $or: [{ 'refundLease.until': null }, { 'refundLease.until': { $lte: now } }, { 'refundLease.requestId': request._id }] },
-      { $set: { refundLease: { requestId: request._id, until: new Date(now.getTime() + REFUND_LEASE_MS) } } },
-    );
-    const fresh = leased.matchedCount === 1 ? await Booking.findById(booking._id) : null;
-    if (!fresh) {
+    // read, and milestone completion saves only while no lease is live, so
+    // the amount below always sees every completion (see utils/refundLease).
+    try {
+      const lease = await acquireRefundLease(booking._id, leaseHolder);
+      const fresh = lease === 'held' ? await Booking.findById(booking._id) : null;
+      if (!fresh) {
+        await releaseClaim();
+        if (lease === 'held') await releaseLease();
+        return lease === 'payout_in_flight'
+          ? { ok: false, status: 409, code: 'REFUND_RECONCILIATION_REQUIRED', message: 'A payout transfer of this payment has no confirmed outcome yet. Retry the payout before refunding.' }
+          : { ok: false, status: 409, message: 'Another refund of this booking is being processed. Try again in a moment.' };
+      }
+      booking = fresh;
+      const chargeRefunded = await chargeRefundedTotal(booking);
+      cashAmount = amount !== undefined
+        ? roundOfferMoney(Math.min(Number(amount) || 0, milestoneRefundableCash(booking, chargeRefunded)))
+        : (currentMilestoneOpen(booking) ? refundableOnCurrentCharge(booking.payment, chargeRefunded) : 0);
+    } catch (error) {
       await releaseClaim();
-      return { ok: false, status: 409, message: 'Another refund of this booking is being processed. Try again in a moment.' };
+      await releaseLease();
+      throw error;
     }
-    booking = fresh;
-    const chargeRefunded = await chargeRefundedTotal(booking);
-    cashAmount = amount !== undefined
-      ? roundOfferMoney(Math.min(Number(amount) || 0, milestoneRefundableCash(booking, chargeRefunded)))
-      : (currentMilestoneOpen(booking) ? refundableOnCurrentCharge(booking.payment, chargeRefunded) : 0);
   }
   if (milestoneBooking) {
     // A previous attempt of this request refunded on the provider and saved
@@ -234,6 +237,7 @@ const finalizeRefund = async (
       ? { amount: 0, refundId: '', refundSource: 'platform' as const }
       : await executeRefund(String(booking._id), {
         amount: cashAmount, reason, actorId, operationKey,
+        ...(milestoneBooking ? { leaseHolder } : {}),
         ...(keepPartial ? { keepPartial: true } : {}),
       });
   } catch (error: any) {

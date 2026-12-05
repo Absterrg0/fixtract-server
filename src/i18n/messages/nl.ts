@@ -764,6 +764,7 @@ export const nl: Record<MessageKey, string> = {
   "payment.we_couldnt_process_refund_check_payment": "We konden de terugbetaling niet verwerken. Controleer de betalingsstatus voordat je het opnieuw probeert.",
   "payment.we_couldnt_start_payment_try_again": "We konden de betaling niet starten. Probeer het opnieuw.",
   "payment.payout_transfer_no_confirmed_outcome_retry": "Een uitbetaling van deze betaling heeft nog geen bevestigde uitkomst. Probeer de uitbetaling opnieuw voordat je terugbetaalt.",
+  "payment.refund_this_booking_being_processed_retry_payout": "Er wordt een terugbetaling voor deze boeking verwerkt. Probeer de uitbetaling opnieuw zodra die klaar is.",
   "points.employees_cannot_earn_or_spend_points": "Medewerkers kunnen geen punten verdienen of besteden",
   "points.insufficient_points_checkout_uses": "Onvoldoende punten: je hebt {value} punten, deze betaling gebruikt er {points}.",
   "points.insufficient_points_has_value_needs_amount": "Onvoldoende punten: {value} beschikbaar, {amount} nodig",

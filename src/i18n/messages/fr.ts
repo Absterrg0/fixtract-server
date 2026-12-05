@@ -764,6 +764,7 @@ export const fr: Record<MessageKey, string> = {
   "payment.we_couldnt_process_refund_check_payment": "Nous n'avons pas pu traiter le remboursement. Vérifiez le statut du paiement avant de réessayer.",
   "payment.we_couldnt_start_payment_try_again": "Nous n'avons pas pu lancer le paiement. Veuillez réessayer.",
   "payment.payout_transfer_no_confirmed_outcome_retry": "Un virement de versement de ce paiement n'a pas encore de résultat confirmé. Relancez le versement avant de rembourser.",
+  "payment.refund_this_booking_being_processed_retry_payout": "Un remboursement de cette réservation est en cours de traitement. Relancez le versement une fois celui-ci terminé.",
   "points.employees_cannot_earn_or_spend_points": "Les employés ne peuvent pas gagner ni dépenser de points",
   "points.insufficient_points_checkout_uses": "Points insuffisants : vous avez {value} points, ce paiement en utilise {points}.",
   "points.insufficient_points_has_value_needs_amount": "Points insuffisants : {value} disponibles, {amount} nécessaires",

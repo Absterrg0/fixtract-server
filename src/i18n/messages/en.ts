@@ -764,6 +764,7 @@ export const en = {
   "payment.we_couldnt_process_refund_check_payment": "We couldn't process the refund. Check the payment status before retrying.",
   "payment.we_couldnt_start_payment_try_again": "We couldn't start the payment. Please try again.",
   "payment.payout_transfer_no_confirmed_outcome_retry": "A payout transfer of this payment has no confirmed outcome yet. Retry the payout before refunding.",
+  "payment.refund_this_booking_being_processed_retry_payout": "A refund of this booking is being processed. Retry the payout once it is done.",
   "points.employees_cannot_earn_or_spend_points": "Employees cannot earn or spend points",
   "points.insufficient_points_checkout_uses": "Insufficient points: you have {value} points, this checkout uses {points}.",
   "points.insufficient_points_has_value_needs_amount": "Insufficient points: has {value}, needs {amount}",

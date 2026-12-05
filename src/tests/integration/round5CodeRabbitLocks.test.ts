@@ -60,7 +60,8 @@ import User from '../../models/user';
 import PlatformSettings from '../../models/platformSettings';
 import StripeEvent from '../../models/stripeEvent';
 import CancellationRequest from '../../models/cancellationRequest';
-import { confirmPayment, executeRefund, RefundError } from '../../handlers/Stripe/payment';
+import { captureAndTransferPayment, confirmPayment, executeRefund, RefundError } from '../../handlers/Stripe/payment';
+import { acquireRefundLease } from '../../utils/refundLease';
 import { settleSucceededPaymentIntent } from '../../handlers/Stripe/webhooks';
 import { reconcileMilestonePayments } from '../../utils/milestonePaymentReconcile';
 import { professionalRespondToCancellation } from '../../handlers/Booking/refundNegotiation';
@@ -204,12 +205,11 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
   });
 
   it('1: while a refund holds the booking, the milestone cannot be completed', async () => {
-    const requestId = new Types.ObjectId();
     const id = await seed(
       [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0' },
         { status: 'paid', workStatus: 'in_progress', paidStripePaymentIntentId: 'pi_v1', stripePaymentIntentId: 'pi_v1' }],
       { status: 'authorized', milestoneIndex: 1, stripePaymentIntentId: 'pi_v1' },
-      { refundLease: { requestId, until: new Date(Date.now() + 60_000) } },
+      { refundLease: { holder: 'request:other', until: new Date(Date.now() + 60_000) } },
     );
     const blocked = await complete(id, 1);
     expect(blocked.statusCode).toBe(409);
@@ -372,5 +372,139 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
     // A settled row is never taken over by a later repair.
     await settleSucceededPaymentIntent(succeeded('pi_p', id, 1) as any);
     expect(await Payment.countDocuments({ booking: id, milestoneIndex: 1 })).toBe(1);
+  });
+
+  // ── Follow-ups from CodeRabbit's re-review ─────────────────────────────────
+  const paidPhase1 = () => seed(
+    [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0' },
+      { status: 'paid', workStatus: 'in_progress', paidStripePaymentIntentId: 'pi_v1', stripePaymentIntentId: 'pi_v1' }],
+    { status: 'authorized', milestoneIndex: 1, stripePaymentIntentId: 'pi_v1', stripeChargeId: 'ch_v1' },
+  );
+
+  it('1: a failure while reading the refundable amount releases the claim and the lease', async () => {
+    const id = await paidPhase1();
+    await row(id, 1, { status: 'authorized', stripePaymentIntentId: 'pi_v1', stripeChargeId: 'ch_v1' });
+    await requestRefund(id);
+    const find = Payment.find.bind(Payment);
+    vi.spyOn(Payment, 'find').mockImplementation(((...args: any[]) => {
+      const query: any = (find as any)(...args);
+      return {
+        select: (...fields: any[]) => ({
+          lean: async () => {
+            if (await Booking.exists({ _id: id, 'refundLease.holder': { $exists: true } })) throw new Error('read failed');
+            return query.select(...fields).lean();
+          },
+        }),
+      };
+    }) as any);
+    const res = await approve(id);
+    expect(res.statusCode).toBe(500);
+    expect(((await CancellationRequest.findOne({ booking: id }).lean()) as any).status).toBe('pending');
+    expect(((await Booking.findById(id).lean()) as any).refundLease).toBeUndefined();
+  });
+
+  it('1: a refund whose lease expired and was taken over never reaches the provider', async () => {
+    const id = await paidPhase1();
+    await Booking.updateOne({ _id: id }, { $set: { refundLease: { holder: 'request:late', until: new Date(Date.now() - 1000) } } });
+    expect(await acquireRefundLease(id, 'request:other')).toBe('held');
+    await expect(executeRefund(String(id), { amount: 10, operationKey: 'refund-request-late', leaseHolder: 'request:late' }))
+      .rejects.toMatchObject({ code: 'REFUND_IN_PROGRESS', httpStatus: 409 });
+    expect(stripeMocks.refundCreate).not.toHaveBeenCalled();
+  });
+
+  it('3: a refund waits while a payout transfer is in flight (key saved, no transfer yet)', async () => {
+    const id = await paidPhase1();
+    await Booking.updateOne({ _id: id }, { $set: { 'payment.transferIdempotencyKey': 'bk:transfer:v2-b', 'payment.transferStatus': 'pending' } });
+    await expect(executeRefund(String(id), { amount: 10, operationKey: 'refund-request-inflight' }))
+      .rejects.toMatchObject({ code: 'REFUND_RECONCILIATION_REQUIRED', httpStatus: 409 });
+    expect(stripeMocks.refundCreate).not.toHaveBeenCalled();
+  });
+
+  it('3: a payout does not start its transfer while a refund holds the booking', async () => {
+    const id = await seed([], {}, {
+      milestonePayments: [],
+      status: 'completed',
+      payment: { ...charged, status: 'authorized', stripePaymentIntentId: 'pi_done', stripeChargeId: 'ch_done', transferStatus: 'pending' },
+      refundLease: { holder: 'refund:running', until: new Date(Date.now() + 60_000) },
+    });
+    await Payment.collection.insertOne({ booking: id, customer: customerId, professional: professionalId, milestoneIndex: null, method: 'card',
+      ...charged, status: 'authorized', stripePaymentIntentId: 'pi_done', stripeChargeId: 'ch_done' } as any);
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => succeeded(intentId, id));
+    const result = await captureAndTransferPayment(String(id));
+    expect(result).toMatchObject({ success: false, error: { code: 'REFUND_IN_PROGRESS' } });
+    expect(stripeMocks.transferCreate).not.toHaveBeenCalled();
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.payment.transferIdempotencyKey).toBeUndefined();
+    // Once the refund is done the payout runs.
+    await Booking.updateOne({ _id: id }, { $unset: { refundLease: '' } });
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
+    expect(stripeMocks.transferCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('4: a reopen and a new checkout that land before a recorder marks the milestone paid win', async () => {
+    // Phase 1 "paid" on pi_q (never charged); pi_p, created for Phase 1,
+    // succeeded and is reported as an unapplied charge.
+    const id = await seed(
+      [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0' },
+        { status: 'paid', workStatus: 'in_progress', paidStripePaymentIntentId: 'pi_q', stripePaymentIntentId: 'pi_q', paidAt: new Date() }],
+      { status: 'authorized', milestoneIndex: 0, stripePaymentIntentId: 'pi_v0' },
+    );
+    await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await row(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_q' });
+    await StripeEvent.collection.insertOne({ eventId: 'reconciliation:pi_p', type: 'payment_intent.succeeded', status: 'processed',
+      reconciliation: { required: true, bookingId: id, paymentIntentId: 'pi_p', resolvedAt: null } } as any);
+    const intents: Record<string, any> = {
+      pi_v0: succeeded('pi_v0', id, 0),
+      pi_q: { id: 'pi_q', status: 'requires_payment_method', amount: 60500, currency: 'eur', metadata: { bookingId: String(id) } },
+      pi_p: succeeded('pi_p', id, 1),
+    };
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => ({ ...intents[intentId] }));
+    const bookingUpdate = Booking.updateOne.bind(Booking);
+    let raced = false;
+    vi.spyOn(Booking, 'updateOne').mockImplementation((async (filter: any, update: any, ...rest: any[]) => {
+      if (!raced && update?.$set?.['milestonePayments.1.paidStripePaymentIntentId'] === 'pi_p') {
+        raced = true;
+        // Another reconcile reopened Phase 1 and the customer opened a new checkout.
+        await bookingUpdate({ _id: id }, {
+          $set: { 'milestonePayments.1.status': 'pending', 'payment.stripePaymentIntentId': 'pi_new', 'payment.status': 'pending', 'payment.milestoneIndex': 1 },
+          $unset: { 'milestonePayments.1.paidAt': '', 'milestonePayments.1.paidStripePaymentIntentId': '' },
+        });
+      }
+      return (bookingUpdate as any)(filter, update, ...rest);
+    }) as any);
+    const outcome = await reconcileMilestonePayments(String(id));
+    expect(raced).toBe(true);
+    // Before: Phase 1 marked paid with pi_p while the new checkout stays payable.
+    expect(outcome.recorded).toEqual([]);
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.milestonePayments[1].status).toBe('pending');
+    expect(await Payment.findOne({ booking: id, milestoneIndex: 1 }).lean()).toMatchObject({ status: 'pending', stripePaymentIntentId: 'pi_q' });
+    // The charge stays an open operator item.
+    expect(await StripeEvent.countDocuments({ 'reconciliation.paymentIntentId': 'pi_p', 'reconciliation.resolvedAt': null })).toBe(1);
+  });
+
+  it('5: a next checkout between confirm and the webhook still leaves the earlier row settled', async () => {
+    const id = await seed(
+      [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0' }, { workStatus: 'in_progress' }],
+      { status: 'pending', milestoneIndex: 1, stripePaymentIntentId: 'pi_p' },
+    );
+    await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await row(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_q' });
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => succeeded(intentId, id, intentId === 'pi_p' ? 1 : 0));
+    const res = response();
+    await confirmPayment({ user: { _id: customerId }, body: { bookingId: String(id), paymentIntentId: 'pi_p' } } as any, res);
+    expect(res.statusCode).toBe(200);
+    // The customer opens Phase 2's checkout before pi_p's webhook arrives.
+    await Booking.updateOne({ _id: id }, { $set: {
+      'payment.stripePaymentIntentId': 'pi_next', 'payment.status': 'pending', 'payment.milestoneIndex': 2, 'milestonePayments.2.workStatus': 'in_progress',
+    } });
+    await settleSucceededPaymentIntent(succeeded('pi_p', id, 1) as any);
+    expect((await Payment.findOne({ booking: id, milestoneIndex: 1 }).lean() as any).status).toBe('pending');
+    // Before: reconcile saw the ledger entry and skipped the pending row.
+    const outcome = await reconcileMilestonePayments(String(id));
+    expect(outcome.recorded).toEqual([1]);
+    expect(await Payment.findOne({ booking: id, milestoneIndex: 1 }).lean()).toMatchObject({
+      status: 'authorized', stripePaymentIntentId: 'pi_p', stripeChargeId: 'ch_pi_p',
+    });
   });
 });
