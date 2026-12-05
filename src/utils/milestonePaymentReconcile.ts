@@ -485,16 +485,19 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
       if (row && ownIntentId && UNSETTLED_ROW_STATUSES.includes(String(row.status))
         && ledgerEntries.some((entry) => str(entry?.paymentIntentId) === ownIntentId)) {
         const paid = await retrieveIntent(ownIntentId);
+        let settled = false;
         if (belongsHere(paid, index) && Math.abs(intentAmount(paid) - (Number(row.totalWithVat) || 0)) < 0.01) {
           const chargeId = chargeIdOf(paid);
           const now = new Date();
-          const settled = await Payment.updateOne(
+          const result = await Payment.updateOne(
             { _id: row._id, status: { $in: UNSETTLED_ROW_STATUSES }, stripePaymentIntentId: rowIntentId || { $in: [null, ''] } },
             { $set: { status: 'authorized', stripePaymentIntentId: ownIntentId, ...(chargeId ? { stripeChargeId: chargeId } : {}),
               authorizedAt: row.authorizedAt || now, capturedAt: row.capturedAt || now } },
           );
-          if (settled.modifiedCount === 1) outcome.recorded.push(index);
+          settled = result.modifiedCount === 1;
         }
+        // A row that stays unsettled is reported, never silently skipped.
+        outcome[settled ? 'recorded' : 'unresolved'].push(index);
         continue;
       }
       // CodeRabbit round 5: the row was settled but the ledger write after it

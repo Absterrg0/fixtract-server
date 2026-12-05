@@ -12,6 +12,7 @@ import { stripe, STRIPE_CONFIG } from '../../services/stripe';
 import Booking from '../../models/booking';
 import User from '../../models/user';
 import Payment from '../../models/payment';
+import StripeEvent from '../../models/stripeEvent';
 import { paymentRowFilter } from '../../utils/paymentRowFilter';
 import {
   buildPaymentIntentIdempotencyKey,
@@ -625,6 +626,26 @@ export const createPaymentIntent = async (
         .find((entry) => entry.index === milestoneIndex) || null;
       if (planEntry) chargeAmount = planEntry.expectedCustomerGross;
       milestonePlanEntry = planEntry;
+    }
+
+    // CodeRabbit round 5: a succeeded charge for this milestone that is not
+    // applied yet (an open reconciliation item) means the milestone is paid.
+    // A new checkout next to it could charge the customer twice.
+    if (milestoneIndex !== null && !isCheckout) {
+      const items: any[] = await StripeEvent.find({
+        'reconciliation.required': true, 'reconciliation.resolvedAt': null, 'reconciliation.bookingId': booking._id,
+      }).select('reconciliation.paymentIntentId').lean();
+      for (const item of items) {
+        const intentId = item.reconciliation?.paymentIntentId;
+        const orphan: any = intentId ? await stripe.paymentIntents.retrieve(intentId).catch(() => null) : null;
+        if (orphan?.status === 'succeeded' && orphan.metadata?.bookingId === String(booking._id)
+          && String(orphan.metadata?.milestoneIndex) === String(milestoneIndex)) {
+          return {
+            success: false,
+            error: { code: 'PAYMENT_ALREADY_RECEIVED', message: 'This payment was already received. Refresh the booking.' },
+          };
+        }
+      }
     }
 
     if (booking.payment?.stripePaymentIntentId && booking.payment?.stripeClientSecret) {
@@ -2153,12 +2174,17 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
     // CodeRabbit round 5: the saved key marks this transfer as in flight, which
     // stops new refunds. It is saved only while no refund holds the lease, so
     // a refund and this transfer never compute from the same old share.
-    (booking as any).$where = noLiveRefundLease();
+    // The amount above was computed from this refund total: a refund that
+    // finished meanwhile (lease already released) must not be paid out over.
+    const refundTotalRead = booking.payment.refundAmount;
+    (booking as any).$where = {
+      ...noLiveRefundLease(),
+      'payment.refundAmount': refundTotalRead == null ? { $in: [null] } : refundTotalRead,
+    };
     try {
       await booking.save();
     } catch (leaseError: any) {
-      if (!['DocumentNotFoundError', 'VersionError'].includes(leaseError?.name)
-        || !await Booking.exists({ _id: booking._id, 'refundLease.until': { $gt: new Date() } })) throw leaseError;
+      if (!['DocumentNotFoundError', 'VersionError'].includes(leaseError?.name)) throw leaseError;
       return {
         success: false,
         error: { code: 'REFUND_IN_PROGRESS', message: 'A refund of this booking is being processed. Retry the payout once it is done.' },

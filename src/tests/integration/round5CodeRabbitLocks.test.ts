@@ -60,7 +60,7 @@ import User from '../../models/user';
 import PlatformSettings from '../../models/platformSettings';
 import StripeEvent from '../../models/stripeEvent';
 import CancellationRequest from '../../models/cancellationRequest';
-import { captureAndTransferPayment, confirmPayment, executeRefund, RefundError } from '../../handlers/Stripe/payment';
+import { captureAndTransferPayment, confirmPayment, createPaymentIntent, executeRefund, RefundError } from '../../handlers/Stripe/payment';
 import { acquireRefundLease } from '../../utils/refundLease';
 import { settleSucceededPaymentIntent } from '../../handlers/Stripe/webhooks';
 import { reconcileMilestonePayments } from '../../utils/milestonePaymentReconcile';
@@ -544,4 +544,58 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
     expect(stored.status).toBe('cancelled');
     expect(stored.calendarReleasePending).toBeUndefined();
   }, 20_000);
+
+  it('3: a refund that finishes between the payout amount and its key save stops the payout', async () => {
+    const id = await seed([], {}, {
+      milestonePayments: [],
+      status: 'completed',
+      payment: { ...charged, status: 'authorized', stripePaymentIntentId: 'pi_done', stripeChargeId: 'ch_done', transferStatus: 'pending' },
+    });
+    await Payment.collection.insertOne({ booking: id, customer: customerId, professional: professionalId, milestoneIndex: null, method: 'card',
+      ...charged, status: 'authorized', stripePaymentIntentId: 'pi_done', stripeChargeId: 'ch_done' } as any);
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => succeeded(intentId, id));
+    // The payout reads the settled charge to size the transfer; a refund of
+    // 50 completes (and releases its lease) right then.
+    stripeMocks.chargeRetrieve.mockImplementationOnce(async (chargeId: string) => {
+      await Booking.updateOne({ _id: id }, { $set: { 'payment.refundAmount': 50, 'payment.status': 'partially_refunded' } });
+      return { id: chargeId, currency: 'eur', amount: 60500, amount_refunded: 0, balance_transaction: { id: 'txn', amount: 60500, currency: 'eur' } };
+    });
+    // Before: the transfer went out with the share from before the refund.
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: false, error: { code: 'REFUND_IN_PROGRESS' } });
+    expect(stripeMocks.transferCreate).not.toHaveBeenCalled();
+  });
+
+  it('4: no new checkout opens for a milestone with an unapplied succeeded charge', async () => {
+    const id = await seed(
+      [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0' }, { workStatus: 'in_progress' }],
+      { status: 'authorized', milestoneIndex: 0, stripePaymentIntentId: 'pi_v0' },
+    );
+    await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await voorschotLedger(id);
+    await StripeEvent.collection.insertOne({ eventId: 'reconciliation:pi_p', type: 'payment_intent.succeeded', status: 'processed',
+      reconciliation: { required: true, bookingId: id, paymentIntentId: 'pi_p', resolvedAt: null } } as any);
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => succeeded(intentId, id, intentId === 'pi_p' ? 1 : 0));
+    // Through the real checkout: before, it opened a second payable checkout.
+    const created = await createPaymentIntent(String(id), String(customerId), 0, 1);
+    expect(created).toMatchObject({ success: false, error: { code: 'PAYMENT_ALREADY_RECEIVED' } });
+  });
+
+  it('5: a ledger-recorded charge whose row cannot be settled is reported unresolved', async () => {
+    const id = await seed(
+      [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0' },
+        { status: 'paid', workStatus: 'in_progress', paidStripePaymentIntentId: 'pi_p', stripePaymentIntentId: 'pi_p', paidAt: new Date() }],
+      { status: 'pending', milestoneIndex: 2, stripePaymentIntentId: 'pi_next' },
+    );
+    await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await voorschotLedger(id);
+    await row(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_q' });
+    await Booking.updateOne({ _id: id }, { $push: { paymentDiscountLedger: { paymentIntentId: 'pi_p', milestoneIndex: 1, netAmount: 500,
+      vatAmount: 105, totalWithVat: 605, professionalPayout: 500, originalAmount: 500, totalDiscount: 0, recordedAt: new Date() } } } as any);
+    // Stripe cannot confirm pi_p right now.
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => (intentId === 'pi_p'
+      ? { id: 'pi_p', status: 'processing', amount: 60500, currency: 'eur', metadata: { bookingId: String(id), milestoneIndex: '1' } }
+      : { ...succeeded(intentId, id, 0), status: intentId === 'pi_next' ? 'requires_payment_method' : 'succeeded' }));
+    // Before: skipped silently, the row stayed pending with nothing reported.
+    expect((await reconcileMilestonePayments(String(id))).unresolved).toContain(1);
+  });
 });
