@@ -6,6 +6,8 @@ import { stripe } from '../services/stripe';
 import { convertFromStripeAmount } from './payment';
 import { buildPaymentDiscountLedgerEntry } from './paymentDiscountLedger';
 import User from '../models/user';
+import PointTransaction from '../models/pointTransaction';
+import DiscountCodeUsage from '../models/discountCodeUsage';
 import { buildMilestoneChargePlan } from './milestoneCharges';
 import { computeGrossBookingAmount } from './payment';
 import { calculateAutoDiscount, calculateDiscountedPayouts } from './discountEngine';
@@ -120,8 +122,8 @@ const snapshotExplainsNet = (discount: any, net: number): boolean => {
  * last milestone the remainder after the earlier recorded shares. That
  * computation is repeated here, and a candidate is accepted only when it
  * reproduces the row exactly: the net charged, the professional payout and
- * the platform commission. Anything else (points, a code, a changed tier or
- * commission) returns null, and the charge is left for an operator instead of
+ * the platform commission, and only when the booking shows no points or code
+ * and another snapshot of it records the same tier. Anything else returns null, and the charge is left for an operator instead of
  * being recorded as "no discount".
  */
 export const recoverMilestoneDiscount = async (booking: any, index: number, row: any): Promise<Record<string, any> | null> => {
@@ -154,6 +156,26 @@ export const recoverMilestoneDiscount = async (booking: any, index: number, row:
         );
       } catch (error: any) {
         console.error(`[RECONCILE] Booking ${booking._id} milestone ${index}: discount rebuild failed:`, error?.message || error);
+        return null;
+      }
+      // CodeRabbit round 5: the totals alone cannot tell loyalty from points
+      // or a code, and the current tier may not be the one that priced this
+      // charge. Rebuild only with evidence: no points or code on this
+      // booking, and another discount snapshot of this booking that records
+      // the same tier and percentages.
+      const [pointsUsed, codeUsed, siblings] = await Promise.all([
+        PointTransaction.exists({ relatedBooking: booking._id, source: 'redemption' }),
+        DiscountCodeUsage.exists({ booking: booking._id }),
+        Payment.find({ booking: booking._id, milestoneIndex: { $ne: index }, discount: { $exists: true } }).select('discount').lean(),
+      ]);
+      const pct = (value: unknown) => Number(value) || 0;
+      const sameTerms = (snapshot: any) => Boolean(snapshot?.loyaltyTier)
+        && snapshot.loyaltyTier === full.loyaltyDiscount.tier
+        && pct(snapshot.loyaltyPercentage) === pct(full.loyaltyDiscount.percentage)
+        && pct(snapshot.repeatBuyerPercentage) === pct(full.repeatBuyerDiscount.percentage);
+      const snapshots = [booking.payment?.discount, ...(siblings as any[]).map((sibling) => sibling.discount)];
+      if (pointsUsed || codeUsed || !snapshots.some(sameTerms)) {
+        console.error(`[RECONCILE] Booking ${booking._id} milestone ${index}: no evidence for the discount split; left for an operator.`);
         return null;
       }
       const fullParts = {
@@ -469,6 +491,20 @@ export const reconcileMilestonePayments = async (bookingId: string): Promise<Mil
               authorizedAt: row.authorizedAt || now, capturedAt: row.capturedAt || now } },
           );
           if (settled.modifiedCount === 1) outcome.recorded.push(index);
+        }
+        continue;
+      }
+      // CodeRabbit round 5: the row was settled but the ledger write after it
+      // failed. The next checkout reads the ledger, so record the entry from
+      // the row's own intent (recordMilestoneCharge is idempotent for a row
+      // that already holds this intent).
+      if (rowIntentId && SETTLED_ROW_STATUSES.includes(String(row?.status))
+        && !ledgerEntries.some((entry) => Number(entry?.milestoneIndex) === index)) {
+        const rowIntent = await retrieveIntent(rowIntentId);
+        if (belongsHere(rowIntent, index) && await recordMilestoneCharge(booking._id, index, rowIntent)) {
+          outcome.recorded.push(index);
+          const orphanAt = orphans.findIndex((intent) => intent.id === rowIntent.id);
+          if (orphanAt >= 0) orphans.splice(orphanAt, 1);
         }
         continue;
       }

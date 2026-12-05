@@ -2004,15 +2004,21 @@ BookingSchema.post("save", async function (doc) {
       await releaseCalendarReservations("booking", doc._id, session || undefined);
     }
     if (doc.calendarReleasePending) {
-      await Booking.updateOne({ _id: doc._id }, { $unset: { calendarReleasePending: 1 } });
+      // In the save's own transaction: an unsessioned write to this document
+      // would wait on the transaction's lock until the transaction times out.
+      await Booking.updateOne({ _id: doc._id }, { $unset: { calendarReleasePending: 1 } }, session ? { session } : undefined);
       doc.calendarReleasePending = undefined;
     }
   } catch (error) {
     console.error("Failed to release booking calendar reservations; retry queued", error);
     doc.calendarReleasePending = true;
+    // With the save's session too: the marker matters only if the terminal
+    // status commits, and it commits or rolls back with it.
+    const session = typeof (doc as any).$session === "function" ? (doc as any).$session() : undefined;
     await Booking.updateOne(
       { _id: doc._id },
       { $set: { calendarReleasePending: true } },
+      session ? { session } : undefined,
     ).catch((updateError) => {
       console.error("Failed to record pending booking calendar release", updateError);
     });

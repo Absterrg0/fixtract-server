@@ -114,6 +114,11 @@ const row = (bookingId: Types.ObjectId, index: number, fields: Record<string, an
   booking: bookingId, customer: customerId, professional: professionalId, milestoneIndex: index, method: 'card', ...charged, ...fields,
 } as any);
 
+/** The ledger entry the settled Voorschot charge has (its row alone is a partial record). */
+const voorschotLedger = (bookingId: Types.ObjectId) => Booking.updateOne({ _id: bookingId }, { $push: { paymentDiscountLedger: {
+  paymentIntentId: 'pi_v0', milestoneIndex: 0, netAmount: 500, vatAmount: 105, totalWithVat: 605, professionalPayout: 500,
+  originalAmount: 500, totalDiscount: 0, recordedAt: new Date() } } } as any);
+
 const requestRefund = (bookingId: Types.ObjectId) => CancellationRequest.create({
   booking: bookingId, requestedBy: customerId, requestedRole: 'customer', status: 'pending', reason: 'Poor communication',
 });
@@ -181,6 +186,7 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
       { status: 'authorized', milestoneIndex: 1, stripePaymentIntentId: 'pi_v1', stripeChargeId: 'ch_v1' },
     );
     await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await voorschotLedger(id);
     await row(id, 1, { status: 'authorized', stripePaymentIntentId: 'pi_v1', stripeChargeId: 'ch_v1' });
     await requestRefund(id);
     stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => succeeded(intentId, id));
@@ -229,6 +235,7 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
       { status: 'pending', milestoneIndex: 1, stripePaymentIntentId: 'pi_open' },
     );
     await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await voorschotLedger(id);
     await requestRefund(id);
     const save = Booking.prototype.save;
     let failed = false;
@@ -297,6 +304,7 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
       { status: 'pending', milestoneIndex: 1, stripePaymentIntentId: 'pi_p' },
     );
     await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await voorschotLedger(id);
     await row(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_p' });
     const intents: Record<string, any> = {
       pi_v0: succeeded('pi_v0', id, 0),
@@ -331,6 +339,7 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
       { status: 'authorized', milestoneIndex: 0, stripePaymentIntentId: 'pi_v0' },
     );
     await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await voorschotLedger(id);
     await row(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_old' });
     stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => succeeded(intentId, id, intentId === 'pi_v0' ? 0 : 1));
     const order: string[] = [];
@@ -357,6 +366,7 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
       { status: 'pending', milestoneIndex: 1, stripePaymentIntentId: 'pi_p' },
     );
     await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await voorschotLedger(id);
     await row(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_q' });
     stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => succeeded(intentId, id, 1));
 
@@ -397,8 +407,16 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
         }),
       };
     }) as any);
+    // The lease must be gone before the claim is restored (a retry reuses the holder).
+    const restore = CancellationRequest.updateOne.bind(CancellationRequest);
+    const leaseAtRestore: unknown[] = [];
+    vi.spyOn(CancellationRequest, 'updateOne').mockImplementation((async (filter: any, update: any, ...rest: any[]) => {
+      if (filter?.status === 'processing') leaseAtRestore.push(((await Booking.findById(id).lean()) as any).refundLease);
+      return (restore as any)(filter, update, ...rest);
+    }) as any);
     const res = await approve(id);
     expect(res.statusCode).toBe(500);
+    expect(leaseAtRestore).toEqual([undefined]);
     expect(((await CancellationRequest.findOne({ booking: id }).lean()) as any).status).toBe('pending');
     expect(((await Booking.findById(id).lean()) as any).refundLease).toBeUndefined();
   });
@@ -450,6 +468,7 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
       { status: 'authorized', milestoneIndex: 0, stripePaymentIntentId: 'pi_v0' },
     );
     await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await voorschotLedger(id);
     await row(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_q' });
     await StripeEvent.collection.insertOne({ eventId: 'reconciliation:pi_p', type: 'payment_intent.succeeded', status: 'processed',
       reconciliation: { required: true, bookingId: id, paymentIntentId: 'pi_p', resolvedAt: null } } as any);
@@ -489,6 +508,7 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
       { status: 'pending', milestoneIndex: 1, stripePaymentIntentId: 'pi_p' },
     );
     await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await voorschotLedger(id);
     await row(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_q' });
     stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => succeeded(intentId, id, intentId === 'pi_p' ? 1 : 0));
     const res = response();
@@ -507,4 +527,21 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
       status: 'authorized', stripePaymentIntentId: 'pi_p', stripeChargeId: 'ch_pi_p',
     });
   });
+
+  it('2: a zero-cash cancellation of a booking with a pending calendar release commits', async () => {
+    const id = await seed(
+      [{ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: 'pi_v0' }, { workStatus: 'in_progress' }],
+      { status: 'pending', milestoneIndex: 1, stripePaymentIntentId: 'pi_open' },
+      { calendarReleasePending: true },
+    );
+    await row(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_v0' });
+    await requestRefund(id);
+    // Before: the hook's unsessioned write waited on the transaction's lock
+    // until the transaction timed out.
+    const res = await approve(id);
+    expect(res.statusCode).toBe(200);
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.status).toBe('cancelled');
+    expect(stored.calendarReleasePending).toBeUndefined();
+  }, 20_000);
 });

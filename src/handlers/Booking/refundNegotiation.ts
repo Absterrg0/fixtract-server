@@ -181,6 +181,8 @@ const finalizeRefund = async (
     { $set: { status: claimed.status } }
   ).catch(() => null);
   const leaseHolder = `request:${String(request._id)}`;
+  // Always release the lease before the claim: a retry that claims the
+  // request again uses the same holder, and must keep its own lease.
   const releaseLease = () => releaseRefundLease(booking._id, leaseHolder);
   let cashAmount: number | undefined = amount;
   if (milestoneBooking) {
@@ -192,8 +194,8 @@ const finalizeRefund = async (
       const lease = await acquireRefundLease(booking._id, leaseHolder);
       const fresh = lease === 'held' ? await Booking.findById(booking._id) : null;
       if (!fresh) {
-        await releaseClaim();
         if (lease === 'held') await releaseLease();
+        await releaseClaim();
         return lease === 'payout_in_flight'
           ? { ok: false, status: 409, code: 'REFUND_RECONCILIATION_REQUIRED', message: 'A payout transfer of this payment has no confirmed outcome yet. Retry the payout before refunding.' }
           : { ok: false, status: 409, message: 'Another refund of this booking is being processed. Try again in a moment.' };
@@ -203,22 +205,20 @@ const finalizeRefund = async (
       cashAmount = amount !== undefined
         ? roundOfferMoney(Math.min(Number(amount) || 0, milestoneRefundableCash(booking, chargeRefunded)))
         : (currentMilestoneOpen(booking) ? refundableOnCurrentCharge(booking.payment, chargeRefunded) : 0);
+      // A previous attempt of this request refunded on the provider and saved
+      // the booking, then failed to write its ledger row: the cap above is
+      // already reduced by that refund (possibly to 0). Replay the attempt's
+      // own amount so executeRefund reconciles the provider refund.
+      const priorAttempt = Number((claimed as any).refundCashAttempt);
+      if (booking.payment?.refundOperationKey === operationKey && priorAttempt > 0) {
+        cashAmount = priorAttempt;
+      } else if (Number(cashAmount) > 0) {
+        await CancellationRequest.updateOne({ _id: request._id }, { $set: { refundCashAttempt: cashAmount } });
+      }
     } catch (error) {
-      await releaseClaim();
       await releaseLease();
+      await releaseClaim();
       throw error;
-    }
-  }
-  if (milestoneBooking) {
-    // A previous attempt of this request refunded on the provider and saved
-    // the booking, then failed to write its ledger row: the cap above is
-    // already reduced by that refund (possibly to 0). Replay the attempt's
-    // own amount so executeRefund reconciles the provider refund.
-    const priorAttempt = Number((claimed as any).refundCashAttempt);
-    if (booking.payment?.refundOperationKey === operationKey && priorAttempt > 0) {
-      cashAmount = priorAttempt;
-    } else if (Number(cashAmount) > 0) {
-      await CancellationRequest.updateOne({ _id: request._id }, { $set: { refundCashAttempt: cashAmount } });
     }
   }
   // Refunding the whole current checkout while completed milestones stay
@@ -241,8 +241,8 @@ const finalizeRefund = async (
         ...(keepPartial ? { keepPartial: true } : {}),
       });
   } catch (error: any) {
-    await releaseClaim();
     await releaseLease();
+    await releaseClaim();
     if (error instanceof RefundError) {
       return { ok: false, status: error.httpStatus, message: error.message, code: error.code };
     }
@@ -299,19 +299,17 @@ const finalizeRefund = async (
     // CodeRabbit round 5: approval, cancellation and payout marker in one
     // transaction. A failure leaves the request retryable (claim released)
     // instead of approved with the booking still open and no payout marker.
-    const session = await mongoose.startSession();
+    // connection.transaction retries transient errors and resets both
+    // documents between attempts, so a retry saves them again in full.
     try {
-      session.startTransaction();
-      await request.save({ session });
-      await booking.save({ session });
-      await session.commitTransaction();
+      await mongoose.connection.transaction(async (session) => {
+        await request.save({ session });
+        await booking.save({ session });
+      });
     } catch (error) {
-      await session.abortTransaction().catch(() => null);
-      await releaseClaim();
       await releaseLease();
+      await releaseClaim();
       throw error;
-    } finally {
-      await session.endSession();
     }
   } else {
     // Same reason as the request save above: the money has moved already.

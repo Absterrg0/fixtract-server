@@ -53,6 +53,7 @@ import Payment from '../../models/payment';
 import User from '../../models/user';
 import PlatformSettings from '../../models/platformSettings';
 import StripeEvent from '../../models/stripeEvent';
+import DiscountCodeUsage from '../../models/discountCodeUsage';
 import LoyaltyConfig, { defaultLoyaltyTiers } from '../../models/loyaltyConfig';
 import { createPaymentIntent } from '../../handlers/Stripe/payment';
 import { settleSucceededPaymentIntent } from '../../handlers/Stripe/webhooks';
@@ -197,7 +198,7 @@ describeDb('round 5 QA6 F1: a re-recorded milestone keeps its discount (disposab
         'milestonePayments.1.status': 'paid', 'milestonePayments.1.stripePaymentIntentId': 'pi_sim', 'milestonePayments.1.paidAt': new Date(),
         'payment.status': 'authorized', 'payment.stripePaymentIntentId': 'pi_sim', 'payment.milestoneIndex': 1,
         'payment.netAmount': 294, 'payment.totalWithVat': 355.74,
-        'payment.discount': { loyaltyAmount: 6, totalDiscount: 6, originalAmount: 300 },
+        'payment.discount': { loyaltyTier: 'Silver', loyaltyPercentage: 2, loyaltyAmount: 6, totalDiscount: 6, originalAmount: 300 },
       },
       $pull: { paymentDiscountLedger: { milestoneIndex: 0 } },
     } as any);
@@ -255,5 +256,38 @@ describeDb('round 5 QA6 F1: a re-recorded milestone keeps its discount (disposab
     } finally {
       await User.updateOne({ _id: customerId }, { $set: { loyaltyLevel: 'Silver', totalSpent: 1500 } });
     }
+  });
+
+  it.each([
+    ['no other snapshot of the booking records its tier', async (_id: Types.ObjectId) => undefined],
+    ['the booking used a discount code', async (id: Types.ObjectId) => {
+      await DiscountCodeUsage.collection.insertOne({ booking: id, user: customerId, code: new Types.ObjectId(), discountAmount: 4, usedAt: new Date() } as any);
+    }],
+    ['the customer was upgraded to Silver after a Bronze checkout', async (id: Types.ObjectId) => {
+      await Booking.updateOne({ _id: id }, { $set: { 'payment.discount': { loyaltyTier: 'Bronze', loyaltyPercentage: 0, totalDiscount: 0, originalAmount: 300 } } });
+    }],
+  ])('a legacy discount is not rebuilt when %s', async (_label, arrange) => {
+    const id = await seedBk096();
+    const first = await payMilestone(id, 0);
+    await Payment.updateOne({ booking: id, milestoneIndex: 0 }, { $set: { status: 'pending' }, $unset: { discount: '', stripeChargeId: '' } });
+    await Booking.updateOne({ _id: id }, {
+      $pull: { paymentDiscountLedger: { milestoneIndex: 0 } },
+      $set: { 'payment.stripePaymentIntentId': 'pi_other' }, $unset: { 'payment.discount': '' },
+    } as any);
+    await arrange(id);
+    const outcome = await reconcileMilestonePayments(String(id));
+    expect(outcome).toMatchObject({ recorded: [], unresolved: [0] });
+    expect(await ledgerOf(id)).toEqual([]);
+    expect(await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean()).toMatchObject({ status: 'pending', stripePaymentIntentId: first.id });
+  });
+
+  it('a settled row whose ledger write failed gets its ledger entry on the next run', async () => {
+    const id = await seedBk096();
+    const first = await payMilestone(id, 0);
+    await Booking.updateOne({ _id: id }, { $pull: { paymentDiscountLedger: { milestoneIndex: 0 } } } as any);
+    expect((await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean() as any).status).toBe('authorized');
+    // Before: the settled row counted as recorded and the entry stayed missing.
+    expect(await reconcileMilestonePayments(String(id))).toMatchObject({ recorded: [0] });
+    expect((await ledgerOf(id))[0]).toMatchObject({ paymentIntentId: first.id, originalAmount: 200, loyaltyAmount: 4, totalDiscount: 4 });
   });
 });
