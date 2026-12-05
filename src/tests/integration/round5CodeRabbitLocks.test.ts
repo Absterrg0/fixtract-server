@@ -19,6 +19,7 @@ vi.hoisted(() => {
 });
 
 const stripeMocks = vi.hoisted(() => ({
+  intentCreate: vi.fn(),
   intentRetrieve: vi.fn(),
   intentCancel: vi.fn(),
   chargeRetrieve: vi.fn(),
@@ -28,7 +29,7 @@ const stripeMocks = vi.hoisted(() => ({
 
 vi.mock('../../services/stripe', () => ({
   stripe: {
-    paymentIntents: { create: vi.fn(), retrieve: stripeMocks.intentRetrieve, cancel: stripeMocks.intentCancel, update: vi.fn() },
+    paymentIntents: { create: stripeMocks.intentCreate, retrieve: stripeMocks.intentRetrieve, cancel: stripeMocks.intentCancel, update: vi.fn() },
     charges: { retrieve: stripeMocks.chargeRetrieve },
     balanceTransactions: { retrieve: vi.fn() },
     transfers: { create: stripeMocks.transferCreate, createReversal: vi.fn() },
@@ -575,9 +576,17 @@ describeDb('round 5: CodeRabbit lock findings (disposable Mongo)', () => {
     await StripeEvent.collection.insertOne({ eventId: 'reconciliation:pi_p', type: 'payment_intent.succeeded', status: 'processed',
       reconciliation: { required: true, bookingId: id, paymentIntentId: 'pi_p', resolvedAt: null } } as any);
     stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => succeeded(intentId, id, intentId === 'pi_p' ? 1 : 0));
+    stripeMocks.intentCreate.mockImplementation(async (params: any) => ({
+      id: 'pi_second', client_secret: 'pi_second_secret', status: 'requires_payment_method', amount: params.amount, currency: params.currency,
+      metadata: params.metadata,
+    }));
     // Through the real checkout: before, it opened a second payable checkout.
     const created = await createPaymentIntent(String(id), String(customerId), 0, 1);
     expect(created).toMatchObject({ success: false, error: { code: 'PAYMENT_ALREADY_RECEIVED' } });
+    expect(stripeMocks.intentCreate).not.toHaveBeenCalled();
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.payment.stripePaymentIntentId).toBe('pi_v0');
+    expect(await Payment.countDocuments({ booking: id, milestoneIndex: 1 })).toBe(0);
   });
 
   it('5: a ledger-recorded charge whose row cannot be settled is reported unresolved', async () => {
