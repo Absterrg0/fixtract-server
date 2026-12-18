@@ -5,6 +5,7 @@ import { getGoogleMapsConfig, validateAddress } from "../../handlers/User/google
 import { validateVAT } from "../../handlers/User/validateVat";
 import {
   getProjectAvailableSlots,
+  getProjectIntakeSlots,
   getPublishedProject,
   getProjectScheduleProposals,
   getProjectScheduleWindow,
@@ -131,6 +132,10 @@ publicRouter
 publicRouter
   .route("/projects/:id/available-slots")
   .get(schedulingRateLimiter, getProjectAvailableSlots);
+// Renovation RFQ: intake slots of the whole intake team
+publicRouter
+  .route("/projects/:id/intake-slots")
+  .get(schedulingRateLimiter, getProjectIntakeSlots);
 
 // Referral code validation (public endpoint for signup)
 publicRouter.route("/referral/validate/:code").get(schedulingRateLimiter, validateReferralCodePublic);

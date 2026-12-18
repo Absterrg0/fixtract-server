@@ -68,6 +68,21 @@ export interface IQuotationMilestone {
   status: 'pending' | 'invoiced' | 'paid' | 'overdue';
 }
 
+export type IntakeStatus = 'requested' | 'accepted' | 'cancelled';
+
+export interface IIntakeRescheduleRequest {
+  status: 'pending' | 'accepted' | 'declined';
+  requestedBy: Types.ObjectId;
+  requestedByRole: 'customer' | 'professional';
+  requestedAt: Date;
+  reason?: string;
+  startDate: Date;
+  endDate: Date;
+  bufferEndDate?: Date;
+  respondedAt?: Date;
+  respondedBy?: Types.ObjectId;
+}
+
 export interface IBookingMilestone extends IQuotationMilestone {
   workStatus?: 'pending' | 'in_progress' | 'completed';
   stripePaymentIntentId?: string;
@@ -667,6 +682,17 @@ export interface IBooking extends Document {
     resources: Types.ObjectId[];
     timeZone?: string;
     scheduledAt?: Date;
+    /** Absent on intakes planned before the professional could respond: read as "requested". */
+    status?: IntakeStatus;
+    acceptedAt?: Date;
+    cancelledAt?: Date;
+    cancelledBy?: Types.ObjectId;
+    /** declined: the professional went straight to a quotation; rejected: the RFQ was rejected. */
+    cancellationKind?: 'declined' | 'cancelled' | 'rejected';
+    cancellationReason?: string;
+    /** When the professional got the "quotation request" notification at the intake start. */
+    quotationRequestedAt?: Date;
+    rescheduleRequest?: IIntakeRescheduleRequest;
   };
   /**
    * Renovation (Fixtract-managed planning): the accepted quotation's
@@ -1627,6 +1653,28 @@ const BookingSchema = new Schema({
       resources: [{ type: Schema.Types.ObjectId, ref: 'User' }],
       timeZone: { type: String, trim: true, maxlength: 64 },
       scheduledAt: { type: Date },
+      status: { type: String, enum: ['requested', 'accepted', 'cancelled'] },
+      acceptedAt: { type: Date },
+      cancelledAt: { type: Date },
+      cancelledBy: { type: Schema.Types.ObjectId, ref: 'User' },
+      cancellationKind: { type: String, enum: ['declined', 'cancelled', 'rejected'] },
+      cancellationReason: { type: String, trim: true, maxlength: 1000 },
+      quotationRequestedAt: { type: Date },
+      rescheduleRequest: {
+        type: new Schema({
+          status: { type: String, enum: ['pending', 'accepted', 'declined'], required: true },
+          requestedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+          requestedByRole: { type: String, enum: ['customer', 'professional'], required: true },
+          requestedAt: { type: Date, required: true },
+          reason: { type: String, trim: true, maxlength: 1000 },
+          startDate: { type: Date, required: true },
+          endDate: { type: Date, required: true },
+          bufferEndDate: { type: Date },
+          respondedAt: { type: Date },
+          respondedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+        }, { _id: false }),
+        default: undefined,
+      },
     }, { _id: false }),
     default: undefined,
   },
@@ -2044,6 +2092,11 @@ BookingSchema.index({ customer: 1, status: 1 });
 BookingSchema.index({ project: 1, status: 1 });
 BookingSchema.index({ project: 1, status: 1, scheduledStartDate: 1 });
 BookingSchema.index({ 'intakeSchedule.resources': 1, 'intakeSchedule.startDate': 1 }, { sparse: true });
+// Renovation intake start sweep (utils/renovationIntakeStart.ts)
+BookingSchema.index(
+  { status: 1, 'intakeSchedule.startDate': 1 },
+  { partialFilterExpression: { 'intakeSchedule.status': 'accepted' } },
+);
 BookingSchema.index({ 'preparationSchedule.resources': 1 }, { sparse: true });
 BookingSchema.index({ bookingType: 1, status: 1 });
 BookingSchema.index({ 'location.coordinates': '2dsphere' }); // Geospatial queries

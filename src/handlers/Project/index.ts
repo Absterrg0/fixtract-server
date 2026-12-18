@@ -13,6 +13,7 @@ import {
   DAY_KEYS,
   fromZonedTime,
   getProjectAvailableSlotsForDate,
+  listRenovationIntakeSlots,
   resolveEffectiveScheduleTimeZone,
   resolveProjectScheduleQuantity,
   getResourcePolicy,
@@ -1869,6 +1870,42 @@ export const getProjectAvailableSlots = async (req: Request, res: Response) => {
     return res.json({ success: true, slots: result.slots, mode: result.mode });
   } catch (error) {
     console.error("Error fetching available slots:", error);
+    return res.status(500).json({ success: false, error: "Failed to fetch slots" });
+  }
+};
+
+/**
+ * Renovation RFQ wizard (Notion "Renovation RFQ" 1b): the intake slots of a
+ * package, free for the whole intake team. `hasIntake: false` when the
+ * package needs no intake (not a renovation, or no intake team/duration).
+ */
+export const getProjectIntakeSlots = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!isProjectIdParam(id)) {
+      return res.status(404).json({ success: false, error: "Project not found" });
+    }
+    const project = await Project.findOne({ _id: id, status: "published" }).select("subprojects");
+    if (!project) {
+      return res.status(404).json({ success: false, error: "Project not found" });
+    }
+    const subprojects = Array.isArray(project.subprojects) ? project.subprojects : [];
+    const subprojectIndexResult = parseSubprojectIndex(req.query.subprojectIndex as string | undefined, subprojects.length);
+    if (!subprojectIndexResult.valid) {
+      return res.status(400).json({ success: false, error: subprojectIndexResult.error });
+    }
+    const from = typeof req.query.from === "string" ? req.query.from : undefined;
+    const days = Number(req.query.days);
+    const result = await listRenovationIntakeSlots({
+      projectId: id,
+      subprojectIndex: subprojectIndexResult.index,
+      from,
+      days: Number.isFinite(days) && days > 0 ? days : undefined,
+    });
+    if (!result) return res.json({ success: true, hasIntake: false });
+    return res.json({ success: true, hasIntake: true, ...result });
+  } catch (error) {
+    console.error("Error fetching intake slots:", error);
     return res.status(500).json({ success: false, error: "Failed to fetch slots" });
   }
 };
