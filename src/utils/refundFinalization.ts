@@ -61,6 +61,8 @@ export const retainPastScheduledWindow = (booking: any, now: Date = new Date()):
   // Dates lost to an expired schedule hold belong to another booking now;
   // nothing of that window was ever worked or held.
   if (booking.needsNewStartDate) return 0;
+  // A renovation planned offline never held its quoted window.
+  if (booking.offlinePlanning) return 0;
   const start = booking.scheduledStartDate ? new Date(booking.scheduledStartDate) : null;
   const rawEnd = booking.scheduledExecutionEndDate || booking.executionEndDate;
   const end = rawEnd ? new Date(rawEnd) : null;

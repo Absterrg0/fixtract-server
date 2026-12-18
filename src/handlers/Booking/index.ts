@@ -1817,7 +1817,8 @@ export const getBookingById = async (req: Request, res: Response, next: NextFunc
       .populate('professional', `${professionalFields} professionalLevel adminTags`)
       .populate(
         'project',
-        `title description pricing category service team timeMode priceModel rfqQuestions postBookingQuestions professionalId extraOptions termsConditions subprojects minResources minOverlapPercentage executionDuration${isAdmin ? ' resources' : ''}`
+        // renovationPlanning.mode: the quotation asks an offline-planned renovation for its start date.
+        `title description pricing category service team timeMode priceModel rfqQuestions postBookingQuestions professionalId extraOptions termsConditions subprojects minResources minOverlapPercentage executionDuration renovationPlanning.mode${isAdmin ? ' resources' : ''}`
       )
       .populate('assignedTeamMembers', 'name email');
 

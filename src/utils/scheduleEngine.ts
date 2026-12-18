@@ -3128,6 +3128,91 @@ export const computePreparationWindow = async (projectId: string, preparation: D
 };
 
 /**
+ * Renovation with offline planning (Notion "Renovation RFQ" 2b): the
+ * professional sets the execution start day in the quotation. The window
+ * starts that day and runs for the quoted execution, then the buffer, in the
+ * professional's working time (company closures skipped). No resource is
+ * looked at: the window is shown, never reserved or blocking.
+ * `startDate` is a YYYY-MM-DD day in the professional's zone. Day mode starts
+ * at the start of that day, hour mode at the start of its working hours.
+ */
+export const buildPredefinedExecutionWindow = async ({
+  professionalId,
+  startDate,
+  execution,
+  buffer,
+}: {
+  professionalId: unknown;
+  startDate: string;
+  execution: Duration;
+  buffer?: Duration | null;
+}) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(startDate || ""));
+  if (!match || !(execution?.value > 0)) return null;
+  const professionalKey = String((professionalId as any)?._id ?? professionalId ?? "");
+  if (!mongoose.isValidObjectId(professionalKey)) return null;
+  const professional: any = await User.findById(professionalKey)
+    .select("companyAvailability companyBlockedDates companyBlockedRanges businessInfo.timezone businessInfo.country")
+    .lean();
+  if (!professional) return null;
+  const availability = resolveAvailability(professional.companyAvailability);
+  const timeZone = resolveEffectiveScheduleTimeZone(professional);
+  const { blockedDates, blockedRanges } = companyBufferBlocks(professional, timeZone);
+  const day = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+  if (formatDateKey(day) !== match[0]) return null;
+
+  let startZoned = day;
+  let executionEndZoned: Date;
+  let startTime: string | undefined;
+  if (execution.unit === "hours") {
+    const hours = getWorkingHoursForDate(availability, day);
+    const startMinutes = (hours.available ? hours.startMinutes : null)
+      ?? parseTimeToMinutes(DEFAULT_AVAILABILITY.monday.startTime)
+      ?? 480;
+    startZoned = buildZonedTime(day, startMinutes);
+    startTime = formatMinutesToTime(startMinutes);
+    executionEndZoned = addWorkingHours(startZoned, execution.value, availability, blockedDates, blockedRanges, timeZone);
+  } else {
+    const executionEndDay = advanceWorkingDays(
+      day,
+      Math.max(1, Math.ceil(execution.value)),
+      availability,
+      blockedDates,
+      blockedRanges,
+      timeZone,
+    );
+    const endMinutes = getWorkingHoursForDate(availability, executionEndDay).endMinutes
+      ?? parseTimeToMinutes(DEFAULT_AVAILABILITY.monday.endTime)
+      ?? 1020;
+    executionEndZoned = buildZonedTime(executionEndDay, endMinutes);
+  }
+
+  const bufferDuration = buffer && buffer.value > 0 ? buffer : null;
+  const bufferStartZoned = getBufferStartZoned(executionEndZoned, execution.unit, bufferDuration);
+  const bufferEndZoned = calculateBufferEnd(
+    executionEndZoned,
+    bufferDuration,
+    execution.unit,
+    availability,
+    blockedDates,
+    blockedRanges,
+    timeZone,
+  );
+  const executionEndUtc = fromZonedTime(executionEndZoned, timeZone);
+  const hasBuffer = Boolean(bufferStartZoned && bufferEndZoned > bufferStartZoned);
+  return {
+    scheduledStartDate: fromZonedTime(startZoned, timeZone),
+    scheduledExecutionEndDate: executionEndUtc,
+    scheduledBufferStartDate: hasBuffer ? fromZonedTime(bufferStartZoned!, timeZone) : executionEndUtc,
+    scheduledBufferEndDate: hasBuffer ? fromZonedTime(bufferEndZoned, timeZone) : executionEndUtc,
+    scheduledBufferUnit: bufferDuration?.unit,
+    scheduledStartTime: startTime,
+    scheduledEndTime: startTime ? formatMinutesToTime(executionEndZoned.getUTCHours() * 60 + executionEndZoned.getUTCMinutes()) : undefined,
+    timeZone,
+  };
+};
+
+/**
  * Build schedule proposals by loading project and professional data from the database.
  * This is a convenience wrapper around buildProjectScheduleProposalsWithData.
  */

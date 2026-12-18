@@ -32,6 +32,8 @@ import { captureBookingSnapshotIfMissing, loadVatQuestionDefinitions } from '../
 import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
 import { releaseIntakeCalendar } from '../../utils/support/bookingCalendar';
 import { UserFacingError } from '../../utils/appErrors';
+import { isOfflineRenovationPlanning } from '../../utils/renovationPlanning';
+import { QUOTE_START_DATE_PASSED_MESSAGE, buildOfflineQuoteSchedule, quoteExecutionStartDate } from '../../utils/offlineQuoteSchedule';
 import {
   isAnonymizedAccount,
   maskAnonymizedUser,
@@ -729,6 +731,39 @@ export const respondToRFQ = async (req: Request, res: Response) => {
  * Professional submits quotation via wizard
  * Pushes new IQuoteVersion, status → quoted
  */
+/**
+ * When the work can start. Renovation with offline planning (Notion
+ * "Renovation RFQ" 2b): Fixtract cannot see the professional's availability,
+ * so the professional sets the execution start date (in the future) instead
+ * of a preparation time; it also is the quotation's first possible start.
+ * Otherwise the preparation time, required on submit.
+ */
+const resolveQuoteTiming = async (
+  booking: any,
+  body: any,
+  { requirePreparation }: { requirePreparation: boolean },
+): Promise<
+  | { error: string }
+  | { error?: undefined; preparationDuration?: any; executionStartDate?: string; firstPossibleStart?: Date }
+> => {
+  if (!isOfflineRenovationPlanning(booking.project)) {
+    const preparationDuration = body?.preparationDuration;
+    if (requirePreparation && (!preparationDuration?.value || !preparationDuration?.unit)) {
+      return { error: 'Preparation duration is required' };
+    }
+    return { preparationDuration };
+  }
+  const executionStartDate = quoteExecutionStartDate({ executionStartDate: body?.executionStartDate });
+  if (!executionStartDate) return { error: 'Execution start date is required' };
+  const schedule = await buildOfflineQuoteSchedule(booking, {
+    executionStartDate,
+    executionDuration: body?.executionDuration,
+    bufferDuration: body?.bufferDuration,
+  });
+  if (!schedule.ok) return { error: 'Execution start date must be a valid future date' };
+  return { executionStartDate, firstPossibleStart: schedule.fields.scheduledStartDate };
+};
+
 export const submitQuotation = async (req: Request, res: Response) => {
   try {
     const { bookingId } = params(req.params);
@@ -748,7 +783,6 @@ export const submitQuotation = async (req: Request, res: Response) => {
       pricingLines,
       currency,
       milestones,
-      preparationDuration,
       executionDuration,
       bufferDuration,
       validUntil,
@@ -777,9 +811,6 @@ export const submitQuotation = async (req: Request, res: Response) => {
     if (typeof materialsIncluded !== 'boolean') {
       return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Please specify whether materials are included' } });
     }
-    if (!preparationDuration?.value || !preparationDuration?.unit) {
-      return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Preparation duration is required' } });
-    }
     if (!executionDuration?.value || !executionDuration?.unit) {
       return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Execution duration is required' } });
     }
@@ -798,7 +829,7 @@ export const submitQuotation = async (req: Request, res: Response) => {
     const booking = await Booking.findById(bookingId)
       .populate('customer', 'name email customerType location vatNumber isVatVerified businessName companyAddress isAnonymized deletedAt')
       .populate('professional', 'name username email businessInfo isAnonymized deletedAt')
-      .populate('project', 'serviceConfigurationId category service areaOfWork distance vatProfessionalAnswers');
+      .populate('project', 'serviceConfigurationId category service areaOfWork distance vatProfessionalAnswers renovationPlanning');
 
     if (!booking) {
       return res.status(404).json({ success: false, error: { code: 'BOOKING_NOT_FOUND', message: 'Booking not found' } });
@@ -811,6 +842,12 @@ export const submitQuotation = async (req: Request, res: Response) => {
     if (!['rfq_accepted', 'draft_quote'].includes(booking.status)) {
       return res.status(400).json({ success: false, error: { code: 'INVALID_STATUS', message: 'Quotation can only be submitted when status is rfq_accepted or draft_quote' } });
     }
+
+    const timing = await resolveQuoteTiming(booking, req.body, { requirePreparation: true });
+    if (timing.error !== undefined) {
+      return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: timing.error } });
+    }
+    const { preparationDuration, executionStartDate } = timing;
 
     sanitizeIncompleteCheckoutSnapshot(booking);
 
@@ -867,7 +904,8 @@ export const submitQuotation = async (req: Request, res: Response) => {
         order: i,
         status: 'pending',
       })) : [],
-      preparationDuration,
+      ...(preparationDuration ? { preparationDuration } : {}),
+      ...(executionStartDate ? { executionStartDate } : {}),
       executionDuration,
       bufferDuration: bufferDuration || undefined,
       validUntil: new Date(validUntil),
@@ -883,11 +921,12 @@ export const submitQuotation = async (req: Request, res: Response) => {
     // RFQs without a project), on error, or after a short timeout; never
     // blocks or stalls the quote write.
     // Bounded: errors and timeouts both store null (unknown).
-    quoteVersion.firstPossibleStart = await computeQuoteFirstPossibleStartBounded(booking, {
-      executionDuration,
-      preparationDuration,
-      bufferDuration: bufferDuration || undefined,
-    });
+    quoteVersion.firstPossibleStart = timing.firstPossibleStart
+      ?? await computeQuoteFirstPossibleStartBounded(booking, {
+        executionDuration,
+        preparationDuration,
+        bufferDuration: bufferDuration || undefined,
+      });
 
     booking.quoteVersions = [quoteVersion];
     booking.currentQuoteVersion = 1;
@@ -988,7 +1027,6 @@ export const editQuotation = async (req: Request, res: Response) => {
       pricingLines,
       currency,
       milestones,
-      preparationDuration,
       executionDuration,
       bufferDuration,
       validUntil,
@@ -1028,7 +1066,7 @@ export const editQuotation = async (req: Request, res: Response) => {
     const booking = await Booking.findById(bookingId)
       .populate('customer', 'name email customerType location vatNumber isVatVerified businessName companyAddress isAnonymized deletedAt')
       .populate('professional', 'name username email businessInfo isAnonymized deletedAt')
-      .populate('project', 'serviceConfigurationId category service areaOfWork distance vatProfessionalAnswers');
+      .populate('project', 'serviceConfigurationId category service areaOfWork distance vatProfessionalAnswers renovationPlanning');
 
     if (!booking) {
       return res.status(404).json({ success: false, error: { code: 'BOOKING_NOT_FOUND', message: 'Booking not found' } });
@@ -1041,6 +1079,12 @@ export const editQuotation = async (req: Request, res: Response) => {
     if (!['quoted', 'quote_rejected'].includes(booking.status)) {
       return res.status(400).json({ success: false, error: { code: 'INVALID_STATUS', message: 'Quotation can only be edited when status is quoted or quote_rejected' } });
     }
+
+    const timing = await resolveQuoteTiming(booking, req.body, { requirePreparation: false });
+    if (timing.error !== undefined) {
+      return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: timing.error } });
+    }
+    const { preparationDuration, executionStartDate } = timing;
 
     const editLocationError = applyQuotationServiceLocation(booking, (req.body as any)?.serviceLocation);
     if (editLocationError) {
@@ -1102,7 +1146,8 @@ export const editQuotation = async (req: Request, res: Response) => {
         order: i,
         status: 'pending',
       })) : [],
-      preparationDuration,
+      ...(preparationDuration ? { preparationDuration } : {}),
+      ...(executionStartDate ? { executionStartDate } : {}),
       executionDuration,
       bufferDuration: bufferDuration || undefined,
       validUntil: new Date(validUntil),
@@ -1113,11 +1158,12 @@ export const editQuotation = async (req: Request, res: Response) => {
       ...(serviceLocation ? { serviceLocation } : {}),
     };
     // Bounded: errors and timeouts both store null (unknown).
-    quoteVersion.firstPossibleStart = await computeQuoteFirstPossibleStartBounded(booking, {
-      executionDuration,
-      preparationDuration,
-      bufferDuration: bufferDuration || undefined,
-    });
+    quoteVersion.firstPossibleStart = timing.firstPossibleStart
+      ?? await computeQuoteFirstPossibleStartBounded(booking, {
+        executionDuration,
+        preparationDuration,
+        bufferDuration: bufferDuration || undefined,
+      });
 
     // Capture the state this edit was based on, so the write below cannot
     // overwrite a concurrent accept/reject/version bump (lost update).
@@ -1374,6 +1420,16 @@ export const customerRespondToQuotation = async (req: Request, res: Response) =>
       acceptSet.acceptedQuoteVersion = Number(currentVersion.version);
       acceptSet.acceptedQuotationNumber = currentVersion.quotationNumber;
     }
+    // Offline renovation planning: the quotation sets the start date, so the
+    // booking gets its schedule now and the customer picks no date.
+    const offlineStart = quoteExecutionStartDate(currentVersion);
+    if (offlineStart) {
+      const schedule = await buildOfflineQuoteSchedule(booking, currentVersion, offlineStart, now);
+      if (!schedule.ok) {
+        return res.status(400).json({ success: false, error: { code: 'QUOTE_START_DATE_PASSED', message: QUOTE_START_DATE_PASSED_MESSAGE } });
+      }
+      Object.assign(acceptSet, schedule.fields);
+    }
     const versionGuard = booking.currentQuoteVersion != null
       ? { currentQuoteVersion: booking.currentQuoteVersion }
       : {};
@@ -1422,7 +1478,9 @@ export const customerRespondToQuotation = async (req: Request, res: Response) =>
     return res.json({
       success: true,
       data: {
-        message: 'Quotation accepted. Please complete the booking wizard to select your start date and proceed to payment.',
+        message: offlineStart
+          ? 'Quotation accepted. The start date is set in the quotation: please proceed to payment.'
+          : 'Quotation accepted. Please complete the booking wizard to select your start date and proceed to payment.',
         booking: bookingForRequest(acceptedBooking, (req as any).user),
         requiresBookingWizard: true,
       }
