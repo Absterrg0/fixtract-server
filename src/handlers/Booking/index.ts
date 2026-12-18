@@ -47,7 +47,7 @@ import {
   type BookingAdminAccess,
 } from '../../utils/bookingDetails/adminAccess';
 import { buildBookingCalendarKeys, IntakeSlotTakenError, reserveBookingCalendar, reserveIntakeCalendar } from '../../utils/support/bookingCalendar';
-import { formatIntakeWindow } from '../../utils/renovationPlanning';
+import { formatIntakeWindow, isOfflineRenovationPlanning } from '../../utils/renovationPlanning';
 import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
 import {
   captureBookingSnapshotIfMissing,
@@ -919,10 +919,13 @@ export const createBooking = async (req: Request, res: Response, next: NextFunct
         }
       }
 
+      // Renovation with offline planning needs no execution team: the
+      // professional plans and blocks the execution by hand.
       if (
-        !Array.isArray(project.resources) ||
+        !isOfflineRenovationPlanning(project) &&
+        (!Array.isArray(project.resources) ||
         project.resources.length === 0 ||
-        normalizedProjectResourceIds.length === 0
+        normalizedProjectResourceIds.length === 0)
       ) {
         return res.status(400).json({
           success: false,
