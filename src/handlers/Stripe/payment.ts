@@ -1755,11 +1755,11 @@ const recordMilestonePayoutOnPaymentRow = async (booking: any, index: number, ch
   // A row a refund request partly refunded keeps that status (round 6 F).
   await Payment.updateOne(
     { booking: booking._id, milestoneIndex: index, stripeTransferId: { $ne: milestone.payoutTransferId }, status: { $nin: ['partially_refunded', 'refunded'] } },
-    { $set: { status: 'completed', ...transferFields } },
+    { $set: { status: 'completed', ...transferFields }, $unset: { transferFailureReason: '' } },
   );
   await Payment.updateOne(
     { booking: booking._id, milestoneIndex: index, stripeTransferId: { $ne: milestone.payoutTransferId }, status: { $in: ['partially_refunded', 'refunded'] } },
-    { $set: transferFields },
+    { $set: transferFields, $unset: { transferFailureReason: '' } },
   );
 };
 
@@ -1788,6 +1788,14 @@ const payEarlierMilestonePayouts = async (
       else gross = await transferEarlierMilestonePayout(booking, entry, gross, vat, destinationAccountId);
     } catch (milestoneError: any) {
       console.error(`[PAYOUT] Milestone ${entry.index} transfer failed for booking ${booking._id}:`, milestoneError?.message || milestoneError);
+      // Round 7 B: the payment oversight shows why this milestone is not paid out.
+      const providerReason = typeof milestoneError?.message === 'string' && milestoneError.message
+        ? ` Stripe: ${milestoneError.message.slice(0, 300)}` : '';
+      await Payment.updateOne(
+        { booking: booking._id, milestoneIndex: entry.index, stripeTransferId: { $in: [null, ''] } },
+        { $set: { transferStatus: 'failed', transferAttemptedAt: new Date(),
+          transferFailureReason: `Milestone payout failed.${providerReason} Retry the transfer after correcting the issue.` } },
+      ).catch(() => undefined);
       return {
         ok: false,
         error: {

@@ -491,6 +491,8 @@ export interface IBooking extends Document {
      * its paid milestones are still owed to the professional.
      */
     milestonePayoutDue?: boolean;
+    /** Round 7 B: a completed booking whose payout failed; retried until it succeeds. */
+    completionPayoutDue?: boolean;
 
     // Financial breakdown
     stripeFeeAmount?: number;
@@ -1439,6 +1441,7 @@ const BookingSchema = new Schema({
     payoutRetryAt: { type: Date },
     payoutRetryCount: { type: Number, min: 0 },
     milestonePayoutDue: { type: Boolean },
+    completionPayoutDue: { type: Boolean },
 
     // Financial breakdown
     stripeFeeAmount: { type: Number },
