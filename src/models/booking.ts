@@ -194,7 +194,10 @@ export interface IQuoteVersion {
   totalAmount: number;
   currency: string;
   milestones?: IQuotationMilestone[];
-  preparationDuration: { value: number; unit: 'hours' | 'days' };
+  /** Absent on quotes with an execution start date (offline renovation planning). */
+  preparationDuration?: { value: number; unit: 'hours' | 'days' };
+  /** Offline renovation planning: execution start day (YYYY-MM-DD, professional's zone) set by the professional. */
+  executionStartDate?: string;
   executionDuration: { value: number; unit: 'hours' | 'days' };
   bufferDuration?: { value: number; unit: 'hours' | 'days' };
   validUntil: Date;
@@ -858,6 +861,12 @@ export interface IBooking extends Document {
    * new start date through the reschedule flow.
    */
   needsNewStartDate?: boolean;
+  /**
+   * Renovation with offline planning: the start date comes from the accepted
+   * quotation and the schedule is shown without blocking any calendar (the
+   * professional blocks resources by hand).
+   */
+  offlinePlanning?: boolean;
   /** A started partial-refund cancellation retains only its historical resource plan. */
   refundPreservesPastPlanning?: boolean;
   professionalCompletedAt?: Date;
@@ -964,6 +973,10 @@ const PreparationScheduleSchema = new Schema({
   endDate: { type: Date, required: true },
   resources: [{ type: Schema.Types.ObjectId, ref: 'User' }],
 }, { _id: false });
+
+function quoteNeedsPreparation(this: { executionStartDate?: string }) {
+  return !this?.executionStartDate;
+}
 
 const BookingSchema = new Schema({
   // Core references
@@ -1176,10 +1189,13 @@ const BookingSchema = new Schema({
       order: { type: Number, required: true },
       status: { type: String, enum: ['pending', 'invoiced', 'paid', 'overdue'], default: 'pending' },
     }],
+    // A quote with an execution start date (offline renovation planning)
+    // has no preparation time.
     preparationDuration: {
-      value: { type: Number, required: true, min: 0 },
-      unit: { type: String, enum: ['hours', 'days'], required: true }
+      value: { type: Number, required: quoteNeedsPreparation, min: 0 },
+      unit: { type: String, enum: ['hours', 'days'], required: quoteNeedsPreparation }
     },
+    executionStartDate: { type: String, match: /^\d{4}-\d{2}-\d{2}$/ },
     executionDuration: {
       value: { type: Number, required: true, min: 0 },
       unit: { type: String, enum: ['hours', 'days'], required: true }
@@ -2023,6 +2039,7 @@ const BookingSchema = new Schema({
   calendarReleasePending: { type: Boolean, default: undefined },
   scheduleHoldExpiresAt: { type: Date, default: undefined },
   needsNewStartDate: { type: Boolean, default: undefined },
+  offlinePlanning: { type: Boolean, default: undefined },
   refundPreservesPastPlanning: { type: Boolean, default: undefined },
   notes: {
     type: String,

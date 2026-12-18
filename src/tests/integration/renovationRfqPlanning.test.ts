@@ -41,6 +41,8 @@ import Booking from '../../models/booking';
 import CalendarReservation from '../../models/calendarReservation';
 import Project from '../../models/project';
 import { createBooking } from '../../handlers/Booking';
+import { customerRespondToQuotation, submitQuotation } from '../../handlers/Quotation';
+import { findTeamConflicts } from '../../utils/scheduleConflict';
 import { buildScheduleUpdatePayload, ensurePaymentIntent, requestBookingReschedule, respondToBookingReschedule, setBookingSchedule } from '../../handlers/Booking/payment-integration';
 import { submitProject } from '../../handlers/Project';
 import { buildBookingBlockedRanges } from '../../utils/bookingBlocks';
@@ -517,20 +519,158 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     expect(data.preparationSchedule.resources.map(String)).toEqual([String(planner)]);
   });
 
-  it('offline planning: the intake is still planned, but Fixtract plans no preparation or execution', async () => {
+  it('offline planning: the intake is still planned, but Fixtract plans no preparation and blocks no execution', async () => {
     await Project.collection.updateOne({ _id: renovation }, { $set: { 'renovationPlanning.fixeraManaged': false, 'renovationPlanning.mode': 'offline' } });
     const rfq = await submitRfq();
     expect(rfq.statusCode, JSON.stringify(rfq.body)).toBe(201);
     expect((await Booking.findById(rfq.body.booking._id).lean() as any).intakeSchedule.resources.map(String)).toEqual([String(intakeMember)]);
 
+    // A start date (a legacy quotation without one, or a reschedule) gets the
+    // quoted execution and buffer in working time, flagged as blocking nothing.
     const booking = await acceptedQuoteBooking();
     const update = await buildScheduleUpdatePayload({ booking, scheduledStartDate: '2027-01-06' });
     expect(update.success).toBe(true);
     const data = (update as any).data;
-    expect(data.scheduledStartDate).toBeInstanceOf(Date);
-    expect(data.scheduledExecutionEndDate).toBeUndefined();
-    expect(data.scheduledBufferEndDate).toBeUndefined();
+    expect(new Date(data.scheduledStartDate).toISOString()).toBe('2027-01-05T23:00:00.000Z');
+    expect(new Date(data.scheduledExecutionEndDate).toISOString()).toBe('2027-01-08T16:00:00.000Z');
+    expect(new Date(data.scheduledBufferEndDate).toISOString()).toBe('2027-01-11T16:00:00.000Z');
+    expect(data.offlinePlanning).toBe(true);
     expect(data.preparationSchedule).toBeUndefined();
+  });
+
+  describe('offline planning (Notion "Renovation RFQ" 2a/2b)', () => {
+    const offline = { renovationPlanning: { fixeraManaged: false, mode: 'offline', resources: [] } };
+    const draftProject = (overrides: Record<string, unknown>) => renovationProject({
+      _id: new Types.ObjectId(), status: 'draft', customerPresence: 'available',
+      description: 'A complete kitchen renovation with demolition, plumbing, electricity, tiling and the installation of new cabinets.',
+      resources: [], ...overrides,
+    });
+    const submitDraft = async (project: Record<string, any>) => {
+      await mongoose.connection.collection('projects').insertOne(project);
+      const res = response();
+      await submitProject({ params: { id: String(project._id) }, user: { id: String(pro), _id: pro } } as any, res);
+      return res;
+    };
+    const quoteBody = (overrides: Record<string, unknown> = {}) => ({
+      scope: 'Kitchen renovation works', description: 'Full kitchen renovation', warrantyDuration: { value: 12, unit: 'months' },
+      materialsIncluded: false, pricingLines: [{ description: 'Kitchen', price: 10000, vatRate: 21 }], currency: 'EUR',
+      executionDuration: { value: 3, unit: 'days' }, bufferDuration: { value: 1, unit: 'days' },
+      validUntil: '2027-01-31', ...overrides,
+    });
+    const quote = async (bookingId: unknown, body: Record<string, unknown>) => {
+      const res = response();
+      await submitQuotation({ user: { _id: pro }, params: { bookingId: String(bookingId) }, body } as any, res);
+      return res;
+    };
+    const rfqReadyToQuote = async () => {
+      const rfq = await submitRfq();
+      expect(rfq.statusCode, JSON.stringify(rfq.body)).toBe(201);
+      await Booking.updateOne({ _id: rfq.body.booking._id }, { $set: { status: 'rfq_accepted' } });
+      return rfq.body.booking._id;
+    };
+
+    beforeAll(async () => {
+      // Quotation totals read the loyalty settings; none are seeded otherwise.
+      await mongoose.connection.collection('loyaltyconfigs').insertOne({
+        globalSettings: { isEnabled: false, minBookingAmount: 10, roundingRule: 'floor' }, tiers: [], lastModifiedBy: pro, version: 1,
+      });
+    });
+
+    beforeEach(async () => {
+      await Project.collection.updateOne({ _id: renovation }, { $set: { ...offline, resources: [] } });
+    });
+
+    it('submits an offline-planned renovation project without an execution team, never a Fixtract-planned one', async () => {
+      const accepted = await submitDraft(draftProject(offline));
+      expect(accepted.statusCode, JSON.stringify(accepted.body)).toBe(200);
+      expect((await Project.findById(accepted.body.id).lean() as any).status).toBe('pending');
+
+      const refused = await submitDraft(draftProject({ renovationPlanning: { fixeraManaged: true, mode: 'fixtract', resources: [] } }));
+      expect(refused.statusCode).toBe(400);
+      expect(refused.body.qualityChecks.map((check: any) => check.message)).toContain('At least one team resource is required for scheduling');
+    });
+
+    it('takes an RFQ without an execution team and plans its intake', async () => {
+      const rfq = await submitRfq();
+      expect(rfq.statusCode, JSON.stringify(rfq.body)).toBe(201);
+      const stored: any = await Booking.findById(rfq.body.booking._id).lean();
+      expect(stored.intakeSchedule.resources.map(String)).toEqual([String(intakeMember)]);
+      expect(stored.assignedTeamMembers || []).toEqual([]);
+    });
+
+    it('asks the quotation for a future execution start date instead of a preparation time', async () => {
+      const bookingId = await rfqReadyToQuote();
+      const missing = await quote(bookingId, quoteBody({ preparationDuration: { value: 2, unit: 'days' } }));
+      expect(missing.statusCode).toBe(400);
+      expect(missing.body.error.message).toBe('Execution start date is required');
+      const past = await quote(bookingId, quoteBody({ executionStartDate: '2027-01-04' }));
+      expect(past.statusCode).toBe(400);
+      expect(past.body.error.message).toBe('Execution start date must be a valid future date');
+
+      const res = await quote(bookingId, quoteBody({ executionStartDate: '2027-01-11' }));
+      expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+      const version: any = (await Booking.findById(bookingId).lean() as any).quoteVersions[0];
+      expect(version.executionStartDate).toBe('2027-01-11');
+      expect(version.preparationDuration).toBeUndefined();
+      expect(version.executionDuration).toEqual({ value: 3, unit: 'days' });
+      // Monday 11 Jan, 00:00 Brussels.
+      expect(new Date(version.firstPossibleStart).toISOString()).toBe('2027-01-10T23:00:00.000Z');
+    });
+
+    it('fixes the schedule from the quotation on acceptance, asks no start date and blocks no calendar once paid', async () => {
+      const bookingId = await rfqReadyToQuote();
+      expect((await quote(bookingId, quoteBody({ executionStartDate: '2027-01-11' }))).statusCode).toBe(200);
+      const accept = response();
+      await customerRespondToQuotation({ user: { _id: customer }, params: { bookingId: String(bookingId) }, body: { action: 'accepted' } } as any, accept);
+      expect(accept.statusCode, JSON.stringify(accept.body)).toBe(200);
+      expect(accept.body.data.message).toBe('Quotation accepted. The start date is set in the quotation: please proceed to payment.');
+
+      const accepted: any = await Booking.findById(bookingId).lean();
+      expect(accepted.status).toBe('quote_accepted');
+      expect(accepted.offlinePlanning).toBe(true);
+      expect(accepted.scheduleTimeZone).toBe(ZONE);
+      // Mon 11 - Wed 13 Jan (3 working days), then a 1 day buffer on Thursday.
+      expect(new Date(accepted.scheduledStartDate).toISOString()).toBe('2027-01-10T23:00:00.000Z');
+      expect(new Date(accepted.scheduledExecutionEndDate).toISOString()).toBe('2027-01-13T16:00:00.000Z');
+      expect(new Date(accepted.scheduledBufferEndDate).toISOString()).toBe('2027-01-14T16:00:00.000Z');
+      expect(accepted.scheduleHoldExpiresAt).toBeUndefined();
+
+      // The booking wizard cannot pick another date.
+      const pick = response();
+      await setBookingSchedule({ user: { _id: customer }, params: { bookingId: String(bookingId) }, body: { scheduledStartDate: '2027-01-20' } } as any, pick);
+      expect(pick.statusCode).toBe(409);
+      expect(pick.body.error.code).toBe('START_DATE_SET_BY_QUOTE');
+
+      // Paid: still nobody's calendar is blocked, and the execution team (or
+      // the professional) stays bookable on those days.
+      await Booking.updateOne({ _id: bookingId }, { $set: { status: 'booked', 'payment.status': 'completed', assignedTeamMembers: [executor] } });
+      expect(await CalendarReservation.countDocuments({ sourceType: 'booking' })).toBe(0);
+      expect(await buildBookingBlockedRanges(executor)).toEqual([]);
+      expect(await buildBookingBlockedRanges(pro)).toEqual([]);
+      expect(await findTeamConflicts(String(new Types.ObjectId()), [executor, pro], new Date('2027-01-11T08:00:00Z'), new Date('2027-01-13T16:00:00Z'))).toEqual([]);
+      await Project.collection.updateOne({ _id: painting }, { $set: { resources: [String(executor)] } });
+      try {
+        const validation = await validateProjectScheduleSelection({ projectId: String(painting), subprojectIndex: 0, startDate: '2027-01-12' });
+        expect(validation.valid, (validation as any).reason).toBe(true);
+      } finally {
+        await Project.collection.updateOne({ _id: painting }, { $set: { resources: [String(planner)] } });
+      }
+    });
+
+    it('refuses a quotation whose start date passed before the customer accepted it', async () => {
+      const bookingId = await rfqReadyToQuote();
+      expect((await quote(bookingId, quoteBody({ executionStartDate: '2027-01-05' }))).statusCode).toBe(200);
+      vi.setSystemTime(new Date('2027-01-06T07:00:00Z'));
+      try {
+        const accept = response();
+        await customerRespondToQuotation({ user: { _id: customer }, params: { bookingId: String(bookingId) }, body: { action: 'accepted' } } as any, accept);
+        expect(accept.statusCode).toBe(400);
+        expect(accept.body.error.code).toBe('QUOTE_START_DATE_PASSED');
+        expect((await Booking.findById(bookingId).lean() as any).status).toBe('quoted');
+      } finally {
+        vi.setSystemTime(new Date('2027-01-04T07:00:00Z'));
+      }
+    });
   });
 
   it('refuses to submit a renovation project that is not RFQ-only or has no intake team', async () => {

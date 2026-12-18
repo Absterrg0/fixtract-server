@@ -54,7 +54,7 @@ import {
 import { contentLocaleOf, loadContentTranslations } from "../../utils/contentTranslation/localize";
 import { collectProjectTexts, collectVatQuestionTexts } from "../../utils/contentTranslation/texts";
 import { requestProjectContentTranslation } from "../../utils/contentTranslation/sources";
-import { isRenovationProject } from "../../utils/renovationPlanning";
+import { isOfflineRenovationPlanning, isRenovationProject } from "../../utils/renovationPlanning";
 import { activeScheduleHoldClause } from "../../utils/scheduleHold";
 // import { seedServiceCategories } from '../../scripts/seedProject';
 
@@ -2095,7 +2095,9 @@ export const submitProject = async (req: Request, res: Response) => {
       });
     }
 
-    if (!project.resources || project.resources.length === 0) {
+    // Renovation planned offline needs no execution team (Notion "Renovation
+    // RFQ" 2a): the professional plans and blocks the execution by hand.
+    if ((!project.resources || project.resources.length === 0) && !isOfflineRenovationPlanning(project)) {
       qualityChecks.push({
         category: "resources",
         status: "failed" as const,
