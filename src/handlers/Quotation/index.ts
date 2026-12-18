@@ -31,6 +31,7 @@ import { waitUntil } from '@vercel/functions';
 import { captureBookingSnapshotIfMissing, loadVatQuestionDefinitions } from '../../utils/bookingDetails/capture';
 import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
 import { releaseIntakeCalendar } from '../../utils/support/bookingCalendar';
+import { intakeQuotationBlock, isIntakeLive } from '../../utils/renovationPlanning';
 import { UserFacingError } from '../../utils/appErrors';
 import { isOfflineRenovationPlanning } from '../../utils/renovationPlanning';
 import { QUOTE_START_DATE_PASSED_MESSAGE, buildOfflineQuoteSchedule, quoteExecutionStartDate } from '../../utils/offlineQuoteSchedule';
@@ -600,13 +601,27 @@ export const respondToRFQ = async (req: Request, res: Response) => {
     const professional = booking.professional as any;
 
     const professionalObjectId = new mongoose.Types.ObjectId(userId);
+    const hasLiveIntake = isIntakeLive(booking);
 
     if (action === 'accepted') {
+      // Renovation (Notion 1c): the quotation request follows the intake.
+      const intakeBlock = intakeQuotationBlock(booking, now);
+      if (intakeBlock === 'intake_pending') {
+        return res.status(409).json({ success: false, error: { code: 'INTAKE_PENDING', message: 'Respond to the intake request first: accept the intake meeting, or decline it and go straight to a quotation.' } });
+      }
+      if (intakeBlock === 'intake_not_started') {
+        return res.status(409).json({ success: false, error: { code: 'INTAKE_NOT_STARTED', message: 'You can accept the quotation request once the intake meeting has started.' } });
+      }
       const rfqDeadline = addWorkingDays(now, 4);
       // Conditional update keeps a duplicate/overlapping RFQ response from
       // appending a second history entry or overwriting a later status.
       const updatedBooking = await withAnonymizationWriteFence([userId], async (session) => Booking.findOneAndUpdate(
-        { _id: booking._id, status: 'rfq' },
+        {
+          _id: booking._id,
+          status: 'rfq',
+          // The intake must still be cancelled or started at write time.
+          ...(hasLiveIntake ? { 'intakeSchedule.status': 'accepted', 'intakeSchedule.startDate': { $lte: now } } : {}),
+        },
         {
           $set: {
             rfqResponse: { action: 'accepted', respondedAt: now, respondedBy: professionalObjectId },
@@ -673,6 +688,13 @@ export const respondToRFQ = async (req: Request, res: Response) => {
             rejectionReason,
           },
           status: 'cancelled',
+          // Renovation: rejecting cancels the intake for the whole intake team.
+          ...(hasLiveIntake ? {
+            'intakeSchedule.status': 'cancelled',
+            'intakeSchedule.cancelledAt': now,
+            'intakeSchedule.cancelledBy': professionalObjectId,
+            'intakeSchedule.cancellationKind': 'rejected',
+          } : {}),
         },
         $push: {
           statusHistory: {
