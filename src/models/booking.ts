@@ -113,6 +113,14 @@ export interface IBookingMilestone extends IQuotationMilestone {
   payoutTopUpTransferId?: string;
   payoutTopUpAmount?: number;
   payoutTopUpCurrency?: string;
+  /**
+   * Round 7 A: minor units of the payout (and of its top-up) reversed by
+   * refunds of this milestone after it was paid out, and the refund
+   * operations already reversed.
+   */
+  payoutTransferReversedAmount?: number;
+  payoutTopUpReversedAmount?: number;
+  payoutReversalKeys?: string[];
   refundOperationKeys?: string[];
   stripeClientSecret?: string;
   startedAt?: Date;
@@ -1251,6 +1259,9 @@ const BookingSchema = new Schema({
     payoutTopUpTransferId: { type: String },
     payoutTopUpAmount: { type: Number, min: 0 },
     payoutTopUpCurrency: { type: String },
+    payoutTransferReversedAmount: { type: Number, min: 0 },
+    payoutTopUpReversedAmount: { type: Number, min: 0 },
+    payoutReversalKeys: { type: [String], default: undefined },
     refundOperationKeys: { type: [String], default: undefined },
     stripeClientSecret: { type: String },
     startedAt: { type: Date },
