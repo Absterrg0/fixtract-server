@@ -44,7 +44,7 @@ import { createBooking } from '../../handlers/Booking';
 import { buildScheduleUpdatePayload, ensurePaymentIntent, requestBookingReschedule, respondToBookingReschedule, setBookingSchedule } from '../../handlers/Booking/payment-integration';
 import { submitProject } from '../../handlers/Project';
 import { buildBookingBlockedRanges } from '../../utils/bookingBlocks';
-import { buildProjectScheduleProposals, validateProjectScheduleSelection } from '../../utils/scheduleEngine';
+import { buildProjectScheduleProposals, listRenovationIntakeSlots, validateProjectScheduleSelection } from '../../utils/scheduleEngine';
 import { loadSharedCalendarBusy } from '../../utils/support/calendarBusy';
 import { getEventDef } from '../../utils/notifications/registry';
 import { localizeNotificationText } from '../../i18n/notificationText';
@@ -88,13 +88,15 @@ const renovationProject = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-const submitRfq = async () => {
+/** The customer picks the intake slot in the wizard (date and time in the professional's zone). */
+const submitRfq = async (intakeSlot: { date: string; startTime?: string } | null = { date: '2027-01-05', startTime: '08:00' }) => {
   const res = response();
   await createBooking({
     user: { _id: String(customer) },
     body: {
       bookingType: 'project', projectId: String(renovation), selectedSubprojectIndex: 0, timeZone: ZONE,
       rfqData: { serviceType: 'Kitchen renovation', description: 'Renovate the kitchen', answers: [] },
+      ...(intakeSlot ? { intakeSlot } : {}),
     },
   } as any, res, vi.fn());
   return res;
@@ -163,9 +165,8 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     expect(booking.status).toBe('rfq');
     const intake = booking.intakeSchedule;
     expect(intake.resources.map(String)).toEqual([String(intakeMember)]);
-    // Never within the hour: one working day of notice. Sent Monday 08:00, so
-    // the first free intake slot is Tuesday 08:00 Brussels, 2 hours, then a
-    // 1 hour buffer.
+    expect(intake.status).toBe('requested');
+    // The picked slot: Tuesday 08:00 Brussels, 2 hours, then a 1 hour buffer.
     expect(new Date(intake.startDate).toISOString()).toBe('2027-01-05T07:00:00.000Z');
     expect(new Date(intake.endDate).getTime() - new Date(intake.startDate).getTime()).toBe(2 * HOUR);
     expect(new Date(intake.bufferEndDate).getTime() - new Date(intake.endDate).getTime()).toBe(1 * HOUR);
@@ -178,8 +179,10 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     const ranges = await buildBookingBlockedRanges(intakeMember);
     expect(ranges.map((range) => range.reason)).toEqual(['intake', 'intake-buffer']);
 
-    // ... so the next RFQ's intake starts after this intake and its buffer.
-    const second = await submitRfq();
+    // ... so the next RFQ can only pick a slot after this intake and its buffer.
+    expect((await submitRfq({ date: '2027-01-05', startTime: '10:00' })).statusCode).toBe(409);
+    const second = await submitRfq({ date: '2027-01-05', startTime: '11:00' });
+    expect(second.statusCode, JSON.stringify(second.body)).toBe(201);
     const secondIntake: any = (await Booking.findById(second.body.booking._id).lean())!.intakeSchedule;
     expect(new Date(secondIntake.startDate).toISOString()).toBe('2027-01-05T10:00:00.000Z');
 
@@ -189,20 +192,19 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     expect(after.byUser.get(String(intakeMember))).toEqual([{ start: Date.parse('2027-01-05T10:00:00Z'), end: Date.parse('2027-01-05T13:00:00Z') }]);
   });
 
-  it('never gives two RFQs sent at the same moment the same intake slot', async () => {
+  it('never gives two RFQs that picked the same intake slot at the same moment that slot', async () => {
     const responses = await Promise.all([submitRfq(), submitRfq(), submitRfq()]);
-    for (const res of responses) expect(res.statusCode, JSON.stringify(res.body)).toBe(201);
-    const intakes = (await Booking.find({ _id: { $in: responses.map((res) => res.body.booking._id) } }).lean())
-      .map((booking: any) => booking.intakeSchedule)
-      .sort((a: any, b: any) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime());
-    expect(intakes.map((intake: any) => new Date(intake.startDate).toISOString())).toEqual([
-      '2027-01-05T07:00:00.000Z', '2027-01-05T10:00:00.000Z', '2027-01-05T13:00:00.000Z',
-    ]);
-    for (let index = 1; index < intakes.length; index += 1) {
-      expect(new Date(intakes[index].startDate).getTime()).toBeGreaterThanOrEqual(new Date(intakes[index - 1].bufferEndDate).getTime());
+    const created = responses.filter((res) => res.statusCode === 201);
+    const taken = responses.filter((res) => res.statusCode === 409);
+    expect(created).toHaveLength(1);
+    expect(taken).toHaveLength(2);
+    for (const res of taken) {
+      expect(res.body.code).toBe('INTAKE_SLOT_TAKEN');
+      expect(res.body.msg).toBe('This intake time slot is no longer available. Please choose another time slot.');
     }
-    // Each intake holds its own reservation keys (3 hours = 12 quarter-hour keys).
-    expect(await CalendarReservation.countDocuments({ sourceType: 'intake' })).toBe(36);
+    expect(await Booking.countDocuments({})).toBe(1);
+    // The intake holds its reservation keys (3 hours = 12 quarter-hour keys).
+    expect(await CalendarReservation.countDocuments({ sourceType: 'intake' })).toBe(12);
   });
 
   it('frees a released intake for the next RFQ, however the RFQ was ended', async () => {
@@ -217,16 +219,19 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     expect(await CalendarReservation.countDocuments({ sourceType: 'intake', sourceId: new Types.ObjectId(String(next.body.booking._id)) })).toBe(12);
   });
 
-  it('tells the professional the intake time and shows it to the customer without the intake team', async () => {
+  it('sends the professional a renovation intake request and shows the intake to the customer without the intake team', async () => {
     notifyMock.mockClear();
     const res = await submitRfq();
     expect(res.statusCode, JSON.stringify(res.body)).toBe(201);
-    const call = notifyMock.mock.calls.find((args: any[]) => args[0]?.eventKey === 'professional.rfq_received') as any[];
+    expect(notifyMock.mock.calls.some((args: any[]) => args[0]?.eventKey === 'professional.rfq_received')).toBe(false);
+    const call = notifyMock.mock.calls.find((args: any[]) => args[0]?.eventKey === 'professional.renovation_intake_request') as any[];
     expect(call[0].context.intakeTime).toBe('2027-01-05 08:00-10:00 (Europe/Brussels)');
-    const built = getEventDef('professional.rfq_received')!.build(call[0].context);
-    expect(built.body).toBe('Reno Customer sent you a new quotation request. Intake meeting: 2027-01-05 08:00-10:00 (Europe/Brussels).');
-    expect(localizeNotificationText(built.body, 'nl')).toBe('Reno Customer heeft je een nieuwe offerteaanvraag gestuurd. Intakegesprek: 2027-01-05 08:00-10:00 (Europe/Brussels).');
-    expect(localizeNotificationText(built.body, 'fr')).toBe('Reno Customer vous a envoyé une nouvelle demande de devis. Visite sur place : 2027-01-05 08:00-10:00 (Europe/Brussels).');
+    const built = getEventDef('professional.renovation_intake_request')!.build(call[0].context);
+    expect(built.title).toBe('Renovation intake request');
+    expect(built.body).toBe('Reno Customer requested a renovation intake meeting: 2027-01-05 08:00-10:00 (Europe/Brussels).');
+    expect(localizeNotificationText(built.title, 'nl')).toBe('Intakeaanvraag voor renovatie');
+    expect(localizeNotificationText(built.body, 'nl')).toBe('Reno Customer heeft een intakegesprek voor een renovatie aangevraagd: 2027-01-05 08:00-10:00 (Europe/Brussels).');
+    expect(localizeNotificationText(built.body, 'fr')).toBe('Reno Customer a demandé une visite sur place pour une rénovation : 2027-01-05 08:00-10:00 (Europe/Brussels).');
 
     // Booking detail: the professional sees the intake team, the customer the time only.
     const stored: any = await Booking.findById(res.body.booking._id).lean();
@@ -241,7 +246,11 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
     // Friday 8 Jan 2027, 18:00 Brussels: the notice day is Monday, the intake Tuesday.
     vi.setSystemTime(new Date('2027-01-08T17:00:00Z'));
     try {
-      const res = await submitRfq();
+      const slots = await listRenovationIntakeSlots({ projectId: String(renovation), subprojectIndex: 0, days: 7 });
+      expect(slots!.days[0].date).toBe('2027-01-12');
+      expect(slots!.days[0].slots[0]).toEqual({ startTime: '08:00', startDate: '2027-01-12T07:00:00.000Z', endDate: '2027-01-12T09:00:00.000Z' });
+      expect((await submitRfq({ date: '2027-01-11', startTime: '08:00' })).statusCode).toBe(409);
+      const res = await submitRfq({ date: '2027-01-12', startTime: '08:00' });
       const intake: any = (await Booking.findById(res.body.booking._id).lean())!.intakeSchedule;
       expect(new Date(intake.startDate).toISOString()).toBe('2027-01-12T07:00:00.000Z');
     } finally {
