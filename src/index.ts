@@ -30,7 +30,8 @@ import warrantyClaimRouter from './routes/WarrantyClaim';
 import favoritesRouter from './routes/Favorites';
 import supportRouter from './routes/Support';
 import tutorialVideosRouter from './routes/TutorialVideos';
-import { runRenovationIntakeStartSweep } from './utils/renovationIntakeStart';
+import { waitUntil } from '@vercel/functions';
+import { runRenovationIntakeStartSweep, sweepIntakeStartsOnRequest } from './utils/renovationIntakeStart';
 
 const app: Express = express();
 
@@ -79,6 +80,14 @@ app.get('/health', (req: Request, res: Response) => {
 // API routes
 // Uploaded profile pictures live in the private bucket: sign them in every
 // JSON response (FT4-4.2). The database keeps the stable object URL.
+// Renovation intakes that started: the professional's quotation request is
+// sent on the next API request (at most once a minute per instance), since
+// serverless keeps no timer running (see utils/renovationIntakeStart).
+app.use('/api', (_req: Request, _res: Response, next) => {
+  const sweep = sweepIntakeStartsOnRequest();
+  if (sweep) waitUntil(sweep);
+  next();
+});
 app.use('/api', signProfileImages);
 app.use('/api', commissionVisibility);
 app.use('/api/public', publicRouter);

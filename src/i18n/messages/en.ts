@@ -1391,6 +1391,7 @@ export const en = {
   "booking.action_must_accept_or_decline": "Action must be 'accept' or 'decline'",
   "booking.only_professional_respond_intake": "Only the assigned professional can respond to this intake request",
   "booking.intake_request_already_answered": "This intake request was already answered.",
+  "booking.intake_time_passed": "The time of this intake meeting has passed. Decline the intake to go straight to a quotation, or reject the request.",
   "booking.only_accepted_intake_changed": "Only an accepted intake meeting that has not started can be changed.",
   "booking.intake_reschedule_already_pending": "A request to move this intake meeting is already waiting for an answer.",
   "booking.no_intake_reschedule_request": "There is no request to move this intake meeting.",

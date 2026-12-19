@@ -48,7 +48,7 @@ import { getProjectIntakeSlots } from '../../handlers/Project';
 import { respondToRFQ } from '../../handlers/Quotation';
 import { loadSharedCalendarBusy } from '../../utils/support/calendarBusy';
 import { buildBookingBlockedRanges } from '../../utils/bookingBlocks';
-import { runRenovationIntakeStartSweep } from '../../utils/renovationIntakeStart';
+import { REQUEST_SWEEP_INTERVAL_MS, resetIntakeStartRequestSweep, runRenovationIntakeStartSweep, sweepIntakeStartsOnRequest } from '../../utils/renovationIntakeStart';
 import { runRfqDeadlineCheck } from '../../utils/rfqDeadlineCheck';
 import { getEventDef } from '../../utils/notifications/registry';
 import { localizeNotificationText } from '../../i18n/notificationText';
@@ -405,6 +405,42 @@ describeDb('Renovation RFQ intake: slot picking and professional actions (dispos
       const res = await call(respondToIntakeRequest, pro, bookingId, { action: 'accept' });
       expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
       expect((await stored(bookingId)).intakeSchedule.status).toBe('accepted');
+    });
+
+    it('a requested intake whose time passed unanswered can no longer be accepted; declining still works', async () => {
+      const bookingId = await rfqWithIntake();
+      vi.setSystemTime(new Date('2027-01-05T07:30:00Z'));
+      const late = await call(respondToIntakeRequest, pro, bookingId, { action: 'accept' });
+      expect(late.statusCode).toBe(409);
+      expect(late.body.error.code).toBe('INTAKE_TIME_PASSED');
+      expect((await stored(bookingId)).intakeSchedule.status).toBe('requested');
+      const declined = await call(respondToIntakeRequest, pro, bookingId, { action: 'decline' });
+      expect(declined.statusCode, JSON.stringify(declined.body)).toBe(200);
+      expect((await stored(bookingId)).status).toBe('rfq_accepted');
+    });
+
+    it('serverless: any API request sends the quotation request of a started intake, at most once a minute per instance', async () => {
+      resetIntakeStartRequestSweep();
+      const bookingId = await rfqWithIntake();
+      expect((await call(respondToIntakeRequest, pro, bookingId, { action: 'accept' })).statusCode).toBe(200);
+      notifyMock.mockClear();
+      const requests = () => sent().filter((args) => args.eventKey === 'professional.renovation_quotation_request');
+      // Off in tests unless enabled.
+      expect(sweepIntakeStartsOnRequest({ now: Date.now() })).toBeNull();
+
+      // The intake starts; the next API request sends the quotation request.
+      const start = new Date('2027-01-05T07:00:00Z').getTime();
+      vi.setSystemTime(new Date(start));
+      const first = sweepIntakeStartsOnRequest({ now: start, enabled: true });
+      expect(first).not.toBeNull();
+      await first;
+      expect(requests()).toHaveLength(1);
+      expect((await stored(bookingId)).intakeSchedule.quotationRequestedAt).toBeTruthy();
+      // Within a minute this instance does not query again.
+      expect(sweepIntakeStartsOnRequest({ now: start + 30 * 1000, enabled: true })).toBeNull();
+      // Later requests check again, and the request is never sent twice.
+      await sweepIntakeStartsOnRequest({ now: start + REQUEST_SWEEP_INTERVAL_MS, enabled: true });
+      expect(requests()).toHaveLength(1);
     });
   });
 });

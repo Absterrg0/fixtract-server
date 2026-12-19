@@ -1391,6 +1391,7 @@ export const fr: Record<MessageKey, string> = {
   "booking.action_must_accept_or_decline": "L'action doit être 'accept' ou 'decline'",
   "booking.only_professional_respond_intake": "Seul le professionnel assigné peut répondre à cette demande de visite sur place",
   "booking.intake_request_already_answered": "Il a déjà été répondu à cette demande de visite sur place.",
+  "booking.intake_time_passed": "L'heure de cette visite sur place est passée. Refusez la visite pour passer directement au devis, ou rejetez la demande.",
   "booking.only_accepted_intake_changed": "Seule une visite sur place acceptée qui n'a pas encore commencé peut être modifiée.",
   "booking.intake_reschedule_already_pending": "Une demande de déplacement de cette visite sur place attend déjà une réponse.",
   "booking.no_intake_reschedule_request": "Il n'y a aucune demande de déplacement de cette visite sur place.",

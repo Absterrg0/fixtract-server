@@ -1391,6 +1391,7 @@ export const nl: Record<MessageKey, string> = {
   "booking.action_must_accept_or_decline": "De actie moet 'accept' of 'decline' zijn",
   "booking.only_professional_respond_intake": "Alleen de toegewezen vakman kan op deze intakeaanvraag reageren",
   "booking.intake_request_already_answered": "Op deze intakeaanvraag is al gereageerd.",
+  "booking.intake_time_passed": "Het tijdstip van dit intakegesprek is voorbij. Weiger het intakegesprek om meteen een offerte te maken, of wijs de aanvraag af.",
   "booking.only_accepted_intake_changed": "Alleen een aanvaard intakegesprek dat nog niet begonnen is, kan worden gewijzigd.",
   "booking.intake_reschedule_already_pending": "Een verzoek om dit intakegesprek te verplaatsen wacht al op een antwoord.",
   "booking.no_intake_reschedule_request": "Er is geen verzoek om dit intakegesprek te verplaatsen.",

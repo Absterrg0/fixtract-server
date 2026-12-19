@@ -153,8 +153,13 @@ export const respondToIntakeRequest = async (req: Request, res: Response) => {
     };
 
     if (action === "accept") {
+      // An intake whose time passed unanswered cannot be accepted any more:
+      // the professional declines it (and quotes) or rejects the request.
+      if (new Date(booking.intakeSchedule.startDate).getTime() <= now.getTime()) {
+        return fail(res, 409, "INTAKE_TIME_PASSED", "The time of this intake meeting has passed. Decline the intake to go straight to a quotation, or reject the request.");
+      }
       const updated = await Booking.findOneAndUpdate(
-        requested,
+        { ...requested, "intakeSchedule.startDate": { $gt: now } },
         { $set: { "intakeSchedule.status": "accepted", "intakeSchedule.acceptedAt": now } },
         { new: true },
       );
