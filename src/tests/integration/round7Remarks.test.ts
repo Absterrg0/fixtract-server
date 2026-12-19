@@ -74,6 +74,11 @@ vi.mock('../../services/invoiceArtifacts', () => ({
   ensurePartialRefundCreditArtifacts: vi.fn(async () => 'generate'),
   ensureBookingInvoiceArtifacts: vi.fn(async () => undefined),
 }));
+const emailMocks = vi.hoisted(() => ({ reversalFailed: vi.fn(async () => true) }));
+vi.mock('../../utils/emailService', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../utils/emailService')>();
+  return { ...actual, sendPayoutReversalFailedAdminEmail: emailMocks.reversalFailed };
+});
 vi.mock('../../utils/supplierPayoutVat', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../utils/supplierPayoutVat')>();
   return { ...actual, resolveSupplierPayoutVatRate: async () => ({ ...stripeMocks.supplierVat }) };
@@ -95,6 +100,8 @@ import {
   professionalRespondToCancellation,
 } from '../../handlers/Booking/refundNegotiation';
 import { retryPendingRefundInvoices } from '../../utils/refundFinalization';
+import { finalizeBookingCompletion } from '../../utils/notifications/runCompletionAutoAccept';
+import { getPayments } from '../../handlers/Admin/payments';
 
 const testUri = process.env.FIXERA_TEST_MONGODB_URI;
 const describeDb = testUri && /test/i.test(testUri) ? describe : describe.skip;
@@ -338,5 +345,66 @@ describeDb('round 7: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     // Before: payoutReversedAt was set and the whole Voorschot was paid out again.
     expect(stored.milestonePayments[0].payoutReversedAt).toBeUndefined();
     expect((await Payment.findOne({ booking: id, milestoneIndex: 0 }).lean() as any).transferStatus).toBe('succeeded');
+  });
+  it('B: the automatic completion (after the waiting period) also keeps the completion when only a payout fails', async () => {
+    const id = await seedPaidMilestones('professional_completed');
+    stripeMocks.transferCreate.mockImplementation(async (params: any) => {
+      if (params.metadata?.milestoneIndex === '1') throw Object.assign(new Error('Your account has insufficient funds.'), { statusCode: 400 });
+      return { id: `tr_${params.metadata?.milestoneIndex ?? 'current'}`, destination_payment: 'py_1', amount: params.amount };
+    });
+    const result = await finalizeBookingCompletion({ bookingId: String(id), notifyAutoAccept: true });
+    // Before: the booking went back to "awaiting confirmation" and every
+    // daily run failed the same way.
+    expect(result).toMatchObject({ ok: true });
+    const stored: any = await Booking.findById(id).lean();
+    expect(stored.status).toBe('completed');
+    expect(stored.payment.completionPayoutDue).toBe(true);
+    expect(stored.payment.payoutRetryAt).toBeTruthy();
+  });
+
+  it('A: a payout reversal Stripe refuses is recorded, shown in the payment oversight and emailed to the admin', async () => {
+    const id = await seedPaidMilestones('in_progress');
+    await payOutVoorschot(id);
+    stripeMocks.transferReversal.mockRejectedValue(Object.assign(new Error('Insufficient funds in the destination account.'), { statusCode: 400 }));
+    const accepted = await counterAndAccept(id, 1500);
+    // The customer is refunded either way.
+    expect(accepted.body.data).toMatchObject({ status: 'approved', refundAmount: 1500 });
+    let stored: any = await Booking.findById(id).lean();
+    // Before: only a server log line; nobody knew the professional kept it.
+    expect(stored.milestonePayments[0].payoutReversalFailures).toEqual([
+      expect.objectContaining({ amount: 29000, currency: 'EUR', reason: expect.stringMatching(/Insufficient funds/) }),
+    ]);
+    expect(stored.milestonePayments[0].payoutTransferReversedAmount ?? 0).toBe(0);
+    expect(stored.milestonePayments[0].payoutGross).toBe(605);
+    expect(emailMocks.reversalFailed).toHaveBeenCalledTimes(1);
+    expect(emailMocks.reversalFailed).toHaveBeenCalledWith(expect.objectContaining({
+      bookingId: String(id), milestoneIndex: 0, milestoneTitle: 'Voorschot', amount: 290, currency: 'EUR',
+    }));
+
+    const res = response();
+    await getPayments({ query: {} } as any, res);
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+    const row = res.body.data.payments.find((payment: any) => payment.milestoneIndex === 0);
+    expect(row.payoutReversalFailures).toEqual([expect.objectContaining({ amount: 290, currency: 'EUR' })]);
+
+    // A retry of the refund that fails again neither duplicates the record nor re-alerts.
+    const { refundEarlierMilestoneCharge } = await import('../../handlers/Stripe/payment');
+    const request: any = await CancellationRequest.findOne({ booking: id }).lean();
+    const key = `refund-request-${request._id}`;
+    await refundEarlierMilestoneCharge(String(id), 0, 290, { operationKey: key });
+    stored = await Booking.findById(id).lean();
+    expect(stored.milestonePayments[0].payoutReversalFailures).toHaveLength(1);
+    expect(emailMocks.reversalFailed).toHaveBeenCalledTimes(1);
+
+    // Once the balance allows it, the retry reverses it and clears the record, once.
+    stripeMocks.transferReversal.mockReset();
+    stripeMocks.transferReversal.mockImplementation(async (transferId: string, params: any) => ({ id: `trr_${transferId}`, amount: params.amount }));
+    await refundEarlierMilestoneCharge(String(id), 0, 290, { operationKey: key });
+    await refundEarlierMilestoneCharge(String(id), 0, 290, { operationKey: key });
+    expect(stripeMocks.transferReversal.mock.calls.map(([transferId, params]) => [transferId, params.amount])).toEqual([['tr_m0', 29000]]);
+    stored = await Booking.findById(id).lean();
+    expect(stored.milestonePayments[0]).toMatchObject({ payoutTransferReversedAmount: 29000, payoutGross: 315 });
+    expect(stored.milestonePayments[0].payoutReversalFailures ?? []).toEqual([]);
+    expect(stripeMocks.refundCreate).toHaveBeenCalledTimes(3);
   });
 });

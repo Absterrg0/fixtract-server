@@ -136,6 +136,13 @@ export interface IBookingMilestone extends IQuotationMilestone {
   payoutTransferReversedAmount?: number;
   payoutTopUpReversedAmount?: number;
   payoutReversalKeys?: string[];
+  /**
+   * Refunds whose payout reversal Stripe refused (e.g. the professional's
+   * balance was already paid out): the customer was refunded, the part named
+   * here (minor units) stayed with the professional. Shown in the admin
+   * payment oversight; cleared when a retry of that refund reverses it.
+   */
+  payoutReversalFailures?: Array<{ operationKey: string; amount: number; currency?: string; reason?: string; failedAt: Date }>;
   refundOperationKeys?: string[];
   stripeClientSecret?: string;
   startedAt?: Date;
@@ -1304,6 +1311,17 @@ const BookingSchema = new Schema({
     payoutTransferReversedAmount: { type: Number, min: 0 },
     payoutTopUpReversedAmount: { type: Number, min: 0 },
     payoutReversalKeys: { type: [String], default: undefined },
+    payoutReversalFailures: {
+      type: [{
+        _id: false,
+        operationKey: { type: String, required: true },
+        amount: { type: Number, min: 0, required: true },
+        currency: { type: String },
+        reason: { type: String, maxlength: 500 },
+        failedAt: { type: Date, required: true },
+      }],
+      default: undefined,
+    },
     refundOperationKeys: { type: [String], default: undefined },
     stripeClientSecret: { type: String },
     startedAt: { type: Date },
