@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { waitUntil } from '@vercel/functions';
 import BacklinkConfig from '../../models/backlinkConfig';
 import BacklinkSubmission from '../../models/backlinkSubmission';
 import { scrapePageForLinks } from '../firecrawlClient';
@@ -119,22 +120,30 @@ export async function recoverStuckVerifyingSubmissions(): Promise<void> {
   await reconcileVerifiedWithoutTransaction();
 }
 
+/**
+ * Verify in the background, after the response. The crawl can take 30 seconds
+ * or more, so waitUntil keeps the Vercel instance alive until it settles.
+ */
 export function scheduleVerification(
   submissionId: mongoose.Types.ObjectId,
 ): void {
-  void verifyBacklinkSubmission(submissionId).catch((err) => {
-    console.error(
-      `${LOG_PREFIX} Unhandled error in verifyBacklinkSubmission for ${submissionId}:`,
-      err,
-    );
-    void rejectStuckVerifying(
-      submissionId,
-      'Verification failed unexpectedly — please try again later',
-    ).catch((cleanupErr) => {
-      console.error(
-        `${LOG_PREFIX} rejectStuckVerifying failed for ${submissionId}:`,
-        cleanupErr,
-      );
-    });
-  });
+  waitUntil(
+    verifyBacklinkSubmission(submissionId)
+      .catch((err) => {
+        console.error(
+          `${LOG_PREFIX} Unhandled error in verifyBacklinkSubmission for ${submissionId}:`,
+          err,
+        );
+        return rejectStuckVerifying(
+          submissionId,
+          'Verification failed unexpectedly — please try again later',
+        );
+      })
+      .catch((cleanupErr) => {
+        console.error(
+          `${LOG_PREFIX} rejectStuckVerifying failed for ${submissionId}:`,
+          cleanupErr,
+        );
+      }),
+  );
 }
