@@ -4,6 +4,7 @@ import { forgotPassword, resetPassword } from "../../handlers/Auth/passwordReset
 import { LogIn, SignUp, LogOut, getMe } from "../../handlers/Auth";
 import { acceptAdminInvite, getAdminInviteDetails } from "../../handlers/Auth/adminStaffInvite";
 import { protect } from "../../middlewares/auth";
+import { adminInviteLimiter, loginAccountLimiter, loginIpLimiter, signupLimiter } from "../../middlewares/authRateLimit";
 
 const authRouter = Router();
 
@@ -33,13 +34,13 @@ const resetPasswordLimiter = rateLimit({
   },
 });
 
-authRouter.route('/signup').post(SignUp);
-authRouter.route('/login').post(LogIn);
+authRouter.route('/signup').post(signupLimiter, SignUp);
+authRouter.route('/login').post(loginIpLimiter, loginAccountLimiter, LogIn);
 authRouter.route('/logout').post(LogOut);
 authRouter.route('/me').get(protect,getMe);
 authRouter.route('/forgot-password').post(forgotPasswordLimiter, forgotPassword);
 authRouter.route('/reset-password').post(resetPasswordLimiter, resetPassword);
-authRouter.route('/admin-invite').get(getAdminInviteDetails);
-authRouter.route('/admin-invite/accept').post(acceptAdminInvite);
+authRouter.route('/admin-invite').get(adminInviteLimiter, getAdminInviteDetails);
+authRouter.route('/admin-invite/accept').post(adminInviteLimiter, acceptAdminInvite);
 
 export default authRouter
