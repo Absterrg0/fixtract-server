@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import mongoose from 'mongoose';
+import { waitUntil } from '@vercel/functions';
 import Notification from '../../models/notification';
 import User from '../../models/user';
 import { sendPushToUser } from '../fcmService';
@@ -368,9 +369,14 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
   return { notificationId, emailSent, pushSent, emailOutcome };
 }
 
-/** Fire-and-forget wrapper for handlers that must not await notifications. */
+/**
+ * Fire-and-forget wrapper for handlers that must not await notifications.
+ * waitUntil keeps the Vercel instance alive until the delivery settles.
+ */
 export function notifyAsync(args: NotifyArgs): void {
-  void notify(args).catch((err) => {
-    console.error(`[notifyAsync] ${args.eventKey}:`, err);
-  });
+  waitUntil(
+    notify(args).catch((err) => {
+      console.error(`[notifyAsync] ${args.eventKey}:`, err);
+    }),
+  );
 }

@@ -19,8 +19,10 @@ const RETRYABLE_FAILURE = /did not answer|in progress|timed? ?out/i;
  * Each attempt is marked, so a send that stays stuck rotates behind the
  * candidates that have not had a turn yet instead of taking a slot every day.
  */
-export async function retryStuckPeppolDispatches(options: { limit?: number; now?: Date } = {}) {
+export async function retryStuckPeppolDispatches(options: { limit?: number; now?: Date; timeBudgetMs?: number } = {}) {
   const now = options.now ?? new Date();
+  const timeBudgetMs = Math.min(options.timeBudgetMs ?? TIME_BUDGET_MS, TIME_BUDGET_MS);
+  if (timeBudgetMs <= 0) return { checked: 0, results: [], skipped: "No time left in this run" };
   const settings = await PlatformSettings.getCurrentConfig();
   if (!settings.eInvoicing?.peppolEnabled || settings.eInvoicing?.provider !== "odoo") {
     return { checked: 0, results: [], skipped: "Odoo Peppol dispatch is not enabled" };
@@ -47,7 +49,7 @@ export async function retryStuckPeppolDispatches(options: { limit?: number; now?
   const startedAt = Date.now();
   const results: Array<{ bookingNumber?: string; customer?: string; supplier?: string; error?: string }> = [];
   for (const booking of candidates) {
-    if (Date.now() - startedAt > TIME_BUDGET_MS) break;
+    if (Date.now() - startedAt > timeBudgetMs) break;
     try {
       // Mark the attempt before dispatching: even if this run leaves the send
       // stuck again, the next run prefers bookings without a recent attempt.
