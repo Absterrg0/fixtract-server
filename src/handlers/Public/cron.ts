@@ -5,6 +5,7 @@ import User from '../../models/user';
 import CronJobLock from '../../models/cronJobLock';
 import { runNotificationReminders } from '../../utils/notifications/runNotificationReminders';
 import { runRenovationIntakeStartSweep } from '../../utils/renovationIntakeStart';
+import { recoverStuckVerifyingSubmissions } from '../../utils/backlink/verifySubmission';
 import { expireStaleCheckoutSessions } from '../../utils/checkoutSession';
 import { releaseOrphanedRedemptionReservations } from '../../utils/pointsReservationSweep';
 import { retryStuckPeppolDispatches, sanitizePeppolRetryResultForResponse } from '../../utils/retryPeppolDispatches';
@@ -414,6 +415,14 @@ export const runNotificationRemindersCron = async (req: Request, res: Response) 
     if (swept.errors.length > 0) console.error('[Cron] Renovation intake sweep errors:', swept.errors);
   } catch (error: unknown) {
     console.error('[Cron] Renovation intake sweep failed:', error);
+  }
+
+  // Backlinks stuck in verification, or verified without their points (backstop
+  // for the server's 10-minute sweep; best effort).
+  try {
+    await recoverStuckVerifyingSubmissions();
+  } catch (error: unknown) {
+    console.error('[Cron] Backlink recovery sweep failed:', error);
   }
 
   // FT2-4B: close unpaid wizard checkouts past their hold (best effort; an
