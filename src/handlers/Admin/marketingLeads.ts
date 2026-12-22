@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import multer from 'multer';
+import { acceptDirectUploads } from '../../utils/directUpload';
 import { fromBuffer as fileTypeFromBuffer } from 'file-type';
 import MarketingLead from '../../models/marketingLead';
 import MarketingLeadImport from '../../models/marketingLeadImport';
@@ -51,8 +52,6 @@ const SORT_FIELDS: Record<string, string> = {
   lastCampaignSentAt: 'lastCampaignSentAt',
 };
 
-const storage = multer.memoryStorage();
-
 function workbookExtension(originalName: string): 'xlsx' | 'xls' | undefined {
   const lower = String(originalName || '').toLowerCase();
   if (lower.endsWith('.xlsx')) return 'xlsx';
@@ -73,8 +72,7 @@ const workbookFileFilter = (
 };
 
 /** Dedicated memory upload. The general 50 MB profile upload is never used. */
-export const marketingLeadUpload = multer({
-  storage,
+export const marketingLeadUpload = acceptDirectUploads({
   fileFilter: workbookFileFilter,
   limits: {
     fileSize: MARKETING_LEAD_MAX_FILE_BYTES,

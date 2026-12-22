@@ -31,7 +31,8 @@ import MarketingCampaign from '../../models/marketingCampaign';
 import { randomUUID } from 'node:crypto';
 import { generateKpiPdf } from '../../utils/kpiReport';
 import { sendKpiReportEmail } from '../../utils/emailService';
-import { uploadBufferToS3 } from '../../utils/s3Upload';
+import { removeAbandonedDirectUploads } from '../../utils/directUpload';
+import { isS3Configured, uploadBufferToS3 } from '../../utils/s3Upload';
 import {
   buildMarketingClaimableSendQuery,
   shouldRunScheduledKpiMonthly,
@@ -514,6 +515,13 @@ export const runNotificationRemindersCron = async (req: Request, res: Response) 
     if (swept.errors.length > 0) console.error('[Cron] Points reservation sweep errors:', swept.errors);
   } catch (error: unknown) {
     console.error('[Cron] Points reservation sweep failed:', error);
+  }
+
+  // Large files uploaded to storage whose form was never sent (best effort).
+  try {
+    if (isS3Configured()) await removeAbandonedDirectUploads();
+  } catch (error: unknown) {
+    console.error('[Cron] Direct upload cleanup failed:', error);
   }
 
   // Stuck Peppol invoice sends (best effort). Last, so a slow provider cannot

@@ -10,7 +10,7 @@ import { validateVAT, updateUserVAT, validateAndPopulateVAT } from "../../handle
 import { uploadIdProof, updateProfessionalProfile, submitForVerification, updatePhone, updateCustomerProfile, updateIdInfo, uploadProfileImage, deleteProfileImage, checkUsernameAvailability, generateUsernameSuggestionsHandler, updateUsername } from "../../handlers/User/profileManagement";
 import { upload, uploadProfileImage as profileImageUpload } from "../../utils/s3Upload";
 import { toHandlerError } from "../../utils/handlerErrors";
-import { getLoyaltyStatus, addSpending, getLeaderboard, getUserPointsBalance, getUserPointsHistory, getProfessionalLevelStatus, boostProfessionalLevel } from "../../handlers/User/loyaltyManagement";
+import { getLoyaltyStatus, getUserPointsBalance, getUserPointsHistory, getProfessionalLevelStatus, boostProfessionalLevel } from "../../handlers/User/loyaltyManagement";
 import { getSavingsSummary } from "../../handlers/User/savingsSummary";
 import { inviteEmployee, getEmployees, updateEmployeeStatus, acceptInvitation, updateEmployeeEmail, removeEmployee } from "../../handlers/User/employeeManagement";
 import { changePassword, resetEmployeePassword } from "../../handlers/User/passwordManagement";
@@ -56,6 +56,8 @@ import {
 } from "../../handlers/User/notificationInbox";
 import { submitBacklink, listBacklinks, getBacklinkStats, getBacklinkById } from "../../handlers/User/backlinkManagement";
 
+import { otpCheckLimiter, otpSendLimiter } from "../../middlewares/authRateLimit";
+
 const userRouter = Router();
 
 const handleProfileImageUpload = (req: Request, res: Response, next: NextFunction) => {
@@ -71,8 +73,8 @@ const handleProfileImageUpload = (req: Request, res: Response, next: NextFunctio
 userRouter.use(protect)
 
 userRouter.route('/me').get(GetCurrentUser)
-userRouter.route("/verify-phone").post(VerifyPhone)
-userRouter.route("/verify-phone-check").post(VerifyPhoneCheck)
+userRouter.route("/verify-phone").post(otpSendLimiter, VerifyPhone)
+userRouter.route("/verify-phone-check").post(otpCheckLimiter, VerifyPhoneCheck)
 userRouter.use("/verify-email", emailVerificationRoutes);
 userRouter.route("/signup-contact").get(getSignupContact).patch(updateSignupContact)
 userRouter.route("/vat/validate").post(validateVAT)
@@ -90,8 +92,6 @@ userRouter.route("/customer-profile").put(updateCustomerProfile)
 userRouter.route("/id-info").put(updateIdInfo)
 userRouter.route("/loyalty/status").get(getLoyaltyStatus)
 userRouter.route("/savings/summary").get(getSavingsSummary)
-userRouter.route("/loyalty/add-spending").post(addSpending)
-userRouter.route("/loyalty/leaderboard").get(getLeaderboard)
 
 // Points Routes
 userRouter.route("/points/balance").get(getUserPointsBalance)
