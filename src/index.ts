@@ -10,7 +10,6 @@ import errorHandler from './handlers/error';
 import { localizeApiResponses } from './i18n/middleware';
 import { signProfileImages } from "./middlewares/signProfileImages";
 import connectDB from './config/db';
-import BacklinkSubmission from './models/backlinkSubmission';
 import { recoverStuckVerifyingSubmissions } from './utils/backlink/verifySubmission';
 import authRouter from './routes/Auth';
 import userRouter from './routes/User';
@@ -129,11 +128,6 @@ const INTAKE_START_SWEEP_MS = 5 * 60 * 1000;
 
 connectDB()
   .then(async () => {
-    try {
-      await BacklinkSubmission.syncIndexes();
-    } catch (error) {
-      console.error('BacklinkSubmission.syncIndexes failed:', error);
-    }
     try {
       await recoverStuckVerifyingSubmissions();
     } catch (error) {
