@@ -940,8 +940,6 @@ UserSchema.index({ role: 1, professionalLevel: 1 });
 UserSchema.index({ role: 1, accountStatus: 1 });
 UserSchema.index({ role: 1, adminTags: 1 });
 UserSchema.index({ 'employee.companyId': 1 });
-// Text indexes for search functionality
-UserSchema.index({ name: 'text', username: 'text', 'businessInfo.companyName': 'text' });
 UserSchema.index({ serviceCategories: 1 });
 UserSchema.index({ 'businessInfo.city': 1, 'businessInfo.country': 1 });
 UserSchema.index({ hourlyRate: 1 });
