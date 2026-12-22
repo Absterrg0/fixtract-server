@@ -9,6 +9,7 @@ import cookieParser from 'cookie-parser';
 import errorHandler from './handlers/error';
 import { localizeApiResponses } from './i18n/middleware';
 import { signProfileImages } from "./middlewares/signProfileImages";
+import { isTrustedOrigin, rejectUntrustedCookieWrites } from './middlewares/trustedOrigins';
 import connectDB from './config/db';
 import { recoverStuckVerifyingSubmissions } from './utils/backlink/verifySubmission';
 import authRouter from './routes/Auth';
@@ -29,6 +30,7 @@ import warrantyClaimRouter from './routes/WarrantyClaim';
 import favoritesRouter from './routes/Favorites';
 import supportRouter from './routes/Support';
 import tutorialVideosRouter from './routes/TutorialVideos';
+import uploadsRouter from './routes/Uploads';
 import { waitUntil } from '@vercel/functions';
 import { runRenovationIntakeStartSweep, sweepIntakeStartsOnRequest } from './utils/renovationIntakeStart';
 
@@ -39,9 +41,14 @@ const app: Express = express();
 // the client, not the edge. Use `1` (not `true`) to avoid permissive trust.
 app.set('trust proxy', 1);
 
-// 🚨 Allow ALL origins but still allow credentials (cookies)
+// Cached responses must differ per website, also when no CORS headers are sent.
+app.use((_req: Request, res: Response, next) => {
+  res.vary('Origin');
+  next();
+});
+// Browsers may read responses only on our own website (FRONTEND_URL + ALLOWED_ORIGINS).
 app.use(cors({
-  origin: true, // Reflects the request's Origin header
+  origin: (origin, callback) => callback(null, Boolean(origin && isTrustedOrigin(origin))),
   credentials: true, // Allow cookies
 }));
 
@@ -62,6 +69,7 @@ const BODY_LIMIT = process.env.REQUEST_BODY_LIMIT || '50mb';
 app.use(express.json({ limit: BODY_LIMIT }));
 app.use(express.urlencoded({ limit: BODY_LIMIT, extended: true }));
 app.use(cookieParser());
+app.use('/api', rejectUntrustedCookieWrites);
 
 // Health check and root routes
 app.get('/', (req: Request, res: Response) => {
@@ -107,6 +115,7 @@ app.use('/api/warranty-claims', warrantyClaimRouter);
 app.use('/api/favorites', favoritesRouter);
 app.use('/api/support', supportRouter);
 app.use('/api/tutorial-videos', tutorialVideosRouter);
+app.use('/api/uploads', uploadsRouter);
 
 // Unknown API routes must return JSON, not Express' HTML 404 page.
 app.use('/api', (_req: Request, res: Response) => {

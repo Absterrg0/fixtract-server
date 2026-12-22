@@ -6,6 +6,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { fromBuffer as fileTypeFromBuffer } from 'file-type';
 import { UserFacingError } from './appErrors';
+import { acceptDirectUploads } from './directUpload';
 
 // Initialize S3 client
 const s3Client = new S3Client({
@@ -19,9 +20,6 @@ const s3Client = new S3Client({
 const BUCKET_NAME = process.env.S3_BUCKET_NAME || 'fixera-uploads';
 
 const ALLOWED_IMAGE_MIMES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
-
-// Configure multer for memory storage
-const storage = multer.memoryStorage();
 
 // File filter for ID proofs (images and PDFs only)
 const fileFilter = (req: Request, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
@@ -41,8 +39,7 @@ const fileFilter = (req: Request, file: Express.Multer.File, cb: multer.FileFilt
 };
 
 // Multer configuration
-export const upload = multer({
-  storage,
+export const upload = acceptDirectUploads({
   fileFilter,
   limits: {
     fileSize: 50 * 1024 * 1024, // 50MB limit (for videos)
@@ -76,16 +73,14 @@ const rfqFileFilter = (req: Request, file: Express.Multer.File, cb: multer.FileF
   }
 };
 
-export const rfqUpload = multer({
-  storage,
+export const rfqUpload = acceptDirectUploads({
   fileFilter: rfqFileFilter,
   limits: {
     fileSize: 10 * 1024 * 1024,
   },
 });
 
-export const uploadReviewImages = multer({
-  storage,
+export const uploadReviewImages = acceptDirectUploads({
   fileFilter: reviewImageFilter,
   limits: {
     fileSize: 5 * 1024 * 1024,
@@ -100,8 +95,7 @@ const profileImageFilter = (req: Request, file: Express.Multer.File, cb: multer.
   }
 };
 
-export const uploadProfileImage = multer({
-  storage,
+export const uploadProfileImage = acceptDirectUploads({
   fileFilter: profileImageFilter,
   limits: {
     fileSize: 5 * 1024 * 1024,
