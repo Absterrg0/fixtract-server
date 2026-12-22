@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { waitUntil } from '@vercel/functions';
 
 const LOG_PREFIX = '[backlink]';
 
@@ -20,7 +21,7 @@ function fireAndForget(
   payload: PushPayload,
 ): void {
   const fcmModulePath = '../fcmService';
-  void (async () => {
+  waitUntil((async () => {
     try {
       // Variable path keeps this module independent of the FCM feature branch at compile time.
       // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -32,7 +33,7 @@ function fireAndForget(
     } catch (err: unknown) {
       console.warn(`${LOG_PREFIX} FCM notify skipped (non-critical):`, err);
     }
-  })();
+  })());
 }
 
 export function notifyVerificationRejected(

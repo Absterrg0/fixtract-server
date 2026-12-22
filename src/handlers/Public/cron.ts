@@ -311,10 +311,7 @@ async function maybeRunKpiMonthly(opts?: { force?: boolean }): Promise<
 }
 
 /**
- * Vercel Cron entrypoint (Hobby allows only one cron).
- * Runs daily notification reminders, then marketing campaigns;
- * on the 1st UTC also sends the monthly KPI report.
- * KPI + marketing are attempted even if reminders fail so they are not blocked.
+ * Manual entrypoint for the Peppol retry. The daily cron already runs it.
  * Secured via Authorization: Bearer ${CRON_SECRET}.
  */
 export const runPeppolRetryCron = async (req: Request, res: Response) => {
@@ -367,6 +364,17 @@ export const runSupportCalendarRetryCron = async (req: Request, res: Response) =
   }
 };
 
+// No new Peppol send starts after this point of the daily cron: one can take a
+// minute, and the function is stopped at 300 seconds.
+const PEPPOL_START_DEADLINE_MS = 220 * 1000;
+
+/**
+ * The only Vercel cron: this project stays on the free tier, so every daily job
+ * runs from here instead of getting its own entry in vercel.json.
+ * Runs notification reminders, the monthly KPI report (on the 1st UTC),
+ * marketing campaigns, then the recovery sweeps. One failing job does not stop
+ * the others. Secured via Authorization: Bearer ${CRON_SECRET}.
+ */
 export const runNotificationRemindersCron = async (req: Request, res: Response) => {
   if (!isAuthorizedCron(req)) {
     return res.status(401).json({ success: false, msg: 'Unauthorized' });
@@ -447,6 +455,17 @@ export const runNotificationRemindersCron = async (req: Request, res: Response) 
     console.error('[Cron] Points reservation sweep failed:', error);
   }
 
+  // Stuck Peppol invoice sends (best effort). Last, so a slow provider cannot
+  // use up the function's time before the other jobs have run.
+  let peppolRetry: ReturnType<typeof sanitizePeppolRetryResultForResponse> | undefined;
+  try {
+    peppolRetry = sanitizePeppolRetryResultForResponse(
+      await retryStuckPeppolDispatches({ timeBudgetMs: PEPPOL_START_DEADLINE_MS - (Date.now() - startedAt) }),
+    );
+  } catch (error: unknown) {
+    console.error('[Cron] Peppol retry failed:', error);
+  }
+
   const durationMs = Date.now() - startedAt;
 
   const kpiError =
@@ -483,6 +502,7 @@ export const runNotificationRemindersCron = async (req: Request, res: Response) 
       ...(checkoutSessions ? { checkoutSessions } : {}),
       ...(renovationIntakes ? { renovationIntakes } : {}),
       ...(pointsReservations ? { pointsReservations } : {}),
+      ...(peppolRetry ? { peppolRetry } : {}),
       ...(kpiMonthly ? { kpiMonthly: sanitizeKpiErrors(kpiMonthly) } : {}),
       ...(marketing ? { marketing: sanitizeMarketingResult(marketing) } : {}),
     },
