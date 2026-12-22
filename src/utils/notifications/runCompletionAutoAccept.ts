@@ -15,6 +15,7 @@ import { getTransferStatus } from '../../utils/paymentSafety';
 import { stripe } from '../../services/stripe';
 import { processReferralCompletion } from '../referralSystem';
 import { updateProfessionalLevel } from '../professionalLevelSystem';
+import { reconcileMilestonePayments } from '../milestonePaymentReconcile';
 import { updateUserLoyalty } from '../loyaltySystem';
 import PlatformSettings from '../../models/platformSettings';
 import {
@@ -647,6 +648,17 @@ export async function runCompletionAutoAccept(options: {
       if (!eligibility.eligible) {
         result.skipped++;
         continue;
+      }
+
+      // As when the customer confirms: a paid milestone without a recorded
+      // charge is left out of the payout, so record it from Stripe first and
+      // leave the booking open when that is not possible.
+      if (booking.milestonePayments?.length) {
+        const reconciled = await reconcileMilestonePayments(String(booking._id));
+        if (reconciled.unresolved.length > 0) {
+          result.errors.push(`${booking._id}: milestone_payment_unrecorded (${reconciled.unresolved.join(', ')})`);
+          continue;
+        }
       }
 
       const finalize = await finalizeBookingCompletion({

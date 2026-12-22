@@ -79,6 +79,7 @@ import { captureAndTransferPayment, confirmPayment, createPaymentIntent } from '
 import { payOutPartialRefundRemainder } from '../../utils/refundFinalization';
 import { reconcileMilestonePayments, unrecordedPaidMilestones } from '../../utils/milestonePaymentReconcile';
 import { settleSucceededPaymentIntent } from '../../handlers/Stripe/webhooks';
+import { runCompletionAutoAccept } from '../../utils/notifications/runCompletionAutoAccept';
 import {
   customerRespondToCounterOffer,
   maxRefundOffer,
@@ -339,6 +340,40 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     expect(rows.map((row) => [row.milestoneIndex, row.transferStatus, row.transferAmount])).toEqual([
       [0, 'succeeded', 60500], [1, 'succeeded', 60500], [2, 'succeeded', 60500],
     ]);
+  });
+
+  // ── Automatic completion ───────────────────────────────────────────────────
+  // BK-2026-000152: three paid milestones, only the first one recorded.
+  const seedUnrecordedMilestones = async () => {
+    const id = await seedMilestoneBooking(
+      [0, 1, 2].map((index) => ({ status: 'paid', workStatus: 'completed', paidStripePaymentIntentId: `pi_a${index}`, stripePaymentIntentId: `pi_a${index}` })),
+      { status: 'authorized', milestoneIndex: 2, stripePaymentIntentId: 'pi_a2', stripeChargeId: 'ch_a2' },
+      { status: 'professional_completed', professionalCompletedAt: new Date(Date.now() - 11 * 24 * 60 * 60 * 1000) },
+    );
+    await milestoneRow(id, 0, { status: 'authorized', stripePaymentIntentId: 'pi_a0' });
+    stripeMocks.chargeRetrieve.mockImplementation(async (chargeId: string) => charge(chargeId, 66550));
+    stripeMocks.intentRetrieve.mockImplementation(async (intentId: string) => ({
+      id: intentId, status: 'succeeded', amount: 66550, amount_received: 66550, currency: 'eur',
+      latest_charge: intentId.replace('pi_', 'ch_'), metadata: { bookingId: String(id), milestoneIndex: intentId.slice(-1) },
+    }));
+    return id;
+  };
+
+  it('automatic completion records a missed milestone charge and pays out every milestone', async () => {
+    const id = await seedUnrecordedMilestones();
+    await milestoneRow(id, 1, { status: 'pending', stripePaymentIntentId: 'pi_a1', discount: { originalAmount: 550, totalDiscount: 0 } });
+    expect(await runCompletionAutoAccept()).toMatchObject({ autoAccepted: 1, errors: [] });
+    expect(stripeMocks.transferCreate.mock.calls.map(([params]) => params.source_transaction).sort()).toEqual(['ch_a0', 'ch_a1', 'ch_a2']);
+    expect((await Booking.findById(id).lean())?.status).toBe('completed');
+  });
+
+  it('automatic completion never leaves a paid milestone out of the payout: without its amounts, the booking stays open', async () => {
+    const id = await seedUnrecordedMilestones();
+    const result = await runCompletionAutoAccept();
+    expect(result.autoAccepted).toBe(0);
+    expect(result.errors).toHaveLength(1);
+    expect(stripeMocks.transferCreate).not.toHaveBeenCalled();
+    expect((await Booking.findById(id).lean())?.status).toBe('professional_completed');
   });
 
   // ── 19E ────────────────────────────────────────────────────────────────────
