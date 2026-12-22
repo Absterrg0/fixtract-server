@@ -510,7 +510,7 @@ adminRouter.route('/conversations/:id/participant').get(adminGetConversationPart
 adminRouter.route('/bookings/:bookingId/conversation').get(adminGetBookingConversation);
 adminRouter.route('/chat/start-support').post(adminStartSupportChat);
 
-// Manual maintenance check triggers (no background scheduler; call these on demand or via cron)
+// Manual maintenance check triggers (these also run from the daily cron)
 adminRouter.route('/run-warranty-checks').post(async (_req, res) => {
   try {
     const result = await runWarrantyClaimChecks();

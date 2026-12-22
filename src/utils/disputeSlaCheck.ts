@@ -9,7 +9,7 @@ export interface DisputeSlaCheckResult {
 
 /**
  * Scans for disputes that have breached the SLA and notifies admin once per dispute.
- * Invoked on demand via the admin endpoint (no background scheduler).
+ * Runs from the daily cron, and on demand via the admin endpoint.
  */
 export const runDisputeSlaCheck = async (): Promise<DisputeSlaCheckResult> => {
   const now = new Date();

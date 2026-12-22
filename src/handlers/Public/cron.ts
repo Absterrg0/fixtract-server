@@ -8,6 +8,12 @@ import { runRenovationIntakeStartSweep } from '../../utils/renovationIntakeStart
 import { recoverStuckVerifyingSubmissions } from '../../utils/backlink/verifySubmission';
 import { expireStaleCheckoutSessions } from '../../utils/checkoutSession';
 import { releaseOrphanedRedemptionReservations } from '../../utils/pointsReservationSweep';
+import { runWarrantyClaimChecks } from '../../utils/warrantyClaimChecks';
+import { runRfqDeadlineCheck } from '../../utils/rfqDeadlineCheck';
+import { runDisputeSlaCheck } from '../../utils/disputeSlaCheck';
+import { runRefundNegotiationSlaCheck } from '../../utils/refundNegotiationSlaCheck';
+import { runCompletionAutoAccept } from '../../utils/notifications/runCompletionAutoAccept';
+import { expirePendingReferrals } from '../../utils/referralSystem';
 import { retryStuckPeppolDispatches, sanitizePeppolRetryResultForResponse } from '../../utils/retryPeppolDispatches';
 import { hasPermission, resolveAdminRole } from '../../utils/adminRbac/rolePermissions';
 import {
@@ -364,6 +370,59 @@ export const runSupportCalendarRetryCron = async (req: Request, res: Response) =
   }
 };
 
+// No new completion (Stripe capture, payout, refund) starts after this point, so
+// the function's 300-second stop cannot interrupt one, nor the later jobs.
+const AUTO_ACCEPT_START_DEADLINE_MS = 120 * 1000;
+
+/**
+ * Applies the deadlines customers and professionals were given. Before this ran
+ * daily, they only took effect when an admin pressed a button. Completions come
+ * last: they are the slowest and move money.
+ */
+const runDeadlineJobs = async (startedAt: number) => {
+  const failed: string[] = [];
+  const attempt = async <T>(name: string, job: () => Promise<T>): Promise<T | undefined> => {
+    try {
+      const result = await job();
+      const errors = (result as { errors?: number | string[] } | undefined)?.errors;
+      if (Array.isArray(errors) ? errors.length > 0 : Boolean(errors)) {
+        failed.push(name);
+        console.error(`[Cron] ${name} reported errors:`, errors);
+      }
+      return result;
+    } catch (error: unknown) {
+      failed.push(name);
+      console.error(`[Cron] ${name} failed:`, error);
+      return undefined;
+    }
+  };
+
+  const rfq = await attempt('RFQ deadlines', runRfqDeadlineCheck);
+  const refunds = await attempt('Refund deadlines', runRefundNegotiationSlaCheck);
+  const warranty = await attempt('Warranty deadlines', runWarrantyClaimChecks);
+  const disputes = await attempt('Dispute deadlines', runDisputeSlaCheck);
+  const referralsExpired = await attempt('Referral expiry', expirePendingReferrals);
+  const completions = await attempt('Completion auto-accept', () =>
+    runCompletionAutoAccept({ timeBudgetMs: AUTO_ACCEPT_START_DEADLINE_MS - (Date.now() - startedAt) }),
+  );
+
+  // Counts only: error details can name bookings and stay in the server log.
+  return {
+    failed,
+    summary: {
+      rfqCancelled: rfq?.cancelled,
+      rfqReminders: rfq?.remindersSent,
+      refundsEscalated: refunds?.escalated,
+      warrantyEscalated: warranty?.escalated,
+      warrantyClosed: warranty?.closed,
+      disputesNotified: disputes?.notified,
+      referralsExpired,
+      completionsAccepted: completions?.autoAccepted,
+      completionsRecovered: completions?.recovered,
+    },
+  };
+};
+
 // No new Peppol send starts after this point of the daily cron: one can take a
 // minute, and the function is stopped at 300 seconds.
 const PEPPOL_START_DEADLINE_MS = 220 * 1000;
@@ -371,8 +430,8 @@ const PEPPOL_START_DEADLINE_MS = 220 * 1000;
 /**
  * The only Vercel cron: this project stays on the free tier, so every daily job
  * runs from here instead of getting its own entry in vercel.json.
- * Runs notification reminders, the monthly KPI report (on the 1st UTC),
- * marketing campaigns, then the recovery sweeps. One failing job does not stop
+ * Runs notification reminders, the booking and claim deadlines, the monthly KPI
+ * report (on the 1st UTC), marketing campaigns, then the recovery sweeps. One failing job does not stop
  * the others. Secured via Authorization: Bearer ${CRON_SECRET}.
  */
 export const runNotificationRemindersCron = async (req: Request, res: Response) => {
@@ -397,6 +456,8 @@ export const runNotificationRemindersCron = async (req: Request, res: Response) 
     remindersError = error instanceof Error ? error.message : 'Notification reminders failed';
     console.error('[Cron] Notification reminders failed:', error);
   }
+
+  const deadlines = await runDeadlineJobs(startedAt);
 
   // The completed lock makes retries safe on the scheduled first UTC day.
   const kpiMonthly = await maybeRunKpiMonthly();
@@ -481,13 +542,14 @@ export const runNotificationRemindersCron = async (req: Request, res: Response) 
       marketing.scheduledResults.some((result) => !result.ok) ||
       Boolean(marketing.reengagement.error));
 
-  if (remindersError || reminderJobError || kpiError || marketingError) {
+  if (remindersError || reminderJobError || deadlines.failed.length > 0 || kpiError || marketingError) {
     return res.status(500).json({
       success: false,
       msg: 'One or more scheduled jobs failed',
       data: {
         durationMs,
         error: remindersError || reminderJobError ? OPERATIONAL_ERROR : undefined,
+        deadlines,
         ...(kpiMonthly ? { kpiMonthly: sanitizeKpiErrors(kpiMonthly) } : {}),
         ...(marketing ? { marketing: sanitizeMarketingResult(marketing) } : {}),
       },
@@ -499,6 +561,7 @@ export const runNotificationRemindersCron = async (req: Request, res: Response) 
     data: {
       ...sanitizeReminderErrors(reminders),
       durationMs,
+      deadlines: deadlines.summary,
       ...(checkoutSessions ? { checkoutSessions } : {}),
       ...(renovationIntakes ? { renovationIntakes } : {}),
       ...(pointsReservations ? { pointsReservations } : {}),

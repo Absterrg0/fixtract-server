@@ -553,12 +553,16 @@ async function recoverPendingCompletionRefund(
   });
 }
 
-export async function runCompletionAutoAccept(): Promise<{
+export async function runCompletionAutoAccept(options: {
+  /** No new booking starts after this many ms; the rest wait for the next run. */
+  timeBudgetMs?: number;
+} = {}): Promise<{
   autoAccepted: number;
   recovered: number;
   skipped: number;
   errors: string[];
 }> {
+  const startedAt = Date.now();
   const DAY_MS = 24 * 60 * 60 * 1000;
   const cutoff = new Date(Date.now() - 10 * DAY_MS);
   const result = { autoAccepted: 0, recovered: 0, skipped: 0, errors: [] as string[] };
@@ -582,6 +586,10 @@ export async function runCompletionAutoAccept(): Promise<{
   console.log(`[Completion Auto-Accept] Found ${candidates.length} candidate(s)`);
 
   for (const booking of candidates) {
+    if (options.timeBudgetMs !== undefined && Date.now() - startedAt >= options.timeBudgetMs) {
+      console.warn('[Completion Auto-Accept] Out of time; the remaining bookings wait for the next run');
+      break;
+    }
     try {
       if (booking.status === COMPLETED_BOOKING_STATUS) {
         const pendingRefund = getPendingExtraCostRefund(booking);
