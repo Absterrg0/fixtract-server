@@ -1,10 +1,19 @@
 // src/config/db.ts
 import mongoose from 'mongoose';
 import dotenv from 'dotenv';
+import { attachDatabasePool } from '@vercel/functions';
 import { ensureNonUniquePhoneIndex } from '../utils/ensureNonUniquePhoneIndex';
 import { ensurePointTransactionIndexes } from '../utils/ensurePointTransactionIndexes';
 
 dotenv.config();
+
+// Every Vercel instance opens its own pool, and the driver default of 100 lets a
+// handful of instances exhaust the cluster's connection limit.
+const CONNECT_OPTIONS: mongoose.ConnectOptions = {
+  maxPoolSize: 5,
+  minPoolSize: 0,
+  maxIdleTimeMS: 10_000,
+};
 
 async function dropLegacyUniquePhoneIndex() {
   try {
@@ -35,7 +44,9 @@ const connectDB = async () => {
   }
   try {
     console.log('🟡 Connecting to MongoDB...');
-    await mongoose.connect(mongoUri);
+    await mongoose.connect(mongoUri, CONNECT_OPTIONS);
+    // Lets idle connections close before Vercel suspends the instance.
+    if (process.env.VERCEL) attachDatabasePool(mongoose.connection.getClient());
     console.log('✅ MongoDB connected successfully!');
     await dropLegacyUniquePhoneIndex();
   } catch (error) {
