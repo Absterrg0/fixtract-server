@@ -6,7 +6,7 @@ dotenv.config();
 
 /**
  * FT3 #12 round 3b: drop the legacy unique point-transaction index and build
- * the current ones. The app also does this on connect; this script runs it
+ * the current ones. Deploys also do this (ensureIndexes.ts); this script runs it
  * explicitly. Usage: npx tsx src/scripts/migrate/fixPointTransactionIndexes.ts
  */
 const main = async () => {

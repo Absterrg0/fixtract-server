@@ -124,7 +124,6 @@ const loyaltyConfigSchema = new Schema<ILoyaltyConfig>({
 });
 
 loyaltyConfigSchema.index({ 'tiers.minSpendingAmount': 1 });
-loyaltyConfigSchema.index({}, { unique: true });
 
 // Pre-save middleware to validate tier structure
 loyaltyConfigSchema.pre('save', function(next) {
