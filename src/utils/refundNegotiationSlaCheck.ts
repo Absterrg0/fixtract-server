@@ -11,7 +11,8 @@ export interface RefundSlaCheckResult {
 
 /**
  * Escalates customer refund requests the professional did not respond to within
- * the response deadline (5 business days). Invoked on demand via the admin endpoint.
+ * the response deadline (5 business days). Runs from the daily cron, and on
+ * demand via the admin endpoint.
  */
 export const runRefundNegotiationSlaCheck = async (): Promise<RefundSlaCheckResult> => {
   const now = new Date();
