@@ -37,7 +37,7 @@ const RECEIVED_STATUSES = ['authorized', 'completed', 'partially_refunded', 'ref
 const PAYMENT_FIELDS = [
   'booking', 'milestoneIndex', 'status', 'currency', 'amount', 'netAmount', 'vatAmount', 'platformCommission',
   'professionalPayout', 'professionalPayoutAfterRefund', 'refunds', 'refundedAt', 'totalWithVat',
-  'transferStatus', 'stripeTransferId', 'stripePaymentIntentId', 'metadata',
+  'transferStatus', 'transferredAt', 'stripeTransferId', 'stripePaymentIntentId', 'metadata',
   'capturedAt', 'authorizedAt', 'createdAt',
   'extraCostAmount', 'extraCostCustomerNetAmount', 'extraCostVatAmount', 'extraCostPlatformCommission',
   'extraCostStatus', 'extraCostPaymentSucceeded', 'extraCostPaidAt', 'extraCostTransferStatus',
@@ -47,6 +47,7 @@ const PAYMENT_FIELDS = [
 const BOOKING_FIELDS = [
   'location.country',
   'milestonePayments.payoutTransferId', 'milestonePayments.payoutReversedAt', 'milestonePayments.payoutVat',
+  'milestonePayments.payoutGross', 'milestonePayments.payoutReversalFailures',
   'payment.milestoneIndex', 'payment.stripePaymentIntentId', 'payment.transferStatus',
   'payment.professionalPayoutVat', 'payment.extraCostProfessionalPayoutVat',
 ].join(' ');
@@ -74,15 +75,26 @@ const payoutLeft = (row: any): number => {
     const refunds = cashRefunds(row).filter((refund) => refund.kind !== 'extra_cost');
     return Math.max(0, num(row.professionalPayout) - netOfRefunds(row, refunds));
   }
-  const included = cashRefunds(row)
+  const lastPlatformRefund = Math.max(...cashRefunds(row)
     .filter((refund) => refund.source !== 'professional' && refund.refundedAt)
-    .map((refund) => new Date(refund.refundedAt).getTime());
-  return num(row.professionalPayoutAfterRefund)
-    * payoutShareLeft(row, included.length > 0 ? new Date(Math.max(...included)) : null);
+    .map((refund) => new Date(refund.refundedAt).getTime()));
+  const writtenAt = typeof row.milestoneIndex !== 'number' && row.transferredAt
+    ? new Date(row.transferredAt)
+    : Number.isFinite(lastPlatformRefund) ? new Date(lastPlatformRefund) : null;
+  return num(row.professionalPayoutAfterRefund) * payoutShareLeft(row, writtenAt) + num(row.payoutNotTakenBack);
+};
+
+/** Payout, excluding VAT, that Stripe refused to take back for an earlier milestone's refund. */
+const payoutNotTakenBack = (row: any, booking: any): number => {
+  const milestone = typeof row.milestoneIndex === 'number' ? booking?.milestonePayments?.[row.milestoneIndex] : null;
+  const failed = sum(milestone?.payoutReversalFailures ?? [], (failure: any) => num(failure.amount)) / 100;
+  const gross = num(milestone?.payoutGross);
+  return gross > 0 ? failed * (1 - num(milestone.payoutVat) / gross) : failed;
 };
 
 /** The booking charge and, when the customer paid one, the extra-cost charge of a Payment row. */
-export const revenueParts = (row: any, booking: any): RevenuePart[] => {
+export const revenueParts = (payment: any, booking: any): RevenuePart[] => {
+  const row = { ...payment, payoutNotTakenBack: payoutNotTakenBack(payment, booking) };
   const refunds = cashRefunds(row);
   const baseRefunds = refunds.filter((refund) => refund.kind !== 'extra_cost');
   const extraRefunds = refunds.filter((refund) => refund.kind === 'extra_cost');
@@ -257,6 +269,13 @@ export const professionalEarnings = (row: any): { receivedAt: Date | null; gross
   };
 };
 
-/** Received payments of one professional. */
-export const loadProfessionalPayments = (professional: Types.ObjectId): Promise<any[]> =>
-  Payment.find({ professional, status: { $in: RECEIVED_STATUSES }, canceledAt: null }).select(PAYMENT_FIELDS).lean().exec();
+/** Received payments of one professional, for `professionalEarnings`. */
+export const loadProfessionalPayments = async (professional: Types.ObjectId): Promise<any[]> => {
+  const rows: any[] = await Payment.find({ professional, status: { $in: RECEIVED_STATUSES }, canceledAt: null })
+    .select(PAYMENT_FIELDS)
+    .lean();
+  const refundedMilestones = rows.filter((row) => row.status === 'partially_refunded' && typeof row.milestoneIndex === 'number');
+  if (refundedMilestones.length === 0) return rows;
+  const bookings = await loadBookings(refundedMilestones.map((row) => row.booking));
+  return rows.map((row) => ({ ...row, payoutNotTakenBack: payoutNotTakenBack(row, bookings.get(String(row.booking))) }));
+};

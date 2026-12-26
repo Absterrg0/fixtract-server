@@ -171,15 +171,36 @@ describeDb('KPI accuracy', () => {
     const table = await call(getProfessionalDashboardBookings, asPro);
     expect(JSON.stringify(table.body)).toContain('"gross":1000,"net":450');
 
-    // A payout made after a first refund already leaves that refund out.
+    // A payout made after a first refund already leaves that refund out. The
+    // last refund was not taken back, so it does not lower the payout.
     await Payment.collection.updateOne({ booking: done._id }, { $set: {
-      professionalPayoutAfterRefund: 400,
+      professionalPayoutAfterRefund: 400, transferredAt: new Date(ago(2).getTime() + 1000),
       refunds: [
         { amount: 605, netAmount: 500, vatAmount: 105, source: 'platform', kind: 'booking', refundedAt: ago(2) },
         { amount: 121, netAmount: 100, vatAmount: 21, source: 'professional', kind: 'booking', refundedAt: ago(1) },
+        { amount: 12.1, netAmount: 10, vatAmount: 2.1, source: 'platform', kind: 'booking', refundedAt: new Date(NOW - 1000) },
       ],
     } });
     expect((await call(getProfessionalDashboardStats, asPro)).body.data.kpis.revenueNet).toBe(360);
+  });
+
+  it('counts what Stripe refused to take back for an earlier milestone', async () => {
+    const work = booking({
+      milestonePayments: [{
+        payoutTransferId: 'tr_1', payoutGross: 121, payoutVat: 21,
+        payoutReversalFailures: [{ operationKey: 'r1', amount: 6050, currency: 'EUR', failedAt: ago(1) }],
+      }, {}],
+      payment: { milestoneIndex: 1 },
+    });
+    await Booking.collection.insertOne(work as any);
+    await Payment.collection.insertOne(payment(work, {
+      milestoneIndex: 0, status: 'partially_refunded', transferStatus: 'succeeded', professionalPayoutAfterRefund: 50, refundedAt: ago(1),
+      refunds: [{ amount: 60.5, netAmount: 50, vatAmount: 10.5, source: 'platform', kind: 'booking', refundedAt: ago(1) }],
+    }) as any);
+    // The professional still has the 100, so the platform paid the 50 itself.
+    expect(await summary()).toMatchObject({ grossRevenue: 110, platformRevenue: 0, vatPaidOut: 21 });
+    const stats = (await call(getProfessionalDashboardStats, { user: { _id: pro }, query: { range: 'all' } })).body.data;
+    expect(stats.kpis.revenueNet).toBe(100);
   });
 
   it('keeps the commission when a part is refunded before the payout', async () => {
