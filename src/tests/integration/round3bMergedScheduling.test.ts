@@ -118,7 +118,7 @@ describeDb('round 3b #22c: the stored execution end is the last execution day', 
     await CalendarReservation.createIndexes();
     await mongoose.connection.createCollection('counters');
   });
-  afterAll(async () => { await mongoose.connection.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
+  afterAll(async () => { await mongoose.connection.db!.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
 
   it('booking creation: execution ends on the last planned day (11 Nov), the buffer after it', async () => {
     const res = response();
@@ -259,7 +259,7 @@ describeDb('round 3b #22b x #23c: hour-mode reschedule re-plans in Brussels time
     await mongoose.connection.createCollection('counters');
     await reserveBookingCalendar((await Booking.findById(bookingId)) as any);
   });
-  afterAll(async () => { await mongoose.connection.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
+  afterAll(async () => { await mongoose.connection.db!.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
 
   it('a reschedule to 12:00 on 26 Oct stores 11:00Z, shows 12:00 in Brussels and re-picks free attendees', async () => {
     const requested = response();
