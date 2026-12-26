@@ -51,7 +51,7 @@ describe('accentInsensitiveRegex', () => {
   it.each([
     ['Şahin', 'Sahin'], ['Doğan', 'dogan'], ['Wiśniewski', 'wisniewski'], ['Kovačić', 'kovacic'], ['Dvořák', 'DVORAK'], ['Ștefan', 'stefan'],
     ['İbrahim', 'ibrahim'], ['Łukasz', 'lukasz'], ['Sørensen', 'sorensen'], ['Yılmaz', 'yilmaz'], ['Nguyễn', 'nguyen'], ["D’Haene", "d'haene"],
-    ['gros œuvre', 'gros oeuvre'], ['Straße', 'strasse'], ['Æbelø', 'aebelo'], ['Þór', 'thor'], ['Goethe', 'goethe'],
+    ['gros œuvre', 'gros oeuvre'], ['Straße', 'strasse'], ['Æbelø', 'aebelo'], ['Ǽsir', 'aesir'], ['Þór', 'thor'], ['Goethe', 'goethe'],
   ])('finds "%s" typed as stored, without accents and in capitals', (name, typed) => {
     for (const query of [name, typed, name.toUpperCase(), name.toLowerCase()]) {
       expect([query, accentInsensitiveRegex(query).test(name)]).toEqual([query, true]);
@@ -61,6 +61,10 @@ describe('accentInsensitiveRegex', () => {
 
   it('stays within the pattern limit of the database', () => {
     expect(Buffer.byteLength(accentInsensitiveRegex('a'.repeat(150)).source)).toBeLessThan(32_000);
+    expect(accentInsensitiveRegex('STRASSE').test('STRAẞE')).toBe(true);
+    for (const query of ['œ'.repeat(75), 'œ'.repeat(150), 'ae'.repeat(75)]) {
+      expect(Buffer.byteLength(accentInsensitiveRegex(query).source)).toBeLessThan(32_000);
+    }
     expect(accentInsensitiveRegex('a(b'.repeat(400)).test('A(B'.repeat(400))).toBe(true);
   });
 
@@ -96,6 +100,7 @@ describe('addressInPlace', () => {
   it('keeps Belgian postcodes to Belgium', () => {
     expect(addressInPlace('Limburg')('Straat 1, 3511 Utrecht', 'NL')).toBe(false);
     expect(addressInPlace('Arlon, Luxembourg')('Grand-Rue 1, 6700 Arlon', 'BE')).toBe(true);
+    expect(addressInPlace('Luxembourg, Luxembourg')('Rue de Luxembourg 1, 1000 Bruxelles', 'BE')).toBe(false);
     expect(addressInPlace('Aarlen, Luxemburg')('Grand-Rue 1, 6700 Arlon', 'BE')).toBe(true);
     expect(addressInPlace('Limburg, Nederland')('Markt 1, 3500 Hasselt', 'BE')).toBe(false);
     expect(addressInPlace(' , ')('9000 Gent', 'BE')).toBe(false);

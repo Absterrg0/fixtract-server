@@ -31,7 +31,6 @@ export const plain = (value: string): string =>
 const UNDIVIDED: Record<string, string> = {
   '’': "'", '‘': "'", ł: 'l', ø: 'o', đ: 'd', ı: 'i', ð: 'd', œ: 'oe', æ: 'ae', ß: 'ss', þ: 'th',
 };
-const JOINED = Object.entries(UNDIVIDED).filter(([, letters]) => letters.length === 2);
 
 /** Every way to write a letter: "s" also as "ş", "š" and "ś". Covers all Latin letters of Europe, Turkish and Vietnamese. */
 const ACCENTS: Record<string, string> = (() => {
@@ -40,8 +39,11 @@ const ACCENTS: Record<string, string> = (() => {
     for (let code = from; code <= to; code += 1) {
       const letter = String.fromCharCode(code);
       const base = plain(letter);
-      // The searches ignore case; only "İ" has no lower case of one character.
-      if (/^[a-z]$/.test(base) && (letter === letter.toLowerCase() || letter === 'İ')) ways[base] = (ways[base] ?? base) + letter;
+      // The searches ignore case; but not for these two capitals.
+      if (letter !== letter.toLowerCase() && !'İẞ'.includes(letter)) continue;
+      if (/^[a-z]$/.test(base)) ways[base] = (ways[base] ?? base) + letter;
+      // One letter for two: "œ" for "oe".
+      else if (/^[a-z]{2}$/.test(base)) ways[base] = (ways[base] ?? '') + letter;
     }
   }
   return ways;
@@ -51,16 +53,16 @@ const ACCENTS: Record<string, string> = (() => {
 const MAX_ACCENT_LENGTH = 150;
 
 const accentPattern = (text: string): string => {
-  if (text.trim().length > MAX_ACCENT_LENGTH) return escapeRegExp(text.trim());
+  const typed = plain(text.trim());
+  if (typed.length > MAX_ACCENT_LENGTH) return escapeRegExp(text.trim());
   const ways = (letter: string) => {
     if (letter === ' ') return '[-\\s]+';
     return ACCENTS[letter] ? `[${ACCENTS[letter]}][\u0300-\u036f]*` : escapeRegExp(letter);
   };
   // "oeuvre" also finds "œuvre", and "strasse" finds "Straße".
-  return plain(text.trim()).replace(/[-\s]+/g, ' ').split(/(oe|ae|ss|th)/).map((part) => {
-    const joined = JOINED.find(([, letters]) => letters === part)?.[0];
+  return typed.replace(/[-\s]+/g, ' ').split(/(oe|ae|ss|th)/).map((part) => {
     const apart = Array.from(part, ways).join('');
-    return joined ? `(?:${apart}|${joined})` : apart;
+    return part.length === 2 && ACCENTS[part] ? `(?:${apart}|[${ACCENTS[part]}][\u0300-\u036f]*)` : apart;
   }).join('');
 };
 
@@ -222,7 +224,9 @@ export const addressInPlace = (place: string): ((address: string, countryCode?: 
   const { names, countryCodes } = area ? placeNames(area) : { names: [], countryCodes: [] };
   const patterns = [...[place, ...streets, ...(area ? [area] : [])].map(accentInsensitiveRegex), ...names.map(wholeWordRegex)];
   const postcodes = area ? areaPostcodes(area) : null;
-  const country = parts.length > 1 ? countryCodesOf(parts[parts.length - 1]) : [];
+  const last = parts[parts.length - 1];
+  // "Luxembourg, Luxembourg" is the city, not a street of that name in Belgium.
+  const country = parts.length < 2 ? [] : countryCodes.includes('LU') ? placeNames(last).countryCodes : countryCodesOf(last);
   const inArea = postcodes ? new RegExp(`\\b${postcodes}\\s+\\p{L}`, 'u') : null;
   return (address, countryCode) => {
     const code = countryCode?.toUpperCase();

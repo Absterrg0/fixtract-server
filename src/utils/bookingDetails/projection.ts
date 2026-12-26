@@ -77,6 +77,8 @@ const payoutNow = (payment: any, booking: any): number | null => {
   const recorded = num(payment.professionalPayoutAfterRefund);
   const held = payoutWithProfessional(payment, booking);
   const agreed = num(payment.professionalPayout);
+  // Refunded in full and nothing transferred any more: nothing is due either.
+  if (!held && payment.status === 'refunded') return 0;
   if (!held || (recorded == null && (agreed == null || Math.abs(held.net - agreed) < 0.02))) return recorded;
   return Math.round((held.net + Number.EPSILON) * 100) / 100;
 };

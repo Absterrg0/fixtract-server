@@ -502,6 +502,13 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     const earned = (await loadProfessionalEarnings(row.professional)).find((entry) => String(entry.payment.booking) === String(id));
     expect(earned?.net).toBe(0);
     expect(await payoutOnBookingPage(id)).toBe(0);
+    // Stripe then reports the payout as reversed; the page showed the old payout again.
+    stripeMocks.constructEvent.mockReturnValue({ id: `evt_${new Types.ObjectId()}`, type: 'transfer.reversed', created: Math.floor(Date.now() / 1000),
+      data: { object: { id: 'tr_2', amount: 20000, amount_reversed: 20000, reversed: true, currency: 'eur', metadata: { bookingId: String(id) } } } });
+    const res: any = response(); res.send = function (body: unknown) { this.body = body; return this; };
+    await handleWebhook({ headers: { 'stripe-signature': 'sig' }, body: Buffer.from('{}') } as any, res);
+    expect((await Booking.findById(id).lean() as any).payment.transferStatus).toBe('failed');
+    expect(await payoutOnBookingPage(id)).toBe(0);
   });
 
   it('A: the webhooks of a top-up transfer never replace or fail the payout transfer', async () => {
