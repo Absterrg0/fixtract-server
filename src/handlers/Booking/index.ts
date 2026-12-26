@@ -72,7 +72,8 @@ import type { ICheckoutSchedule } from '../../models/checkoutSession';
 import { CHECKOUT_SLOT_UNAVAILABLE_MESSAGE } from '../Stripe/checkoutPromotion';
 import { startCheckoutSession, populateCheckoutBooking, findOpenCheckoutForCustomer, abandonCheckoutSession, CheckoutPaymentInProgressError } from '../../utils/checkoutSession';
 import { contentLocaleOf } from "../../utils/contentTranslation/localize";
-import { accentInsensitiveRegex, escapeRegExp, findLocalizedMatches, localizedAlternatives, placeAlternatives } from "../../utils/localizedSearch";
+import { escapeRegExp } from "../../utils/escapeRegExp";
+import { accentInsensitiveRegex, findLocalizedMatches, localizedAlternatives, placeAlternatives } from "../../utils/localizedSearch";
 
 /** When VAT logic returns RFQ, customer may opt in to book at the standard rate instead. */
 const applyProceedAtStandardVatIfRequested = (

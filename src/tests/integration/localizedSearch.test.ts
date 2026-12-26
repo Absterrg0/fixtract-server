@@ -51,6 +51,7 @@ describe('accentInsensitiveRegex', () => {
   it.each([
     ['Şahin', 'Sahin'], ['Doğan', 'dogan'], ['Wiśniewski', 'wisniewski'], ['Kovačić', 'kovacic'], ['Dvořák', 'DVORAK'], ['Ștefan', 'stefan'],
     ['İbrahim', 'ibrahim'], ['Łukasz', 'lukasz'], ['Sørensen', 'sorensen'], ['Yılmaz', 'yilmaz'], ['Nguyễn', 'nguyen'], ["D’Haene", "d'haene"],
+    ['gros œuvre', 'gros oeuvre'], ['Straße', 'strasse'], ['Æbelø', 'aebelo'], ['Þór', 'thor'], ['Goethe', 'goethe'],
   ])('finds "%s" typed as stored, without accents and in capitals', (name, typed) => {
     for (const query of [name, typed, name.toUpperCase(), name.toLowerCase()]) {
       expect([query, accentInsensitiveRegex(query).test(name)]).toEqual([query, true]);
@@ -94,6 +95,8 @@ describe('addressInPlace', () => {
 
   it('keeps Belgian postcodes to Belgium', () => {
     expect(addressInPlace('Limburg')('Straat 1, 3511 Utrecht', 'NL')).toBe(false);
+    expect(addressInPlace('Arlon, Luxembourg')('Grand-Rue 1, 6700 Arlon', 'BE')).toBe(true);
+    expect(addressInPlace('Aarlen, Luxemburg')('Grand-Rue 1, 6700 Arlon', 'BE')).toBe(true);
     expect(addressInPlace('Limburg, Nederland')('Markt 1, 3500 Hasselt', 'BE')).toBe(false);
     expect(addressInPlace(' , ')('9000 Gent', 'BE')).toBe(false);
   });
@@ -193,9 +196,9 @@ describeDb('search in the selected language', () => {
   it('finds a name with any accent in the database', async () => {
     const found = async (q: string) =>
       (await call(search, 'nl', { query: { type: 'professionals', q } })).results.map((professional: any) => professional.username);
-    for (const name of ['Şahin', 'Wiśniewski', 'Łukasz', 'İbrahim', 'Nguyễn']) {
+    for (const name of ['Şahin', 'Wiśniewski', 'Łukasz', 'İbrahim', 'Nguyễn', 'Gros œuvre', 'Strauß']) {
       await User.collection.updateOne({ _id: pro }, { $set: { name, username: 'jan' } });
-      for (const q of [name, name.toUpperCase(), name.normalize('NFD').replace(/\p{M}/gu, '').replace('Ł', 'L')]) expect([q, await found(q)]).toEqual([q, ['jan']]);
+      for (const q of [name, name.toUpperCase(), name.normalize('NFD').replace(/\p{M}/gu, '').replace('Ł', 'L').replace('œ', 'oe').replace('ß', 'ss')]) expect([q, await found(q)]).toEqual([q, ['jan']]);
     }
     expect(await found('a'.repeat(150))).toEqual([]);
     expect(await found('Kovačić')).toEqual([]);

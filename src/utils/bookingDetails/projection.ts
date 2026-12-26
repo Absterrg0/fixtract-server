@@ -56,6 +56,7 @@ import { filterPaymentForAdminArea } from './adminAccess';
 import { buildBookingActivity } from './timeline';
 import { refundFactReference, resolvePaymentRows, resolveRefundFacts, transferAmountInMajorUnits } from './paymentFacts';
 import { refundCountsAsCash } from '../paymentRefunds';
+import { payoutWithProfessional } from '../adminPaymentOversight';
 import { resolveAcceptedQuoteVersion } from './quoteTotals';
 import { isBookingSnapshotComplete, isValidIanaTimeZone } from './snapshot';
 import { parseS3KeyFromUrl } from '../s3Upload';
@@ -66,6 +67,19 @@ import {
   maskWarrantyClaimForAnonymizedParties,
 } from '../accountAnonymity';
 import { withoutPhantomBookingActivity } from '../bookingActivity';
+
+/**
+ * The professional's payout after refunds, or null when nothing changed it.
+ * Once it is transferred: what they still have, also when a later refund took
+ * a part back or Stripe refused to.
+ */
+const payoutNow = (payment: any, booking: any): number | null => {
+  const recorded = num(payment.professionalPayoutAfterRefund);
+  const held = payoutWithProfessional(payment, booking);
+  const agreed = num(payment.professionalPayout);
+  if (!held || (recorded == null && (agreed == null || Math.abs(held.net - agreed) < 0.02))) return recorded;
+  return Math.round((held.net + Number.EPSILON) * 100) / 100;
+};
 
 const CUSTOMER_INVOICE_KEYS = [
   'invoiceNumber',
@@ -769,7 +783,7 @@ const buildPayments = async (params: {
         : [],
       platformCommission: num(payment.platformCommission),
       professionalPayout: num(payment.professionalPayout),
-      professionalPayoutAfterRefund: num(payment.professionalPayoutAfterRefund),
+      professionalPayoutAfterRefund: payoutNow(payment, booking),
       stripeFeeAmount: num(payment.stripeFeeAmount),
       originalCurrency: str(payment.originalCurrency),
       fxRate: num(payment.fxRate),

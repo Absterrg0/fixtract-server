@@ -80,6 +80,7 @@ import { captureAndTransferPayment, confirmPayment, createPaymentIntent, execute
 import { payOutPartialRefundRemainder } from '../../utils/refundFinalization';
 import { reconcileMilestonePayments, unrecordedPaidMilestones } from '../../utils/milestonePaymentReconcile';
 import { handleWebhook, settleSucceededPaymentIntent } from '../../handlers/Stripe/webhooks';
+import { buildDetailsForBookingDocument } from '../../handlers/Booking/details';
 import { loadProfessionalEarnings, loadRevenueByBooking, sumRevenue } from '../../utils/paymentRevenue';
 import {
   customerRespondToCounterOffer,
@@ -224,6 +225,12 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
       refundAmount: 100, refundedAt: new Date(Date.now() - 60 * 60 * 1000),
     },
   });
+  /** The payout the professional reads on the booking page. */
+  const payoutOnBookingPage = async (id: Types.ObjectId) => {
+    const booking = await Booking.findById(id);
+    const details = await buildDetailsForBookingDocument({ booking, viewerRole: 'professional', user: { _id: booking!.professional } });
+    return details.payments.records[0].professionalPayoutAfterRefund;
+  };
   const refundedCharge = () => ({ ...charge('ch_bk146', 30000), amount: 30000, amount_refunded: 10000 });
 
   it('A: funds the payout from what is left of the charge and only the rest from the platform balance', async () => {
@@ -476,6 +483,8 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     expect(stripeMocks.transferReversal.mock.calls.map(([transferId, params]) => [transferId, params.amount])).toEqual([['tr_2', 3333], ['tr_1', 1250]]);
     const stored: any = await Booking.findById(id).lean();
     expect(stored.payment).toMatchObject({ balanceTopUpReversedAmount: 1250, refundAmount: 150 });
+    // 275.00 sent, 33.33 and 12.50 taken back. The page still showed 275.00.
+    expect(await payoutOnBookingPage(id)).toBeCloseTo(229.17, 2);
   });
 
   it('A: refunding the rest after the split payout leaves nothing with the professional or the platform', async () => {
@@ -492,6 +501,7 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     const row: any = await Payment.findOne({ booking: id }).lean();
     const earned = (await loadProfessionalEarnings(row.professional)).find((entry) => String(entry.payment.booking) === String(id));
     expect(earned?.net).toBe(0);
+    expect(await payoutOnBookingPage(id)).toBe(0);
   });
 
   it('A: the webhooks of a top-up transfer never replace or fail the payout transfer', async () => {

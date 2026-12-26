@@ -1,5 +1,6 @@
 import ContentTranslation from '../models/contentTranslation';
 import { CATEGORY_NAMES, SERVICE_NAMES } from '../i18n/catalogNames';
+import { escapeRegExp } from './escapeRegExp';
 import type { ContentLocale } from './contentTranslation/texts';
 
 /**
@@ -22,14 +23,15 @@ export interface LocalizedMatches {
 /** Longest list of stored texts one search looks for; a very common word stops there. */
 const MAX_TEXTS = 1_000;
 
-export const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 /** Lower case without accents, to compare two texts. */
 export const plain = (value: string): string =>
-  value.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/[’‘łøđı]/g, (letter) => UNDIVIDED[letter]);
+  value.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/[’‘łøđıœæßðþ]/g, (letter) => UNDIVIDED[letter]);
 
 /** Characters that are written like another one, but that Unicode does not split into letter and accent. */
-const UNDIVIDED: Record<string, string> = { '’': "'", '‘': "'", ł: 'l', ø: 'o', đ: 'd', ı: 'i' };
+const UNDIVIDED: Record<string, string> = {
+  '’': "'", '‘': "'", ł: 'l', ø: 'o', đ: 'd', ı: 'i', ð: 'd', œ: 'oe', æ: 'ae', ß: 'ss', þ: 'th',
+};
+const JOINED = Object.entries(UNDIVIDED).filter(([, letters]) => letters.length === 2);
 
 /** Every way to write a letter: "s" also as "ş", "š" and "ś". Covers all Latin letters of Europe, Turkish and Vietnamese. */
 const ACCENTS: Record<string, string> = (() => {
@@ -50,9 +52,15 @@ const MAX_ACCENT_LENGTH = 150;
 
 const accentPattern = (text: string): string => {
   if (text.trim().length > MAX_ACCENT_LENGTH) return escapeRegExp(text.trim());
-  return Array.from(plain(text.trim()).replace(/[-\s]+/g, ' '), (letter) => {
+  const ways = (letter: string) => {
     if (letter === ' ') return '[-\\s]+';
     return ACCENTS[letter] ? `[${ACCENTS[letter]}][\u0300-\u036f]*` : escapeRegExp(letter);
+  };
+  // "oeuvre" also finds "œuvre", and "strasse" finds "Straße".
+  return plain(text.trim()).replace(/[-\s]+/g, ' ').split(/(oe|ae|ss|th)/).map((part) => {
+    const joined = JOINED.find(([, letters]) => letters === part)?.[0];
+    const apart = Array.from(part, ways).join('');
+    return joined ? `(?:${apart}|${joined})` : apart;
   }).join('');
 };
 
@@ -190,6 +198,12 @@ export const placeNames = (place: string): { names: string[]; countryCodes: stri
   };
 };
 
+/** Codes of the country behind a town. "Arlon, Luxembourg" may also mean the Belgian province. */
+const countryCodesOf = (place: string): string[] => {
+  const { countryCodes } = placeNames(place);
+  return countryCodes.includes('LU') ? [...countryCodes, 'BE'] : countryCodes;
+};
+
 /** "Wetstraat 16" is a street, "1000 Brussel" a town. */
 const isStreet = (part: string): boolean => /\d/.test(part.replace(/^(B-?)?\d{4}\s+/i, ''));
 
@@ -208,7 +222,7 @@ export const addressInPlace = (place: string): ((address: string, countryCode?: 
   const { names, countryCodes } = area ? placeNames(area) : { names: [], countryCodes: [] };
   const patterns = [...[place, ...streets, ...(area ? [area] : [])].map(accentInsensitiveRegex), ...names.map(wholeWordRegex)];
   const postcodes = area ? areaPostcodes(area) : null;
-  const country = parts.length > 1 ? placeNames(parts[parts.length - 1]).countryCodes : [];
+  const country = parts.length > 1 ? countryCodesOf(parts[parts.length - 1]) : [];
   const inArea = postcodes ? new RegExp(`\\b${postcodes}\\s+\\p{L}`, 'u') : null;
   return (address, countryCode) => {
     const code = countryCode?.toUpperCase();
@@ -246,7 +260,11 @@ export const placeAlternatives = (place: string, fields: PlaceFields): Array<Rec
     ...placeMatch(place, fields),
     { $and: [
       { $or: placeMatch(parts[0], fields) },
-      { $or: [...placeMatch(parts[parts.length - 1], fields), { [fields.country]: { $in: [null, ''] } }] },
+      { $or: [
+        ...placeMatch(parts[parts.length - 1], fields),
+        { [fields.country]: { $in: [null, ''] } },
+        ...(countryCodesOf(parts[parts.length - 1]).includes('BE') ? [{ [fields.country]: IN_BELGIUM }] : []),
+      ] },
     ] },
   ];
 };
