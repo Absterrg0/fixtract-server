@@ -281,7 +281,7 @@ export const getKpiByService = async (req: Request, res: Response) => {
           serviceSlug: slug,
           views,
           projectViews: projectRate?.viewed ?? 0,
-          bookingRate: projectRate?.rate ?? null,
+          bookingRate: country ? null : projectRate?.rate ?? null,
           ...base,
           completedCount: base.completedBookings,
           favoritesCount: favByService.get(String(r._id)) || 0,

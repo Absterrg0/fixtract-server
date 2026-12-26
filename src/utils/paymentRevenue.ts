@@ -1,7 +1,7 @@
 import { Types } from 'mongoose';
 import Booking from '../models/booking';
 import Payment from '../models/payment';
-import { cashRefunds, professionalPayoutVat, refundVatAmount } from './adminPaymentOversight';
+import { cashRefunds, payoutShareLeft, professionalPayoutVat, refundVatAmount } from './adminPaymentOversight';
 import { getTransferStatus } from './paymentSafety';
 
 /**
@@ -58,22 +58,46 @@ const num = (value: unknown): number => {
 const round2 = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
 const sum = <T>(items: T[], pick: (item: T) => number): number => items.reduce((total, item) => total + pick(item), 0);
 
+const netOfRefunds = (row: any, refunds: any[]): number =>
+  sum(refunds, (refund) => num(refund.amount) - refundVatAmount(refund, row));
+
+/**
+ * What the professional keeps of this payment's payout, excluding VAT.
+ * Before the payout a refund comes out of the professional's share.
+ * `professionalPayoutAfterRefund` is written with a payout or an earlier
+ * milestone's refund and includes the refunds up to then; a refund taken back
+ * from the professional later is not in it.
+ */
+const payoutLeft = (row: any): number => {
+  if (row.professionalPayoutAfterRefund == null) {
+    if (getTransferStatus(row) === 'succeeded') return num(row.professionalPayout) * payoutShareLeft(row);
+    const refunds = cashRefunds(row).filter((refund) => refund.kind !== 'extra_cost');
+    return Math.max(0, num(row.professionalPayout) - netOfRefunds(row, refunds));
+  }
+  const included = cashRefunds(row)
+    .filter((refund) => refund.source !== 'professional' && refund.refundedAt)
+    .map((refund) => new Date(refund.refundedAt).getTime());
+  return num(row.professionalPayoutAfterRefund)
+    * payoutShareLeft(row, included.length > 0 ? new Date(Math.max(...included)) : null);
+};
+
 /** The booking charge and, when the customer paid one, the extra-cost charge of a Payment row. */
 export const revenueParts = (row: any, booking: any): RevenuePart[] => {
   const refunds = cashRefunds(row);
   const baseRefunds = refunds.filter((refund) => refund.kind !== 'extra_cost');
   const extraRefunds = refunds.filter((refund) => refund.kind === 'extra_cost');
   const refundVat = (items: any[]) => sum(items, (refund) => refundVatAmount(refund, row));
-  const refundNet = (items: any[]) => sum(items, (refund) => num(refund.amount)) - refundVat(items);
 
   const receivedAt = row.capturedAt || row.authorizedAt || row.createdAt || null;
   const net = num(row.netAmount ?? row.amount);
   const commission = num(row.platformCommission);
   const refunded = row.status === 'refunded';
+  // Units the customer paid but did not use are refunded from this charge.
+  const chargeRefunds = row.extraCostPaymentSucceeded === true ? baseRefunds : refunds;
   let platform = refunded ? 0 : commission;
-  if (row.status === 'partially_refunded' && row.professionalPayoutAfterRefund != null) {
-    // What is left after the refund and the professional's reduced payout.
-    const kept = net - refundNet(baseRefunds) - num(row.professionalPayoutAfterRefund);
+  if (!refunded && chargeRefunds.length > 0) {
+    // What is left after the refunds and the professional's payout.
+    const kept = net - netOfRefunds(row, chargeRefunds) - payoutLeft(row);
     platform = Math.min(commission, Math.max(0, kept));
   }
   const parts: RevenuePart[] = [{
@@ -228,7 +252,7 @@ export const professionalEarnings = (row: any): { receivedAt: Date | null; gross
   return {
     receivedAt: row.capturedAt || row.authorizedAt || row.createdAt || null,
     gross: (settled ? num(row.netAmount ?? row.amount) : 0) + (extraSettled ? num(row.extraCostCustomerNetAmount) : 0),
-    net: (settled ? num(row.professionalPayoutAfterRefund ?? row.professionalPayout) : 0)
+    net: (settled ? payoutLeft(row) : 0)
       + (extraSettled ? num(row.extraCostProfessionalPayout) : 0),
   };
 };

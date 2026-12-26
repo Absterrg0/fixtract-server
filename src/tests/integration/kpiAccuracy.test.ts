@@ -16,7 +16,7 @@ import Project from '../../models/project';
 import ProjectView from '../../models/projectView';
 import User from '../../models/user';
 import { getKpiByProfessional, getKpiByRegion, getKpiByService, getKpiSummary } from '../../handlers/Admin/kpiDashboard';
-import { getProfessionalDashboardStats } from '../../handlers/Professional/dashboardStats';
+import { getProfessionalDashboardBookings, getProfessionalDashboardStats } from '../../handlers/Professional/dashboardStats';
 import { recordProjectView } from '../../handlers/Public/projectView';
 import { generateKpiPdf } from '../../utils/kpiReport';
 
@@ -155,6 +155,58 @@ describeDb('KPI accuracy', () => {
     expect(await summary()).toMatchObject({ grossRevenue: 220, platformRevenue: 10, platformVat: 12.6, refundAmount: 193.6 });
   });
 
+  it('lowers the payout and its VAT by a refund that was taken back from the professional', async () => {
+    const done = booking({ status: 'completed', payment: { transferStatus: 'succeeded', professionalPayoutVat: 189, professionalPayout: 900, amount: 1000 } });
+    await Booking.collection.insertOne(done as any);
+    const charge = {
+      status: 'partially_refunded', transferStatus: 'succeeded', stripeTransferId: 'tr_1',
+      amount: 1000, netAmount: 1000, vatAmount: 210, totalWithVat: 1210, platformCommission: 100, professionalPayout: 900, refundedAt: ago(1),
+      refunds: [{ amount: 605, netAmount: 500, vatAmount: 105, source: 'professional', kind: 'booking', refundedAt: ago(1) }],
+    };
+    await Payment.collection.insertOne(payment(done, charge) as any);
+    expect(await summary()).toMatchObject({ grossRevenue: 1000, platformRevenue: 50, vatReceived: 105, vatPaidOut: 94.5, platformVat: 10.5 });
+
+    const asPro = { user: { _id: pro }, query: { range: 'all' } };
+    expect((await call(getProfessionalDashboardStats, asPro)).body.data.kpis.revenueNet).toBe(450);
+    const table = await call(getProfessionalDashboardBookings, asPro);
+    expect(JSON.stringify(table.body)).toContain('"gross":1000,"net":450');
+
+    // A payout made after a first refund already leaves that refund out.
+    await Payment.collection.updateOne({ booking: done._id }, { $set: {
+      professionalPayoutAfterRefund: 400,
+      refunds: [
+        { amount: 605, netAmount: 500, vatAmount: 105, source: 'platform', kind: 'booking', refundedAt: ago(2) },
+        { amount: 121, netAmount: 100, vatAmount: 21, source: 'professional', kind: 'booking', refundedAt: ago(1) },
+      ],
+    } });
+    expect((await call(getProfessionalDashboardStats, asPro)).body.data.kpis.revenueNet).toBe(360);
+  });
+
+  it('keeps the commission when a part is refunded before the payout', async () => {
+    const waiting = booking();
+    await Booking.collection.insertOne(waiting as any);
+    await Payment.collection.insertOne(payment(waiting, {
+      status: 'partially_refunded', refundedAt: ago(1), refunds: [{ amount: 60.5, netAmount: 50, vatAmount: 10.5, source: 'platform', kind: 'booking', refundedAt: ago(1) }],
+    }) as any);
+    expect(await summary()).toMatchObject({ grossRevenue: 110, platformRevenue: 10, vatPaidOut: 0, platformVat: 12.6 });
+  });
+
+  it('takes refunded unused units out of the platform revenue', async () => {
+    const done = booking({ status: 'completed' });
+    await Booking.collection.insertOne(done as any);
+    await Payment.collection.insertOne(payment(done, {
+      status: 'completed', transferStatus: 'succeeded', refunds: [{ amount: 4, source: 'platform', kind: 'extra_cost', refundedAt: ago(1) }],
+    }) as any);
+    expect(await summary()).toMatchObject({ grossRevenue: 110, platformRevenue: 6, refundAmount: 4 });
+  });
+
+  it('charges no VAT to either side for a reverse-charge booking', async () => {
+    const done = booking({ status: 'completed', payment: { transferStatus: 'succeeded', professionalPayoutVat: 0 } });
+    await Booking.collection.insertOne(done as any);
+    await Payment.collection.insertOne(payment(done, { status: 'completed', transferStatus: 'succeeded', vatAmount: 0, totalWithVat: 110 }) as any);
+    expect(await summary()).toMatchObject({ grossRevenue: 110, platformRevenue: 10, vatReceived: 0, vatPaidOut: 0, platformVat: 0 });
+  });
+
   it('includes the whole last day of the range', async () => {
     const today = new Date();
     const paid = booking({ createdAt: today });
@@ -212,11 +264,12 @@ describeDb('KPI accuracy', () => {
       expect(service).toMatchObject({ serviceType: 'Plumbing', projectViews: 4, bookingRate: 50 });
     });
 
-    it('stays at 100% when the booking is in another city than the viewer', async () => {
-      await ProjectView.collection.insertOne(view(customers[0]) as any);
-      await Booking.collection.insertOne(booking({ location: { city: 'Brugge', country: 'BE' } }) as any);
-      const rows = (await call(getKpiByRegion, { query: range })).body.data.rows;
-      expect(Object.fromEntries(rows.map((row: any) => [row.city, row.bookingRate]))).toEqual({ brugge: 100, gent: 0 });
+    it('is left out per country: visitors who are not signed in have none', async () => {
+      await ProjectView.collection.insertMany([view(customers[0]), view(customers[1], { visitorKey: 'ip:x', viewer: undefined, city: null, country: null })] as any[]);
+      await Booking.collection.insertOne(booking() as any);
+      expect((await summary()).bookingRate).toBe(50);
+      expect((await summary({ ...range, country: 'BE' })).bookingRate).toBeNull();
+      expect((await call(getKpiByService, { query: { ...range, country: 'BE' } })).body.data.serviceBookings[0].bookingRate).toBeNull();
     });
   });
 

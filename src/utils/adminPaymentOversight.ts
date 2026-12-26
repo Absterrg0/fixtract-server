@@ -46,11 +46,33 @@ export const oversightRefundFigures = (row: any): OversightRefundFigures => {
 };
 
 /**
- * The VAT on the professional's payout of this payment, as transferred: the
+ * Share of the payout that is left after the refunds that were taken back
+ * from the professional. Such a refund reverses the transfer in the same
+ * proportion as it returns the charge, and the record keeps the full payout.
+ * `after` skips refunds that a recorded payout already includes.
+ */
+export const payoutShareLeft = (row: any, after: Date | null = null): number => {
+  const total = num(row?.totalWithVat) ?? 0;
+  if (!(total > 0)) return 1;
+  const takenBack = cashRefunds(row)
+    .filter((refund) => refund.source === 'professional' && refund.kind !== 'extra_cost'
+      && (!after || new Date(refund.refundedAt).getTime() > after.getTime()))
+    .reduce((sum, refund) => sum + Number(refund.amount), 0);
+  return Math.max(0, 1 - takenBack / total);
+};
+
+/**
+ * The VAT on the professional's payout of this payment, less what a refund
+ * took back: the
  * current checkout's payoutVat on booking.payment, an earlier milestone's on
  * its milestone entry. Null while that payout has not been transferred.
  */
 export const professionalPayoutVat = (row: any, booking: any): number | null => {
+  const recorded = transferredPayoutVat(row, booking);
+  return recorded == null ? null : recorded * payoutShareLeft(row);
+};
+
+const transferredPayoutVat = (row: any, booking: any): number | null => {
   const index = typeof row?.milestoneIndex === 'number' ? row.milestoneIndex : null;
   const payment = booking?.payment || {};
   const sameCheckout = row?.stripePaymentIntentId && payment.stripePaymentIntentId

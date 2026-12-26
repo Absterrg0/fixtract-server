@@ -40,6 +40,12 @@ const resolveRangeStart = (range: RangeKey): Date | null => {
   }
 };
 
+/** Older project bookings name their professional only through the project. */
+const ownBookings = async (userId: unknown, professionalId: mongoose.Types.ObjectId) => {
+  const projectIds = await Project.find({ professionalId: String(userId) }).distinct('_id');
+  return { projectIds, owned: { $or: [{ professional: professionalId }, { professional: null, project: { $in: projectIds } }] } };
+};
+
 export const getProfessionalDashboardStats = async (req: Request, res: Response) => {
   try {
     const userId = (req as any).user?._id;
@@ -57,9 +63,7 @@ export const getProfessionalDashboardStats = async (req: Request, res: Response)
     const now = new Date();
     const createdInRange = startDate ? { createdAt: { $gte: startDate } } : {};
 
-    // Older project bookings name their professional only through the project.
-    const projectIds = await Project.find({ professionalId: String(userId) }).distinct('_id');
-    const owned = { $or: [{ professional: professionalId }, { professional: null, project: { $in: projectIds } }] };
+    const { owned, projectIds } = await ownBookings(userId, professionalId);
     const bookingMatch = { $and: [owned, createdInRange] };
     const countIf = (...conditions: unknown[]) => ({ $sum: { $cond: [{ $and: conditions }, 1, 0] } });
     const breakdownFields = {
@@ -275,8 +279,8 @@ export const getProfessionalDashboardBookings = async (req: Request, res: Respon
     const safeLimit = Number.isNaN(parsedLimit) ? 200 : parsedLimit;
     const limit = Math.min(Math.max(safeLimit, 1), 1000);
 
-    const match: any = { professional: professionalId };
-    if (startDate) match.createdAt = { $gte: startDate };
+    const { owned } = await ownBookings(userId, professionalId);
+    const match = { $and: [owned, startDate ? { createdAt: { $gte: startDate } } : {}] };
 
     const bookings = await Booking.find(match)
       .sort({ createdAt: -1 })
@@ -286,8 +290,18 @@ export const getProfessionalDashboardBookings = async (req: Request, res: Respon
       .select('bookingNumber status createdAt scheduledStartDate scheduledExecutionEndDate actualEndDate payment rfqData project customer')
       .lean();
 
+    // The same payments as the figures above the table: every milestone and
+    // paid extra cost, once it was paid out, less refunds.
+    const earnedByBooking = new Map<string, { gross: number; net: number }>();
+    for (const payment of await loadProfessionalPayments(professionalId)) {
+      const earned = professionalEarnings(payment);
+      const entry = earnedByBooking.get(String(payment.booking)) ?? { gross: 0, net: 0 };
+      earnedByBooking.set(String(payment.booking), { gross: entry.gross + earned.gross, net: entry.net + earned.net });
+    }
+
     const rows = bookings.map((b: any) => {
       const customer = maskAnonymizedUser(b.customer);
+      const earned = earnedByBooking.get(String(b._id));
       return {
         bookingNumber: b.bookingNumber || b._id?.toString(),
         createdAt: b.createdAt,
@@ -298,8 +312,8 @@ export const getProfessionalDashboardBookings = async (req: Request, res: Respon
         scheduledStart: b.scheduledStartDate || null,
         scheduledEnd: b.scheduledExecutionEndDate || null,
         completedAt: b.actualEndDate || null,
-        gross: Math.round(((b.payment?.amount || 0)) * 100) / 100,
-        net: Math.round(((b.payment?.professionalPayout || 0)) * 100) / 100,
+        gross: round2(earned?.gross ?? 0),
+        net: round2(earned?.net ?? 0),
         paymentStatus: b.payment?.status || '',
         overdue:
           b.status === 'completed' &&

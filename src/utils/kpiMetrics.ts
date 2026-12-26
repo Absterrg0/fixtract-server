@@ -274,7 +274,8 @@ export async function computeKpiSummary({ from, to, country = null }: KpiQuery) 
     rfqCount: metrics.totalRfqs,
     quotationResponseRate: metrics.quoteResponseRate,
     quotationConversionRate: metrics.quotationConversionRate,
-    bookingRate: projectRate?.rate ?? null,
+    // Visitors who are not signed in have no country, so their views would be missing.
+    bookingRate: country ? null : projectRate?.rate ?? null,
     reviewsCount: reviews[0]?.count || 0,
     avgReviewScore: round1(reviews[0]?.avgScore),
     favoritesCount: favorites[0]?.total || 0,
@@ -336,7 +337,6 @@ export async function computeKpiByRegion({ from, to, country = null }: KpiQuery)
         signUps: signUps.get(city) || 0,
         views: views.get(city) || 0,
         projectViews: projectRates.get(city)?.viewed ?? 0,
-        bookingRate: projectRates.get(city)?.rate ?? null,
         favoritesCount: favorites.get(city) || 0,
         ...metrics,
       };
