@@ -80,6 +80,7 @@ import { captureAndTransferPayment, confirmPayment, createPaymentIntent, execute
 import { payOutPartialRefundRemainder } from '../../utils/refundFinalization';
 import { reconcileMilestonePayments, unrecordedPaidMilestones } from '../../utils/milestonePaymentReconcile';
 import { handleWebhook, settleSucceededPaymentIntent } from '../../handlers/Stripe/webhooks';
+import { loadProfessionalEarnings, loadRevenueByBooking, sumRevenue } from '../../utils/paymentRevenue';
 import {
   customerRespondToCounterOffer,
   maxRefundOffer,
@@ -475,6 +476,22 @@ describeDb('round 5: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     expect(stripeMocks.transferReversal.mock.calls.map(([transferId, params]) => [transferId, params.amount])).toEqual([['tr_2', 3333], ['tr_1', 1250]]);
     const stored: any = await Booking.findById(id).lean();
     expect(stored.payment).toMatchObject({ balanceTopUpReversedAmount: 1250, refundAmount: 150 });
+  });
+
+  it('A: refunding the rest after the split payout leaves nothing with the professional or the platform', async () => {
+    const id = await seedOverCharge();
+    stripeMocks.chargeRetrieve.mockResolvedValue(refundedCharge());
+    expect(await captureAndTransferPayment(String(id))).toMatchObject({ success: true });
+    stripeMocks.refundCreate.mockResolvedValue({ id: 're_rest', amount: 20000, status: 'succeeded', created: Math.floor(Date.now() / 1000) });
+    stripeMocks.transferReversal.mockImplementation(async (transferId: string, params: any) => ({ id: `trr_${transferId}`, amount: params.amount }));
+    await executeRefund(String(id), { reason: 'The rest' });
+    expect(stripeMocks.transferReversal.mock.calls.map(([transferId, params]) => [transferId, params.amount])).toEqual([['tr_2', 20000], ['tr_1', 7500]]);
+    // 100 was refunded before the payout, so by proportion a third would still be there.
+    const revenue = sumRevenue(await loadRevenueByBooking([id], 'EUR'), [id]);
+    expect(revenue).toMatchObject({ platformRevenue: 0, vatPaidOut: 0, platformVat: 0 });
+    const row: any = await Payment.findOne({ booking: id }).lean();
+    const earned = (await loadProfessionalEarnings(row.professional)).find((entry) => String(entry.payment.booking) === String(id));
+    expect(earned?.net).toBe(0);
   });
 
   it('A: the webhooks of a top-up transfer never replace or fail the payout transfer', async () => {

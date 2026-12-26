@@ -48,7 +48,7 @@ const BOOKING_FIELDS = [
   'milestonePayments.payoutTransferId', 'milestonePayments.payoutReversedAt', 'milestonePayments.payoutVat',
   'milestonePayments.payoutGross',
   'payment.milestoneIndex', 'payment.stripePaymentIntentId', 'payment.transferStatus', 'payment.transferredAt',
-  'payment.transferAmount', 'payment.balanceTopUpAmount', 'payment.balanceTopUpReversedAmount',
+  'payment.transferAmount', 'payment.transferReversedAmount', 'payment.balanceTopUpAmount', 'payment.balanceTopUpReversedAmount',
   'payment.professionalPayoutVat', 'payment.extraCostProfessionalPayoutVat',
 ].join(' ');
 

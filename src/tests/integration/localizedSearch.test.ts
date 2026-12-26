@@ -48,6 +48,21 @@ describe('accentInsensitiveRegex', () => {
     expect(accentInsensitiveRegex('a.b').test('axb')).toBe(false);
   });
 
+  it.each([
+    ['Şahin', 'Sahin'], ['Doğan', 'dogan'], ['Wiśniewski', 'wisniewski'], ['Kovačić', 'kovacic'], ['Dvořák', 'DVORAK'], ['Ștefan', 'stefan'],
+    ['İbrahim', 'ibrahim'], ['Łukasz', 'lukasz'], ['Sørensen', 'sorensen'], ['Yılmaz', 'yilmaz'], ['Nguyễn', 'nguyen'], ["D’Haene", "d'haene"],
+  ])('finds "%s" typed as stored, without accents and in capitals', (name, typed) => {
+    for (const query of [name, typed, name.toUpperCase(), name.toLowerCase()]) {
+      expect([query, accentInsensitiveRegex(query).test(name)]).toEqual([query, true]);
+      expect([query, accentInsensitiveRegex(query).test(name.normalize('NFD'))]).toEqual([query, true]);
+    }
+  });
+
+  it('stays within the pattern limit of the database', () => {
+    expect(Buffer.byteLength(accentInsensitiveRegex('a'.repeat(150)).source)).toBeLessThan(32_000);
+    expect(accentInsensitiveRegex('a(b'.repeat(400)).test('A(B'.repeat(400))).toBe(true);
+  });
+
   it('reads a hyphen and a space alike', () => {
     expect(accentInsensitiveRegex('sint niklaas').test('9100 Sint-Niklaas')).toBe(true);
     expect(accentInsensitiveRegex('Louvain-la-Neuve').test('Louvain la Neuve')).toBe(true);
@@ -79,6 +94,7 @@ describe('addressInPlace', () => {
 
   it('keeps Belgian postcodes to Belgium', () => {
     expect(addressInPlace('Limburg')('Straat 1, 3511 Utrecht', 'NL')).toBe(false);
+    expect(addressInPlace('Limburg, Nederland')('Markt 1, 3500 Hasselt', 'BE')).toBe(false);
     expect(addressInPlace(' , ')('9000 Gent', 'BE')).toBe(false);
   });
 });
@@ -172,6 +188,18 @@ describeDb('search in the selected language', () => {
     for (const loc of ['Gand', 'Gent, Oost-Vlaanderen, België', 'Brussel, Nederland']) expect(await names('fr', loc)).toEqual([]);
     expect(placeNames('Belgie')).toMatchObject({ countryCodes: ['BE'], names: ['Belgium', 'Belgique'] });
     expect(placeNames('Meidoorn 8')).toEqual({ names: [], countryCodes: [] });
+  });
+
+  it('finds a name with any accent in the database', async () => {
+    const found = async (q: string) =>
+      (await call(search, 'nl', { query: { type: 'professionals', q } })).results.map((professional: any) => professional.username);
+    for (const name of ['Şahin', 'Wiśniewski', 'Łukasz', 'İbrahim', 'Nguyễn']) {
+      await User.collection.updateOne({ _id: pro }, { $set: { name, username: 'jan' } });
+      for (const q of [name, name.toUpperCase(), name.normalize('NFD').replace(/\p{M}/gu, '').replace('Ł', 'L')]) expect([q, await found(q)]).toEqual([q, ['jan']]);
+    }
+    expect(await found('a'.repeat(150))).toEqual([]);
+    expect(await found('Kovačić')).toEqual([]);
+    await User.collection.updateOne({ _id: pro }, { $set: { name: 'Jan' } });
   });
 
   it('finds professionals by province or region, from their postcode', async () => {

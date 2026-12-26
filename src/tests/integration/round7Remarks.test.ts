@@ -430,6 +430,10 @@ describeDb('round 7: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     // Customer 3 x 665.50, minus the refund, minus every transfer.
     expect(revenue.platformRevenue + revenue.platformVat).toBeCloseTo(1996.5 - amount - sent / 100, 2);
     expect(earned + revenue.vatPaidOut).toBeCloseTo(sent / 100, 2);
+    // The booking page adds up the current payout of every milestone.
+    const rows: any[] = await Payment.find({ booking: id }).lean();
+    expect(rows).toHaveLength(3);
+    expect(rows.reduce((sum, row) => sum + (row.professionalPayoutAfterRefund ?? row.professionalPayout), 0)).toBeCloseTo(earned, 2);
     return { sent, earned, revenue, payment: stored.payment };
   };
 

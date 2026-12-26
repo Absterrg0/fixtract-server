@@ -2438,6 +2438,7 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
     booking.payment.stripeDestinationPayment = transfer.destination_payment as string;
     booking.payment.transferCurrency = transferCurrency.toUpperCase();
     booking.payment.transferAmount = transferAmount;
+    booking.payment.transferReversedAmount = undefined;
     const paidNet = roundPayoutMoney(payoutGrossAmount - payoutVat);
     booking.payment.professionalPayoutVat = payoutVat;
     booking.payment.payoutTransferredGross = roundPayoutMoney(earlierGross + payoutGrossAmount);
@@ -2758,7 +2759,6 @@ const reverseEarlierMilestonePayout = async (
 
   if (notReversed > 0) await recordPayoutReversalFailure(booking, index, key, notReversed, failures.join(' / '));
 
-  if (!mainReversed && !topUpReversed) return;
   // The recorded gross and VAT describe what is still transferred: lower
   // them by the part reversed now.
   const transferredBefore = (Number(milestone.payoutTransferAmount) || 0) - (Number(milestone.payoutTransferReversedAmount) || 0)
@@ -2766,6 +2766,12 @@ const reverseEarlierMilestonePayout = async (
   const kept = transferredBefore > 0 ? Math.max(0, 1 - (mainReversed + topUpReversed) / transferredBefore) : 0;
   const gross = Number(milestone.payoutGross);
   const vat = Number(milestone.payoutVat);
+  if (milestone.payoutGross != null && Number.isFinite(gross)) {
+    // What the professional still has of this milestone, also the part Stripe
+    // refused to take back: the last payout is lowered by that part instead.
+    await Payment.updateOne({ _id: row._id }, { $set: { professionalPayoutAfterRefund: roundMoneyLocal((gross - (vat || 0)) * kept) } });
+  }
+  if (!mainReversed && !topUpReversed) return;
   const set: Record<string, any> = {};
   if (Number.isFinite(gross)) set[`milestonePayments.${index}.payoutGross`] = roundMoneyLocal(gross * kept);
   if (Number.isFinite(vat)) set[`milestonePayments.${index}.payoutVat`] = roundMoneyLocal(vat * kept);
@@ -3181,6 +3187,9 @@ const executeRefundLocked = async (
           metadata: { reason: reason || '', bookingId: booking._id.toString() },
         });
         booking.payment.refundSource = 'professional';
+        if (reversalMinorAmount) {
+          booking.payment.transferReversedAmount = (Number(booking.payment.transferReversedAmount) || 0) + reversalMinorAmount;
+        }
       } catch (error) {
         console.error('Transfer reversal failed:', error);
         booking.payment.refundSource = 'platform';

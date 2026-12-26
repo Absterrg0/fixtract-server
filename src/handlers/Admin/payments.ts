@@ -87,7 +87,7 @@ const MILESTONE_BOOKING_SELECT = [
   'milestonePayments.payoutTransferId', 'milestonePayments.payoutReversedAt', 'milestonePayments.payoutVat', 'milestonePayments.payoutGross',
   'milestonePayments.payoutTransferredAt', 'milestonePayments.payoutReversalFailures',
   'payment.milestoneIndex', 'payment.stripePaymentIntentId', 'payment.transferStatus', 'payment.professionalPayoutVat',
-  'payment.transferredAt', 'payment.transferAmount', 'payment.balanceTopUpAmount', 'payment.balanceTopUpReversedAmount',
+  'payment.transferredAt', 'payment.transferAmount', 'payment.transferReversedAmount', 'payment.balanceTopUpAmount', 'payment.balanceTopUpReversedAmount',
   'payment.extraCostProfessionalPayoutVat',
   'payment.currency', 'payment.netAmount', 'payment.vatAmount', 'payment.totalWithVat',
   'payment.platformCommission', 'payment.professionalPayout',

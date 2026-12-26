@@ -25,24 +25,43 @@ const MAX_TEXTS = 1_000;
 export const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** Lower case without accents, to compare two texts. */
-export const plain = (value: string): string => value.normalize('NFD').replace(/\p{M}/gu, '').replace(/[’‘]/g, "'").toLowerCase();
+export const plain = (value: string): string =>
+  value.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/[’‘łøđı]/g, (letter) => UNDIVIDED[letter]);
 
-const ACCENTS: Record<string, string> = {
-  a: 'aàáâãäå', c: 'cç', e: 'eèéêë', i: 'iìíîï', n: 'nñ', o: 'oòóôõö', u: 'uùúûü', y: 'yýÿ', "'": "'’‘",
-};
+/** Characters that are written like another one, but that Unicode does not split into letter and accent. */
+const UNDIVIDED: Record<string, string> = { '’': "'", '‘': "'", ł: 'l', ø: 'o', đ: 'd', ı: 'i' };
 
-const accentPattern = (text: string): string =>
-  Array.from(plain(text.trim()).replace(/[-\s]+/g, ' '), (letter) => {
+/** Every way to write a letter: "s" also as "ş", "š" and "ś". Covers all Latin letters of Europe, Turkish and Vietnamese. */
+const ACCENTS: Record<string, string> = (() => {
+  const ways: Record<string, string> = { "'": "'’‘" };
+  for (const [from, to] of [[0xc0, 0x24f], [0x1e00, 0x1eff]]) {
+    for (let code = from; code <= to; code += 1) {
+      const letter = String.fromCharCode(code);
+      const base = plain(letter);
+      // The searches ignore case; only "İ" has no lower case of one character.
+      if (/^[a-z]$/.test(base) && (letter === letter.toLowerCase() || letter === 'İ')) ways[base] = (ways[base] ?? base) + letter;
+    }
+  }
+  return ways;
+})();
+
+/** Longer than any name or title. A pattern of every way to write a longer text would pass the limit of the database. */
+const MAX_ACCENT_LENGTH = 150;
+
+const accentPattern = (text: string): string => {
+  if (text.trim().length > MAX_ACCENT_LENGTH) return escapeRegExp(text.trim());
+  return Array.from(plain(text.trim()).replace(/[-\s]+/g, ' '), (letter) => {
     if (letter === ' ') return '[-\\s]+';
-    return ACCENTS[letter] ? `[${ACCENTS[letter]}]` : escapeRegExp(letter);
+    return ACCENTS[letter] ? `[${ACCENTS[letter]}][\u0300-\u036f]*` : escapeRegExp(letter);
   }).join('');
+};
 
 /** Case and accent insensitive "contains", where a hyphen equals a space: "sint niklaas" finds "Sint-Niklaas". */
 export const accentInsensitiveRegex = (query: string): RegExp => new RegExp(accentPattern(query), 'i');
 
 /** The same for a whole word: "Mons" finds "7000 Mons", not "Simonsstraat". */
 export const wholeWordRegex = (word: string): RegExp =>
-  new RegExp(`(^|[^a-zà-ÿ])${accentPattern(word)}($|[^a-zà-ÿ])`, 'i');
+  new RegExp(`(^|[^a-zà-ɏḁ-ỿ])${accentPattern(word)}($|[^a-zà-ɏḁ-ỿ])`, 'i');
 
 const NO_MATCHES = { names: [], texts: [] };
 
@@ -189,9 +208,11 @@ export const addressInPlace = (place: string): ((address: string, countryCode?: 
   const { names, countryCodes } = area ? placeNames(area) : { names: [], countryCodes: [] };
   const patterns = [...[place, ...streets, ...(area ? [area] : [])].map(accentInsensitiveRegex), ...names.map(wholeWordRegex)];
   const postcodes = area ? areaPostcodes(area) : null;
+  const country = parts.length > 1 ? placeNames(parts[parts.length - 1]).countryCodes : [];
   const inArea = postcodes ? new RegExp(`\\b${postcodes}\\s+\\p{L}`, 'u') : null;
   return (address, countryCode) => {
     const code = countryCode?.toUpperCase();
+    if (code && country.length > 0 && !country.includes(code)) return false;
     return patterns.some((pattern) => pattern.test(address))
       || Boolean(code && countryCodes.includes(code))
       || Boolean(inArea?.test(address) && (!code || code === 'BE'));

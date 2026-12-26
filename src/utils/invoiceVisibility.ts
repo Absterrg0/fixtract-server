@@ -119,6 +119,7 @@ const PRO_PAYOUT_SUMMARY_FIELDS = [
   "transferredAt",
   "transferStatus",
   "transferAmount",
+  "transferReversedAmount",
   "transferCurrency",
   "transferAttempt",
   "transferAttemptedAt",

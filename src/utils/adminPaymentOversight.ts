@@ -50,8 +50,10 @@ export const oversightRefundFigures = (row: any): OversightRefundFigures => {
 /**
  * Share of a transferred payout that is left after refunds took a part back.
  * Such a refund (source "professional") reverses the transfer in the same
- * proportion as it returns the charge; the recorded payout keeps the full
- * amount. The part that came from the platform balance is reversed on its own.
+ * proportion as it returns the charge, or all of it when it returns the rest;
+ * the recorded payout keeps the full amount. Reversals from before their
+ * amount was recorded only have the proportion. The part that came from the
+ * platform balance is reversed on its own.
  */
 const payoutShareLeft = (row: any, payment: any): number => {
   const total = num(row?.totalWithVat) ?? 0;
@@ -61,8 +63,9 @@ const payoutShareLeft = (row: any, payment: any): number => {
     .filter((refund) => refund.source === 'professional' && refund.kind !== 'extra_cost'
       && (!paidAt || new Date(refund.refundedAt).getTime() > new Date(paidAt).getTime()))
     .reduce((sum, refund) => sum + Number(refund.amount), 0);
-  const left = Math.max(0, 1 - takenBack / total);
   const main = num(payment?.transferAmount) ?? 0;
+  const recordedLeft = main > 0 ? 1 - (num(payment?.transferReversedAmount) ?? 0) / main : 1;
+  const left = Math.max(0, Math.min(1 - takenBack / total, recordedLeft));
   const topUp = num(payment?.balanceTopUpAmount) ?? 0;
   if (!(topUp > 0)) return left;
   return (main * left + Math.max(0, topUp - (num(payment.balanceTopUpReversedAmount) ?? 0))) / (main + topUp);
