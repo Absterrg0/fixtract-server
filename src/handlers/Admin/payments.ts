@@ -84,9 +84,11 @@ const MILESTONE_BOOKING_SELECT = [
   // withBookingLevelArtifacts).
   'milestonePayments.title', 'milestonePayments.amount', 'milestonePayments.paidAt',
   'milestonePayments.paidStripePaymentIntentId', 'milestonePayments.stripePaymentIntentId',
-  'milestonePayments.payoutTransferId', 'milestonePayments.payoutReversedAt', 'milestonePayments.payoutVat',
+  'milestonePayments.payoutTransferId', 'milestonePayments.payoutReversedAt', 'milestonePayments.payoutVat', 'milestonePayments.payoutGross',
   'milestonePayments.payoutTransferredAt', 'milestonePayments.payoutReversalFailures',
   'payment.milestoneIndex', 'payment.stripePaymentIntentId', 'payment.transferStatus', 'payment.professionalPayoutVat',
+  'payment.transferredAt', 'payment.transferAmount', 'payment.balanceTopUpAmount', 'payment.balanceTopUpReversedAmount',
+  'payment.extraCostProfessionalPayoutVat',
   'payment.currency', 'payment.netAmount', 'payment.vatAmount', 'payment.totalWithVat',
   'payment.platformCommission', 'payment.professionalPayout',
   'payment.status', 'payment.refundAmount', 'payment.milestonePayoutDue',

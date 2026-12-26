@@ -1577,7 +1577,7 @@ export const getMyBookings = async (req: Request, res: Response, next: NextFunct
     if (addressFilter && typeof addressFilter === 'string' && user.role === 'customer') {
       const trimmedAddress = addressFilter.trim();
       if (trimmedAddress.length >= 2) {
-        otherAnd.push({ $or: placeAlternatives(trimmedAddress, ['location.address', 'location.city'], 'location.country') });
+        otherAnd.push({ $or: placeAlternatives(trimmedAddress, { town: ['location.address', 'location.city'], country: 'location.country', postcode: 'location.postalCode' }) });
       }
     }
 

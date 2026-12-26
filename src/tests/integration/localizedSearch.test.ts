@@ -19,7 +19,7 @@ import { getProjectsMaster } from '../../handlers/Project';
 import { autocomplete, search } from '../../handlers/Search';
 import { SERVICE_NAMES } from '../../i18n/catalogNames';
 import { contentTextHash } from '../../utils/contentTranslation/texts';
-import { accentInsensitiveRegex, placeNames, wholeWordRegex } from '../../utils/localizedSearch';
+import { accentInsensitiveRegex, addressInPlace, placeNames, wholeWordRegex } from '../../utils/localizedSearch';
 
 const testUri = process.env.FIXERA_TEST_MONGODB_URI;
 const describeDb = testUri && /test/i.test(testUri) ? describe : describe.skip;
@@ -46,6 +46,40 @@ describe('accentInsensitiveRegex', () => {
     expect(accentInsensitiveRegex('electricite').test('Travaux d’Électricité')).toBe(true);
     expect(accentInsensitiveRegex('ÉLECTRICITÉ').test('electricite')).toBe(true);
     expect(accentInsensitiveRegex('a.b').test('axb')).toBe(false);
+  });
+
+  it('reads a hyphen and a space alike', () => {
+    expect(accentInsensitiveRegex('sint niklaas').test('9100 Sint-Niklaas')).toBe(true);
+    expect(accentInsensitiveRegex('Louvain-la-Neuve').test('Louvain la Neuve')).toBe(true);
+    expect(accentInsensitiveRegex('sint niklaas').test('Sintniklaas')).toBe(false);
+  });
+});
+
+describe('addressInPlace', () => {
+  it.each([
+    // The town decides, not the country or province behind it.
+    ['Gent, België', '9000 Gent, België', true],
+    ['Gent, België', '2000 Antwerpen, België', false],
+    ['Gent, Oost-Vlaanderen, België', '9300 Aalst, Oost-Vlaanderen, België', false],
+    ['Gand, Belgique', '9000 Gent, België', true],
+    ['België', '2000 Antwerpen', true],
+    // A street finds that street and the projects of its town.
+    ['Wetstraat 16, 1000 Brussel, België', 'Rue Haute 1, 1000 Bruxelles', true],
+    ['Wetstraat 16, 1000 Brussel, België', 'Meir 1, 2000 Antwerpen, België', false],
+    ['Wetstraat 16, België', 'Meir 1, 2000 Antwerpen, België', false],
+    // Provinces and regions, which an address does not name.
+    ['Flandre-Orientale, Belgique', 'Markt 1, 9300 Aalst', true],
+    ['oost vlaanderen', 'Meir 1, 2000 Antwerpen', false],
+    ['Vlaams-Brabant', 'Bondgenotenlaan 1, 3000 Leuven', true],
+    ['Vlaams-Brabant', 'Koningin Astridlaan 1, 3500 Hasselt', false],
+    ['Wallonie', 'Place 1, 5000 Namur', true],
+  ])('"%s" and "%s": %s', (place, address, expected) => {
+    expect(addressInPlace(place)(address, 'BE')).toBe(expected);
+  });
+
+  it('keeps Belgian postcodes to Belgium', () => {
+    expect(addressInPlace('Limburg')('Straat 1, 3511 Utrecht', 'NL')).toBe(false);
+    expect(addressInPlace(' , ')('9000 Gent', 'BE')).toBe(false);
   });
 });
 
@@ -138,6 +172,19 @@ describeDb('search in the selected language', () => {
     for (const loc of ['Gand', 'Gent, Oost-Vlaanderen, België', 'Brussel, Nederland']) expect(await names('fr', loc)).toEqual([]);
     expect(placeNames('Belgie')).toMatchObject({ countryCodes: ['BE'], names: ['Belgium', 'Belgique'] });
     expect(placeNames('Meidoorn 8')).toEqual({ names: [], countryCodes: [] });
+  });
+
+  it('finds professionals by province or region, from their postcode', async () => {
+    const names = async (loc: string) =>
+      (await call(search, 'nl', { query: { type: 'professionals', loc } })).results.map((professional: any) => professional.username);
+    await User.collection.updateOne({ _id: pro }, { $set: { 'businessInfo.city': 'Sint-Niklaas', 'businessInfo.postalCode': '9100' } });
+    for (const loc of ['Oost-Vlaanderen', 'Flandre orientale', 'East Flanders, Belgium', 'Vlaanderen', 'sint niklaas', 'Saint-Nicolas, Belgique']) {
+      expect([loc, await names(loc)]).toEqual([loc, ['jan']]);
+    }
+    for (const loc of ['West-Vlaanderen', 'Limburg', 'Wallonie']) expect([loc, await names(loc)]).toEqual([loc, []]);
+    await User.collection.updateOne({ _id: pro }, { $set: { 'businessInfo.country': 'NL' } });
+    expect(await names('Oost-Vlaanderen')).toEqual([]);
+    await User.collection.updateOne({ _id: pro }, { $set: { businessInfo: { city: 'Brussel', country: 'BE' } } });
   });
 
   it('finds a typed place of a project and of a booking without its accents', async () => {

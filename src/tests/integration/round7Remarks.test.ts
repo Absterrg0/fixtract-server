@@ -102,6 +102,7 @@ import {
 import { retryPendingRefundInvoices } from '../../utils/refundFinalization';
 import { finalizeBookingCompletion } from '../../utils/notifications/runCompletionAutoAccept';
 import { getPayments } from '../../handlers/Admin/payments';
+import { loadProfessionalEarnings, loadRevenueByBooking, sumRevenue } from '../../utils/paymentRevenue';
 
 const testUri = process.env.FIXERA_TEST_MONGODB_URI;
 const describeDb = testUri && /test/i.test(testUri) ? describe : describe.skip;
@@ -406,5 +407,53 @@ describeDb('round 7: Final Touches Part 3 follow-up (disposable Mongo)', () => {
     expect(stored.milestonePayments[0]).toMatchObject({ payoutTransferReversedAmount: 29000, payoutGross: 315 });
     expect(stored.milestonePayments[0].payoutReversalFailures ?? []).toEqual([]);
     expect(stripeMocks.refundCreate).toHaveBeenCalledTimes(3);
+  });
+
+  /**
+   * Refund `amount` of the paid-out Voorschot while Stripe refuses to take the
+   * payout back, then complete the booking. All figures must add up to the cash.
+   */
+  const refuseThenComplete = async (amount: number) => {
+    // The bookings completed above earned the customer a loyalty discount.
+    await User.updateOne({ _id: customerId }, { $unset: { loyaltyLevel: 1 } });
+    const id = await seedPaidMilestones('professional_completed');
+    await payOutVoorschot(id);
+    stripeMocks.transferReversal.mockRejectedValue(Object.assign(new Error('Insufficient funds in the destination account.'), { statusCode: 400 }));
+    const { refundEarlierMilestoneCharge } = await import('../../handlers/Stripe/payment');
+    await refundEarlierMilestoneCharge(String(id), 0, amount, { operationKey: 'refused' });
+    const res = await confirmCompletion(id);
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
+    const sent = 60500 + stripeMocks.transferCreate.mock.calls.reduce((sum: number, [params]: any[]) => sum + params.amount, 0);
+    const revenue = sumRevenue(await loadRevenueByBooking([id], 'EUR'), [id]);
+    const earned = (await loadProfessionalEarnings(professionalId)).reduce((sum, entry) => sum + entry.net, 0);
+    const stored: any = await Booking.findById(id).lean();
+    // Customer 3 x 665.50, minus the refund, minus every transfer.
+    expect(revenue.platformRevenue + revenue.platformVat).toBeCloseTo(1996.5 - amount - sent / 100, 2);
+    expect(earned + revenue.vatPaidOut).toBeCloseTo(sent / 100, 2);
+    return { sent, earned, revenue, payment: stored.payment };
+  };
+
+  it('A: a refused reversal is held back from the last payout, which records its own net and VAT', async () => {
+    const { sent, earned, revenue, payment } = await refuseThenComplete(60.5);
+    expect(sent).toBe(3 * 60500 - 6050);
+    // 544.50 is 450.00 plus 94.50 VAT, not 500.00 plus 44.50.
+    expect(payment).toMatchObject({ professionalPayoutVat: 94.5, payoutTransferredGross: 1754.5, payoutTransferredVat: 304.5 });
+    expect(earned).toBeCloseTo(1450, 2);
+    expect(revenue.platformRevenue).toBeCloseTo(150, 2);
+    expect(revenue.platformVat).toBeCloseTo(31.5, 2);
+  });
+
+  it('A: a refused reversal larger than the VAT of the last payout', async () => {
+    // 200.00 net refunded: 242.00 is owed back, the last payout can hold back 105.00.
+    const { sent, earned } = await refuseThenComplete(242);
+    expect(sent).toBe(3 * 60500 - 10500);
+    expect(earned).toBeCloseTo(1710 / 1.21, 2);
+  });
+
+  it('A: a refused reversal of the whole share is not held back', async () => {
+    const { sent, earned, payment } = await refuseThenComplete(605);
+    expect(sent).toBe(3 * 60500);
+    expect(payment).toMatchObject({ professionalPayoutVat: 105 });
+    expect(earned).toBeCloseTo(1500, 2);
   });
 });

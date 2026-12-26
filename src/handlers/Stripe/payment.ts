@@ -2143,6 +2143,13 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
       ? 0
       : Math.max(0, roundPayoutMoney(selfBillGross - earlierGross - extraNet - extraVat - payoutMajorAmount));
     let payoutGrossAmount = roundPayoutMoney(payoutMajorAmount + payoutVat);
+    // The professional still holds part of an earlier milestone's payout that
+    // Stripe refused to reverse, so this transfer is that much lower. Record
+    // it with its own net and VAT, not as a full net with too little VAT.
+    const earlierDue = earlierMilestones.reduce((sum, entry) => sum + entry.net + supplierVatOn(entry.net, supplierVat), 0);
+    if (!supplierVat.reverseCharge && earlierGross - earlierDue > 0.02 && payoutVat < supplierVatOn(payoutMajorAmount, supplierVat)) {
+      payoutVat = roundPayoutMoney(payoutGrossAmount - payoutGrossAmount / (1 + supplierVat.rate / 100));
+    }
 
     let transferCurrency = bookingCurrency;
     let transferAmount = convertToStripeAmount(payoutGrossAmount, transferCurrency);
@@ -2431,6 +2438,7 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
     booking.payment.stripeDestinationPayment = transfer.destination_payment as string;
     booking.payment.transferCurrency = transferCurrency.toUpperCase();
     booking.payment.transferAmount = transferAmount;
+    const paidNet = roundPayoutMoney(payoutGrossAmount - payoutVat);
     booking.payment.professionalPayoutVat = payoutVat;
     booking.payment.payoutTransferredGross = roundPayoutMoney(earlierGross + payoutGrossAmount);
     booking.payment.payoutTransferredVat = roundPayoutMoney(
@@ -2467,7 +2475,7 @@ export const captureAndTransferPayment = async (bookingId: string): Promise<{ su
         } : {}),
         // QA1 N4: the record showed the original payout next to a smaller
         // transfer after a partial refund.
-        ...(settledStatus === 'partially_refunded' ? { professionalPayoutAfterRefund: payoutMajorAmount } : {}),
+        ...(settledStatus === 'partially_refunded' || paidNet < payoutMajorAmount - 0.005 ? { professionalPayoutAfterRefund: paidNet } : {}),
       }, professional),
       { upsert: true }
     );

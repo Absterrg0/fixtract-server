@@ -8,7 +8,7 @@ import Project from '../../models/project';
 import { ACCEPTED_STATUSES, BOOKED_STATUSES, QUOTATION_SENT_EXPR, QUOTE_REQUEST_EXPR } from '../../utils/bookingOrigin';
 import { escapeCsv } from '../../utils/csv';
 import { maskAnonymizedUser } from '../../utils/accountAnonymity';
-import { loadProfessionalPayments, professionalEarnings, refundedInRange } from '../../utils/paymentRevenue';
+import { loadProfessionalEarnings, refundedInRange } from '../../utils/paymentRevenue';
 import { loadProjectBookingRate } from '../../utils/projectBookingRate';
 
 const round2 = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
@@ -101,7 +101,7 @@ export const getProfessionalDashboardStats = async (req: Request, res: Response)
           },
         },
       ]),
-      loadProfessionalPayments(professionalId),
+      loadProfessionalEarnings(professionalId),
       WarrantyClaim.countDocuments({ professional: professionalId, ...createdInRange }),
       // A customer can save the professional or one of their projects.
       Favorite.countDocuments({
@@ -164,11 +164,10 @@ export const getProfessionalDashboardStats = async (req: Request, res: Response)
     let gross = 0;
     let net = 0;
     let refundTotal = 0;
-    for (const payment of payments) {
-      refundTotal += refundedInRange(payment, startDate, now);
-      const earned = professionalEarnings(payment);
+    for (const earned of payments) {
+      refundTotal += refundedInRange(earned.payment, startDate, now);
       if (!(earned.gross > 0 || earned.net > 0)) continue;
-      const bookingId = String(payment.booking);
+      const bookingId = String(earned.payment.booking);
       netByBooking.set(bookingId, (netByBooking.get(bookingId) || 0) + earned.net);
       if (!earned.receivedAt || (startDate && earned.receivedAt < startDate)) continue;
       gross += earned.gross;
@@ -293,10 +292,10 @@ export const getProfessionalDashboardBookings = async (req: Request, res: Respon
     // The same payments as the figures above the table: every milestone and
     // paid extra cost, once it was paid out, less refunds.
     const earnedByBooking = new Map<string, { gross: number; net: number }>();
-    for (const payment of await loadProfessionalPayments(professionalId)) {
-      const earned = professionalEarnings(payment);
-      const entry = earnedByBooking.get(String(payment.booking)) ?? { gross: 0, net: 0 };
-      earnedByBooking.set(String(payment.booking), { gross: entry.gross + earned.gross, net: entry.net + earned.net });
+    for (const earned of await loadProfessionalEarnings(professionalId)) {
+      const bookingId = String(earned.payment.booking);
+      const entry = earnedByBooking.get(bookingId) ?? { gross: 0, net: 0 };
+      earnedByBooking.set(bookingId, { gross: entry.gross + earned.gross, net: entry.net + earned.net });
     }
 
     const rows = bookings.map((b: any) => {

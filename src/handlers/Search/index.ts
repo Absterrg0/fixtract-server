@@ -63,7 +63,7 @@ import { withSignedProjectMediaList } from "../../utils/projectMedia";
 import { getCountryCode } from "../../utils/geocoding";
 import { getCheckoutCommissionPercent } from "../../utils/checkoutCommission";
 import { publicProjectPricingView, viewerSeesBasePricing } from "../../utils/customerPriceView";
-import { accentInsensitiveRegex, findLocalizedMatches, localizedAlternatives, placeAlternatives, placeNames, plain, wholeWordRegex } from "../../utils/localizedSearch";
+import { accentInsensitiveRegex, addressInPlace, findLocalizedMatches, localizedAlternatives, placeAlternatives, plain } from "../../utils/localizedSearch";
 
 const SEARCH_BATCH_SIZE = 500;
 const aggregateProjectRatingsInBatches = async (ids: any[]) => {
@@ -284,7 +284,9 @@ async function searchProfessionals(
     // Location filter - exact match first, then broader match
     if (location && location.trim()) {
       filter.$and = filter.$and || [];
-      filter.$and.push({ $or: placeAlternatives(location, ["businessInfo.city"], "businessInfo.country") });
+      filter.$and.push({ $or: placeAlternatives(location, {
+        town: ["businessInfo.city"], country: "businessInfo.country", postcode: "businessInfo.postalCode",
+      }) });
     }
 
     // Price range filter
@@ -597,15 +599,14 @@ async function searchProjects(
 
     // Address predicate shared by the non-geo branch and the geo fallback for
     // projects without geocoded coordinates (client bug list #20).
-    const translatedPlaces = placeNames((location || geographicArea || "").split(",")[0]).names.map(wholeWordRegex);
-    const projectMatchesCustomerAddress = (project: any, parts: string[], customerCountryParam: string): boolean => {
+    // The typed place decides; the country only says where that town is.
+    const typedPlaces = [location || geographicArea, customerAddress, customerCity].filter(Boolean);
+    const inPlace = (typedPlaces.length > 0 ? typedPlaces : [customerState || customerCountry || ""]).map((place) => addressInPlace(String(place)));
+    const projectMatchesCustomerAddress = (project: any, customerCountryParam: string): boolean => {
       const distance = project.distance || {};
       if (!projectPassesCountryGate(distance, customerCountryParam)) return false;
-      const projectAddress = normalizeValue(distance.address);
-      if (!projectAddress) return false;
-      if (parts.length === 0) return false;
-      return parts.some((part) => projectAddress.includes(part))
-        || translatedPlaces.some((pattern) => pattern.test(projectAddress));
+      if (!distance.address) return false;
+      return inPlace.some((matches) => matches(distance.address, distance.countryCode));
     };
 
     const customerLatValue = parseCoordinate(customerLat);
@@ -634,13 +635,6 @@ async function searchProjects(
       hasGeoCoordinates
     );
 
-    const locationParts = [
-      locationValue,
-      customerAddressValue,
-      customerCityValue,
-      customerStateValue,
-      customerCountryValue,
-    ].filter(Boolean);
     // Execute query with pagination and populate professional info
     const baseQuery = Project.find(filter).select(CANDIDATE_PROJECTION).sort({ createdAt: -1, _id: 1 });
 
@@ -784,8 +778,8 @@ async function searchProjects(
             ? unlocated.filter(
               (project: any) =>
                 !seen.has(String(project._id)) &&
-                normalizeValue(project.distance?.address).includes(streetPart) &&
-                projectMatchesCustomerAddress(project, locationParts, customerCountryValue)
+                accentInsensitiveRegex(streetPart).test(project.distance?.address || "") &&
+                projectMatchesCustomerAddress(project, customerCountryValue)
             )
             : [];
           fallbackMatches.sort(
@@ -844,7 +838,7 @@ async function searchProjects(
 
     if (hasLocationFilter && !usedGeoSearch) {
       filteredResults = projects.filter((project: any) =>
-        projectMatchesCustomerAddress(project, locationParts, customerCountryValue)
+        projectMatchesCustomerAddress(project, customerCountryValue)
       );
 
       if (locationValue) {

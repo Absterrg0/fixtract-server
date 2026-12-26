@@ -1,8 +1,7 @@
 import { Types } from 'mongoose';
 import Booking from '../models/booking';
 import Payment from '../models/payment';
-import { cashRefunds, payoutShareLeft, professionalPayoutVat, refundVatAmount } from './adminPaymentOversight';
-import { getTransferStatus } from './paymentSafety';
+import { cashRefunds, payoutWithProfessional, refundVatAmount } from './adminPaymentOversight';
 
 /**
  * Revenue figures from the Payment ledger (one row per charge, so every
@@ -47,8 +46,9 @@ const PAYMENT_FIELDS = [
 const BOOKING_FIELDS = [
   'location.country',
   'milestonePayments.payoutTransferId', 'milestonePayments.payoutReversedAt', 'milestonePayments.payoutVat',
-  'milestonePayments.payoutGross', 'milestonePayments.payoutReversalFailures',
-  'payment.milestoneIndex', 'payment.stripePaymentIntentId', 'payment.transferStatus', 'payment.transferredAt', 'payment.stripeTransferId',
+  'milestonePayments.payoutGross',
+  'payment.milestoneIndex', 'payment.stripePaymentIntentId', 'payment.transferStatus', 'payment.transferredAt',
+  'payment.transferAmount', 'payment.balanceTopUpAmount', 'payment.balanceTopUpReversedAmount',
   'payment.professionalPayoutVat', 'payment.extraCostProfessionalPayoutVat',
 ].join(' ');
 
@@ -63,80 +63,37 @@ const netOfRefunds = (row: any, refunds: any[]): number =>
   sum(refunds, (refund) => num(refund.amount) - refundVatAmount(refund, row));
 
 /**
- * What the professional keeps of this payment's payout, excluding VAT.
- * Before the payout a refund comes out of the professional's share.
- * `professionalPayoutAfterRefund` is written with a payout or an earlier
- * milestone's refund and includes the refunds up to then; a refund taken back
- * from the professional later is not in it.
+ * What the platform keeps of this charge, excluding VAT: what the customer
+ * paid, minus refunds, minus what the professional has (or, before the payout,
+ * will get). Without refunds that is the commission. It is below zero when the
+ * platform paid a refund or discount out of its own pocket.
  */
-const payoutLeft = (row: any): number => {
-  if (row.professionalPayoutAfterRefund == null) {
-    if (getTransferStatus(row) === 'succeeded') return num(row.professionalPayout) * payoutShareLeft(row);
-    const refunds = cashRefunds(row).filter((refund) => refund.kind !== 'extra_cost');
-    return Math.max(0, num(row.professionalPayout) - netOfRefunds(row, refunds));
-  }
-  const recorded = num(row.professionalPayoutAfterRefund);
-  const refunds = cashRefunds(row).filter((refund) => refund.kind !== 'extra_cost');
-  // An earlier milestone's refund writes the share less every refund.
-  const afterAllRefunds = Math.max(0, num(row.professionalPayout) - netOfRefunds(row, refunds));
-  if (Math.abs(recorded - afterAllRefunds) < 0.02) return recorded + num(row.payoutNotTakenBack);
-  const lastPlatformRefund = Math.max(...refunds
-    .filter((refund) => refund.source !== 'professional' && refund.refundedAt)
-    .map((refund) => new Date(refund.refundedAt).getTime()));
-  const writtenAt = row.transferredAt
-    ? new Date(row.transferredAt)
-    : Number.isFinite(lastPlatformRefund) ? new Date(lastPlatformRefund) : null;
-  return recorded * payoutShareLeft(row, writtenAt) + num(row.payoutNotTakenBack);
-};
-
-/**
- * Payout, excluding VAT, that Stripe refused to take back for an earlier
- * milestone's refund. After a refund in part, a later final payout holds that
- * amount back from its own VAT: the professional then no longer keeps it, and
- * the recorded VAT is that much too low (`heldBack`).
- */
-const refusedReversals = (row: any, booking: any): { kept: number; heldBack: number } => {
-  const milestone = typeof row.milestoneIndex === 'number' ? booking?.milestonePayments?.[row.milestoneIndex] : null;
-  const final = booking?.payment;
-  // A share refunded in full is not in the final payout, which then holds nothing back.
-  const heldBackFrom = row.status === 'partially_refunded' && num(row.professionalPayoutAfterRefund) > 0 && final?.transferredAt && getTransferStatus(final) === 'succeeded'
-    && num(final.professionalPayoutVat) > 0 ? new Date(final.transferredAt).getTime() : -Infinity;
-  const gross = num(milestone?.payoutGross);
-  const netShare = gross > 0 ? 1 - num(milestone.payoutVat) / gross : 1;
-  const net = (isHeldBack: boolean) => netShare * sum(
-    (milestone?.payoutReversalFailures ?? []).filter((failure: any) => (new Date(failure.failedAt).getTime() < heldBackFrom) === isHeldBack),
-    (failure: any) => num(failure.amount) / 100,
-  );
-  return { kept: net(false), heldBack: net(true) };
+const platformShare = (row: any, booking: any, refunds: any[]): number => {
+  const refunded = row.status === 'refunded';
+  if (row.netAmount == null || row.professionalPayout == null) return refunded ? 0 : num(row.platformCommission);
+  const net = num(row.netAmount);
+  const returned = refunded ? net : netOfRefunds(row, refunds);
+  const payout = payoutWithProfessional(row, booking)?.net
+    ?? (refunded ? 0 : Math.max(0, num(row.professionalPayout) - returned));
+  return net - returned - payout;
 };
 
 /** The booking charge and, when the customer paid one, the extra-cost charge of a Payment row. */
-export const revenueParts = (payment: any, booking: any): RevenuePart[] => {
-  const refused = refusedReversals(payment, booking);
-  const row = { ...payment, payoutNotTakenBack: refused.kept };
+export const revenueParts = (row: any, booking: any): RevenuePart[] => {
   const refunds = cashRefunds(row);
   const baseRefunds = refunds.filter((refund) => refund.kind !== 'extra_cost');
   const extraRefunds = refunds.filter((refund) => refund.kind === 'extra_cost');
   const refundVat = (items: any[]) => sum(items, (refund) => refundVatAmount(refund, row));
 
   const receivedAt = row.capturedAt || row.authorizedAt || row.createdAt || null;
-  const net = num(row.netAmount ?? row.amount);
-  const commission = num(row.platformCommission);
-  const refunded = row.status === 'refunded';
   // Units the customer paid but did not use are refunded from this charge.
   const chargeRefunds = row.extraCostPaymentSucceeded === true ? baseRefunds : refunds;
-  let platform = refunded ? 0 : commission;
-  if (!refunded && chargeRefunds.length > 0) {
-    // What is left after the refunds and the professional's payout.
-    const kept = net - netOfRefunds(row, chargeRefunds) - payoutLeft(row);
-    platform = Math.min(commission, Math.max(0, kept));
-  }
   const parts: RevenuePart[] = [{
     receivedAt,
-    gross: net,
-    platform,
-    vatReceived: refunded ? 0 : Math.max(0, num(row.vatAmount) - refundVat(baseRefunds)),
-    vatPaidOut: num(professionalPayoutVat(row, booking)) + refused.heldBack,
+    gross: num(row.netAmount ?? row.amount),
+    platform: platformShare(row, booking, chargeRefunds),
+    vatReceived: row.status === 'refunded' ? 0 : Math.max(0, num(row.vatAmount) - refundVat(baseRefunds)),
+    vatPaidOut: num(payoutWithProfessional(row, booking)?.vat),
   }];
 
   if (row.extraCostPaymentSucceeded === true) {
@@ -275,27 +232,25 @@ export const sumRevenue = (byBooking: Map<string, RevenueTotals>, bookingIds: un
   return roundTotals(totals);
 };
 
-/** What one payment brought the professional: their transferred payouts, excluding VAT. */
-export const professionalEarnings = (row: any): { receivedAt: Date | null; gross: number; net: number } => {
-  const settled = ['completed', 'partially_refunded'].includes(row.status) && getTransferStatus(row) === 'succeeded';
+/** What one payment brought the professional: what they hold of their transferred payouts, excluding VAT. */
+const professionalEarnings = (row: any, booking: any): { receivedAt: Date | null; gross: number; net: number } => {
+  const payout = payoutWithProfessional(row, booking);
+  const settled = payout != null && row.status !== 'refunded';
   const extraSettled = settled && row.extraCostPaymentSucceeded === true && row.extraCostTransferStatus === 'succeeded'
     && row.extraCostStatus !== 'refunded';
   return {
     receivedAt: row.capturedAt || row.authorizedAt || row.createdAt || null,
     gross: (settled ? num(row.netAmount ?? row.amount) : 0) + (extraSettled ? num(row.extraCostCustomerNetAmount) : 0),
-    // A refund in full leaves only what Stripe refused to take back.
-    net: (settled ? payoutLeft(row) : row.status === 'refunded' ? num(row.payoutNotTakenBack) : 0)
-      + (extraSettled ? num(row.extraCostProfessionalPayout) : 0),
+    // After a refund in full: only what could not be taken back.
+    net: num(payout?.net) + (extraSettled ? num(row.extraCostProfessionalPayout) : 0),
   };
 };
 
-/** Received payments of one professional, for `professionalEarnings`. */
-export const loadProfessionalPayments = async (professional: Types.ObjectId): Promise<any[]> => {
+/** Every received payment of one professional with what it brought them. */
+export const loadProfessionalEarnings = async (professional: Types.ObjectId) => {
   const rows: any[] = await Payment.find({ professional, status: { $in: RECEIVED_STATUSES }, canceledAt: null })
     .select(PAYMENT_FIELDS)
     .lean();
-  const refundedMilestones = rows.filter((row) => ['partially_refunded', 'refunded'].includes(row.status) && typeof row.milestoneIndex === 'number');
-  if (refundedMilestones.length === 0) return rows;
-  const bookings = await loadBookings(refundedMilestones.map((row) => row.booking));
-  return rows.map((row) => ({ ...row, payoutNotTakenBack: refusedReversals(row, bookings.get(String(row.booking))).kept }));
+  const bookings = await loadBookings(rows.map((row) => row.booking));
+  return rows.map((row) => ({ payment: row, ...professionalEarnings(row, bookings.get(String(row.booking))) }));
 };

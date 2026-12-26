@@ -32,9 +32,12 @@ const ACCENTS: Record<string, string> = {
 };
 
 const accentPattern = (text: string): string =>
-  Array.from(plain(text.trim()), (letter) => (ACCENTS[letter] ? `[${ACCENTS[letter]}]` : escapeRegExp(letter))).join('');
+  Array.from(plain(text.trim()).replace(/[-\s]+/g, ' '), (letter) => {
+    if (letter === ' ') return '[-\\s]+';
+    return ACCENTS[letter] ? `[${ACCENTS[letter]}]` : escapeRegExp(letter);
+  }).join('');
 
-/** Case and accent insensitive "contains": "electricite" finds "Électricité". */
+/** Case and accent insensitive "contains", where a hyphen equals a space: "sint niklaas" finds "Sint-Niklaas". */
 export const accentInsensitiveRegex = (query: string): RegExp => new RegExp(accentPattern(query), 'i');
 
 /** The same for a whole word: "Mons" finds "7000 Mons", not "Simonsstraat". */
@@ -51,11 +54,11 @@ export async function findLocalizedMatches(
   const catalogue = [...SERVICE_NAMES, ...CATEGORY_NAMES];
   const byStored = new Map(catalogue.map((name) => [name.en.toLowerCase(), locale ? name[locale] : name.en]));
   const nameOf = (stored: string) => byStored.get(stored.trim().toLowerCase()) ?? stored;
-  const needle = plain(query.trim());
+  const needle = sameName(query);
   if (!locale || needle.length < 2) return { ...NO_MATCHES, nameOf };
 
   const names = catalogue
-    .filter((name) => [name[locale], ...(name.also?.[locale] ?? [])].some((word) => plain(word).includes(needle)))
+    .filter((name) => [name[locale], ...(name.also?.[locale] ?? [])].some((word) => sameName(word).includes(needle)))
     .map((name) => name.en);
   if (options.texts === false) return { names, texts: [], nameOf };
 
@@ -113,6 +116,36 @@ const CITY_NAMES: readonly string[][] = [
   ['Keulen', 'Cologne', 'Köln'], ['Aken', 'Aix-la-Chapelle', 'Aachen'],
 ];
 
+/**
+ * Belgian provinces and regions with the start of their postcodes. A record
+ * holds a town and a postcode, never its province. Antwerp, Liège, Namur and
+ * Luxembourg alone mean the town (or the country).
+ */
+const BELGIAN_AREAS: ReadonlyArray<{ names: readonly string[]; postcodes: string }> = [
+  { names: ['Oost-Vlaanderen', 'Flandre-Orientale', 'East Flanders'], postcodes: '9' },
+  { names: ['West-Vlaanderen', 'Flandre-Occidentale', 'West Flanders'], postcodes: '8' },
+  { names: ['Vlaams-Brabant', 'Brabant flamand', 'Flemish Brabant'], postcodes: '1[5-9]|3[0-4]' },
+  { names: ['Waals-Brabant', 'Brabant wallon', 'Walloon Brabant'], postcodes: '1[34]' },
+  { names: ['Henegouwen', 'Hainaut'], postcodes: '6[0-5]|7' },
+  { names: ['Limburg', 'Limbourg'], postcodes: '3[5-9]' },
+  { names: ['Provincie Antwerpen', "Province d'Anvers", 'Antwerp Province'], postcodes: '2' },
+  { names: ['Provincie Luik', 'Province de Liège', 'Liège Province'], postcodes: '4' },
+  { names: ['Provincie Namen', 'Province de Namur', 'Namur Province'], postcodes: '5' },
+  { names: ['Provincie Luxemburg', 'Province de Luxembourg', 'Luxembourg Province'], postcodes: '6[6-9]' },
+  { names: ['Brussels Hoofdstedelijk Gewest', 'Région de Bruxelles-Capitale', 'Brussels-Capital Region'], postcodes: '1[0-2]' },
+  { names: ['Vlaanderen', 'Vlaams Gewest', 'Flandre', 'Région flamande', 'Flanders'], postcodes: '1[5-9]|[2389]' },
+  { names: ['Wallonië', 'Waals Gewest', 'Wallonie', 'Région wallonne', 'Wallonia'], postcodes: '1[34]|[4-7]' },
+];
+
+const sameName = (name: string): string => plain(name.trim()).replace(/[-\s]+/g, ' ');
+
+/** Pattern of the postcodes in a Belgian province or region, or null when the place is not one. */
+const areaPostcodes = (place: string): string | null => {
+  const typed = sameName(place);
+  const area = BELGIAN_AREAS.find(({ names }) => names.some((name) => sameName(name) === typed));
+  return area ? `(?=\\d{4}\\b)(?:${area.postcodes})\\d+` : null;
+};
+
 let countryNames: Array<{ code: string; names: string[] }> | null = null;
 const allCountries = () => {
   if (countryNames) return countryNames;
@@ -127,9 +160,9 @@ const allCountries = () => {
 
 /** The typed place in the other languages: "Bruxelles" also gives "Brussel", "Belgique" also "België". */
 export const placeNames = (place: string): { names: string[]; countryCodes: string[] } => {
-  const typed = plain(place.trim());
+  const typed = sameName(place);
   if (typed.length < 3) return { names: [], countryCodes: [] };
-  const is = (name: string) => plain(name) === typed;
+  const is = (name: string) => sameName(name) === typed;
   const cities = CITY_NAMES.filter((names) => names.some(is)).flat();
   const countries = allCountries().filter((country) => country.names.some(is));
   return {
@@ -138,12 +171,45 @@ export const placeNames = (place: string): { names: string[]; countryCodes: stri
   };
 };
 
-const placeMatch = (place: string, fields: string[], countryField: string): Array<Record<string, unknown>> => {
+/** "Wetstraat 16" is a street, "1000 Brussel" a town. */
+const isStreet = (part: string): boolean => /\d/.test(part.replace(/^(B-?)?\d{4}\s+/i, ''));
+
+/**
+ * Whether a full address (a project's) lies in the typed place: that very
+ * address, or its town, area or country in any of the languages. Only the
+ * first part that is not a street counts. The rest of "Gent, Oost-Vlaanderen,
+ * België" says where that town is, not what else to find.
+ */
+export const addressInPlace = (place: string): ((address: string, countryCode?: string | null) => boolean) => {
+  const parts = place.split(',').map((part) => part.trim()).filter(Boolean);
+  if (parts.length === 0) return () => false;
+  const streets = parts.filter(isStreet);
+  const area = parts.find((part, index) => !isStreet(part)
+    && (index === 0 || placeNames(part).countryCodes.length === 0))?.replace(/^(B-?)?\d{4}\s+/i, '');
+  const { names, countryCodes } = area ? placeNames(area) : { names: [], countryCodes: [] };
+  const patterns = [...[place, ...streets, ...(area ? [area] : [])].map(accentInsensitiveRegex), ...names.map(wholeWordRegex)];
+  const postcodes = area ? areaPostcodes(area) : null;
+  const inArea = postcodes ? new RegExp(`\\b${postcodes}\\s+\\p{L}`, 'u') : null;
+  return (address, countryCode) => {
+    const code = countryCode?.toUpperCase();
+    return patterns.some((pattern) => pattern.test(address))
+      || Boolean(code && countryCodes.includes(code))
+      || Boolean(inArea?.test(address) && (!code || code === 'BE'));
+  };
+};
+
+type PlaceFields = { town: string[]; country: string; postcode: string };
+
+const IN_BELGIUM = { $in: [null, '', /^(BE|Belgi[uë]m?|Belgie|Belgique)$/i] };
+
+const placeMatch = (place: string, { town, country, postcode }: PlaceFields): Array<Record<string, unknown>> => {
   const { names, countryCodes } = placeNames(place);
+  const postcodes = areaPostcodes(place);
   const patterns = [accentInsensitiveRegex(place), ...names.map(wholeWordRegex)];
   return [
-    ...patterns.flatMap((pattern) => [...fields, countryField].map((field) => ({ [field]: pattern }))),
-    ...(countryCodes.length > 0 ? [{ [countryField]: new RegExp(`^(${countryCodes.join('|')})$`, 'i') }] : []),
+    ...patterns.flatMap((pattern) => [...town, country].map((field) => ({ [field]: pattern }))),
+    ...(countryCodes.length > 0 ? [{ [country]: new RegExp(`^(${countryCodes.join('|')})$`, 'i') }] : []),
+    ...(postcodes ? [{ [postcode]: new RegExp(`^\\s*(?:B-?\\s*)?${postcodes}`, 'i'), [country]: IN_BELGIUM }] : []),
   ];
 };
 
@@ -152,14 +218,14 @@ const placeMatch = (place: string, fields: string[], countryField: string): Arra
  * languages. A picked suggestion ("Gent, Oost-Vlaanderen, België") names the
  * town first and the country last; records without a country match on the town.
  */
-export const placeAlternatives = (place: string, fields: string[], countryField: string): Array<Record<string, unknown>> => {
+export const placeAlternatives = (place: string, fields: PlaceFields): Array<Record<string, unknown>> => {
   const parts = place.split(',').map((part) => part.trim()).filter(Boolean);
-  if (parts.length < 2) return placeMatch(place, fields, countryField);
+  if (parts.length < 2) return placeMatch(place, fields);
   return [
-    ...placeMatch(place, fields, countryField),
+    ...placeMatch(place, fields),
     { $and: [
-      { $or: placeMatch(parts[0], fields, countryField) },
-      { $or: [...placeMatch(parts[parts.length - 1], fields, countryField), { [countryField]: { $in: [null, ''] } }] },
+      { $or: placeMatch(parts[0], fields) },
+      { $or: [...placeMatch(parts[parts.length - 1], fields), { [fields.country]: { $in: [null, ''] } }] },
     ] },
   ];
 };

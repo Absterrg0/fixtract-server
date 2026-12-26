@@ -184,6 +184,7 @@ describeDb('KPI accuracy', () => {
     expect((await call(getProfessionalDashboardStats, asPro)).body.data.kpis.revenueNet).toBe(360);
     // The same on the last milestone of a booking.
     await Payment.collection.updateOne({ booking: done._id }, { $set: { milestoneIndex: 1 } });
+    await Booking.collection.updateOne({ _id: done._id }, { $set: { 'payment.milestoneIndex': 1 } });
     expect((await call(getProfessionalDashboardStats, asPro)).body.data.kpis.revenueNet).toBe(360);
   });
 
@@ -200,57 +201,20 @@ describeDb('KPI accuracy', () => {
       milestoneIndex: 0, status: 'partially_refunded', transferStatus: 'succeeded', professionalPayoutAfterRefund: 50, refundedAt: ago(1),
       refunds: [{ amount: 60.5, netAmount: 50, vatAmount: 10.5, source: 'platform', kind: 'booking', refundedAt: ago(1) }],
     }) as any);
-    // The professional still has the 100, so the platform paid the 50 itself.
-    expect(await summary()).toMatchObject({ grossRevenue: 110, platformRevenue: 0, vatPaidOut: 21 });
+    // The professional still has the 100, so the platform paid the 50 itself:
+    // 110 received, 50 returned, 100 paid out.
+    expect(await summary()).toMatchObject({ grossRevenue: 110, platformRevenue: -40, vatPaidOut: 21 });
     const stats = (await call(getProfessionalDashboardStats, { user: { _id: pro }, query: { range: 'all' } })).body.data;
     expect(stats.kpis.revenueNet).toBe(100);
 
-    // Refunded in full: what Stripe refused to take back is still theirs.
+    // The rest refunded too, and half of the payout taken back this time.
+    await Booking.collection.updateOne({ _id: work._id }, { $set: { 'milestonePayments.0.payoutGross': 60.5, 'milestonePayments.0.payoutVat': 10.5 } });
     await Payment.collection.updateOne({ booking: work._id }, { $set: {
       status: 'refunded', professionalPayoutAfterRefund: 0, 'refunds.0.amount': 133.1, 'refunds.0.netAmount': 110, 'refunds.0.vatAmount': 23.1,
     } });
     const refunded = (await call(getProfessionalDashboardStats, { user: { _id: pro }, query: { range: 'all' } })).body.data;
     expect(refunded.kpis.revenueNet).toBe(50);
-  });
-
-  it('counts a refused reversal once when the final payout held it back', async () => {
-    // Two milestones of 1,000 with 100 commission each. 50 of the first is
-    // refunded after its payout, Stripe refuses the reversal of 60.50, and the
-    // final payout is that much lower: 1,028.50 instead of 1,089.
-    const work = booking({
-      status: 'completed',
-      milestonePayments: [{
-        payoutTransferId: 'tr_1', payoutGross: 1089, payoutVat: 189,
-        payoutReversalFailures: [{ operationKey: 'r1', amount: 6050, currency: 'EUR', failedAt: ago(2) }],
-      }, {}],
-      payment: { milestoneIndex: 1, transferStatus: 'succeeded', stripeTransferId: 'tr_2', transferredAt: ago(1), professionalPayoutVat: 128.5 },
-    });
-    await Booking.collection.insertOne(work as any);
-    const milestone = {
-      transferStatus: 'succeeded', amount: 1000, netAmount: 1000, vatAmount: 210, totalWithVat: 1210, platformCommission: 100, professionalPayout: 900,
-    };
-    await Payment.collection.insertMany([
-      payment(work, {
-        ...milestone, milestoneIndex: 0, status: 'partially_refunded', professionalPayoutAfterRefund: 850, refundedAt: ago(2),
-        refunds: [{ amount: 60.5, netAmount: 50, vatAmount: 10.5, source: 'platform', kind: 'booking', refundedAt: ago(2) }],
-      }),
-      payment(work, { ...milestone, milestoneIndex: 1, status: 'completed', stripeTransferId: 'tr_2' }),
-    ] as any[]);
-    expect(await summary()).toMatchObject({ grossRevenue: 2000, platformRevenue: 200, vatPaidOut: 367.5, platformVat: 42 });
-    const stats = (await call(getProfessionalDashboardStats, { user: { _id: pro }, query: { range: 'all' } })).body.data;
-    expect(stats.kpis.revenueNet).toBe(1750);
-
-    // The whole share of the first milestone refunded: the final payout leaves
-    // that milestone out, so the professional still has the refused 1,089.
-    await Booking.collection.updateOne({ _id: work._id }, { $set: {
-      'milestonePayments.0.payoutReversalFailures.0.amount': 108900, 'payment.professionalPayoutVat': 189,
-    } });
-    await Payment.collection.updateOne({ booking: work._id, milestoneIndex: 0 }, { $set: {
-      professionalPayoutAfterRefund: 0, 'refunds.0.amount': 1089, 'refunds.0.netAmount': 900, 'refunds.0.vatAmount': 189,
-    } });
-    expect(await summary()).toMatchObject({ vatPaidOut: 378 });
-    const whole = (await call(getProfessionalDashboardStats, { user: { _id: pro }, query: { range: 'all' } })).body.data;
-    expect(whole.kpis.revenueNet).toBe(1800);
+    expect(await summary()).toMatchObject({ platformRevenue: -50, vatPaidOut: 10.5, platformVat: -10.5 });
   });
 
   it('keeps the commission when a part is refunded before the payout', async () => {
