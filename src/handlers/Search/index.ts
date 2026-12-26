@@ -63,6 +63,7 @@ import { withSignedProjectMediaList } from "../../utils/projectMedia";
 import { getCountryCode } from "../../utils/geocoding";
 import { getCheckoutCommissionPercent } from "../../utils/checkoutCommission";
 import { publicProjectPricingView, viewerSeesBasePricing } from "../../utils/customerPriceView";
+import { findLocalizedMatches, localizedAlternatives } from "../../utils/localizedSearch";
 
 const escapeSearchRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -275,6 +276,10 @@ async function searchProfessionals(
         { username: searchRegex },
         { "businessInfo.companyName": searchRegex },
         { serviceCategories: searchRegex },
+        ...localizedAlternatives(
+          await findLocalizedMatches(query, contentLocaleOf(res.req), { texts: false }),
+          { names: ["serviceCategories"] }
+        ),
       ];
     }
 
@@ -531,6 +536,10 @@ async function searchProjects(
         { description: searchRegex },
         { category: searchRegex },
         { service: searchRegex },
+        ...localizedAlternatives(
+          await findLocalizedMatches(query, contentLocaleOf(res.req)),
+          { names: ["category", "service"], texts: ["title", "description"] }
+        ),
       ];
     }
 
@@ -1309,8 +1318,10 @@ export const autocomplete = async (req: Request, res: Response) => {
     }
 
     const searchRegex = new RegExp(escapeSearchRegex(q.trim()), "i");
+    const locale = contentLocaleOf(req);
 
     if (type === "professionals") {
+      const localized = await findLocalizedMatches(q, locale, { texts: false });
       const professionals = await User.find({
         role: "professional",
         professionalStatus: "approved",
@@ -1337,15 +1348,17 @@ export const autocomplete = async (req: Request, res: Response) => {
         professionalStatus: "approved",
         deletedAt: null,
         isAnonymized: { $ne: true },
-        serviceCategories: searchRegex,
+        $or: [{ serviceCategories: searchRegex }, ...localizedAlternatives(localized, { names: ["serviceCategories"] })],
       });
 
+      // The names a visitor sees and can search on, in their own language.
       const categorysuggestions = uniqueCategories
+        .filter((cat: string) => searchRegex.test(cat) || localized.names.includes(cat))
         .slice(0, 5)
         .map((cat: string) => ({
           type: "category",
-          value: cat,
-          label: cat,
+          value: localized.nameOf(cat),
+          label: localized.nameOf(cat),
         }));
 
       return res.json({
@@ -1353,19 +1366,28 @@ export const autocomplete = async (req: Request, res: Response) => {
       });
     } else if (type === "projects") {
       // Get project title and service suggestions
+      const localized = await findLocalizedMatches(q, locale);
       const projects = await Project.find({
         status: "published",
-        $or: [{ title: searchRegex }, { service: searchRegex }],
+        $or: [
+          { title: searchRegex },
+          { service: searchRegex },
+          ...localizedAlternatives(localized, { names: ["service"], texts: ["title"] }),
+        ],
       })
         .select("title service category")
         .limit(10)
         .lean();
 
-      const suggestions = projects.map((p: any) => ({
-        type: "project",
-        value: p.title,
-        label: `${p.title} (${p.service || p.category})`,
-      }));
+      const translations = await loadContentTranslations(projects.map((p: any) => p.title), locale);
+      const suggestions = projects.map((p: any) => {
+        const title = translations?.texts[p.title] ?? p.title;
+        return {
+          type: "project",
+          value: title,
+          label: `${title} (${localized.nameOf(p.service || p.category)})`,
+        };
+      });
 
       return res.json({ suggestions });
     } else {

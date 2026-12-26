@@ -54,6 +54,7 @@ import {
 } from "../../utils/projectConditionalSave";
 import { contentLocaleOf, loadContentTranslations } from "../../utils/contentTranslation/localize";
 import { collectProjectTexts, collectVatQuestionTexts } from "../../utils/contentTranslation/texts";
+import { findLocalizedMatches, localizedAlternatives } from "../../utils/localizedSearch";
 import { requestProjectContentTranslation } from "../../utils/contentTranslation/sources";
 import { isOfflineRenovationPlanning, isRenovationProject } from "../../utils/renovationPlanning";
 import { activeScheduleHoldClause } from "../../utils/scheduleHold";
@@ -2596,7 +2597,17 @@ export const getProjectsMaster = async (req: Request, res: Response) => {
     if (search) {
       const regex = new RegExp(search.trim().slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
       const searchClause = {
-        $or: [{ title: regex }, { description: regex }, { keywords: regex }],
+        $or: [
+          { title: regex },
+          { description: regex },
+          { keywords: regex },
+          { service: regex },
+          { category: regex },
+          ...localizedAlternatives(await findLocalizedMatches(search, contentLocaleOf(req)), {
+            names: ["service", "category", "services.service", "services.category"],
+            texts: ["title", "description"],
+          }),
+        ],
       };
       filter.$and = (filter.$and || []).concat([searchClause]);
       serviceCountFilter.$and = (serviceCountFilter.$and || []).concat([searchClause]);

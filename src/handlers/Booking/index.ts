@@ -71,6 +71,8 @@ import { getCheckoutCommissionPercent } from '../../utils/checkoutCommission';
 import type { ICheckoutSchedule } from '../../models/checkoutSession';
 import { CHECKOUT_SLOT_UNAVAILABLE_MESSAGE } from '../Stripe/checkoutPromotion';
 import { startCheckoutSession, populateCheckoutBooking, findOpenCheckoutForCustomer, abandonCheckoutSession, CheckoutPaymentInProgressError } from '../../utils/checkoutSession';
+import { contentLocaleOf } from "../../utils/contentTranslation/localize";
+import { findLocalizedMatches, localizedAlternatives } from "../../utils/localizedSearch";
 
 /** When VAT logic returns RFQ, customer may opt in to book at the standard rate instead. */
 const applyProceedAtStandardVatIfRequested = (
@@ -1559,6 +1561,13 @@ export const getMyBookings = async (req: Request, res: Response, next: NextFunct
       if (matchingCustomerIds.length > 0) {
         searchOr.push({ customer: { $in: matchingCustomerIds.map(c => c._id) } });
       }
+      const localized = await findLocalizedMatches(searchRaw, contentLocaleOf(req));
+      searchOr.push(...localizedAlternatives(localized, { names: ['rfqData.serviceType'], texts: ['rfqData.serviceType'] }));
+      const projectAlternatives = localizedAlternatives(localized, { names: ['service', 'category'], texts: ['title'] });
+      const localizedProjectIds = projectAlternatives.length > 0
+        ? await Project.find({ $or: projectAlternatives }).distinct('_id')
+        : [];
+      if (localizedProjectIds.length > 0) searchOr.push({ project: { $in: localizedProjectIds } });
       otherAnd.push({ $or: searchOr });
     }
 

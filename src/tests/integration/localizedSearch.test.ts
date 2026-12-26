@@ -1,0 +1,140 @@
+import mongoose, { Types } from 'mongoose';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+// Final Touches Part 5, 1: search finds words in the visitor's language.
+vi.mock('../../handlers/Stripe/payment', () => ({
+  captureAndTransferPayment: vi.fn(),
+  executeRefund: vi.fn(),
+  RefundError: class RefundError extends Error {},
+}));
+
+import Booking from '../../models/booking';
+import ContentTranslation from '../../models/contentTranslation';
+import Project from '../../models/project';
+import ServiceConfiguration from '../../models/serviceConfiguration';
+import User from '../../models/user';
+import { getMyBookings } from '../../handlers/Booking';
+import { getAreasOfWork, getServiceConfigurationForProfessional } from '../../handlers/Professional/serviceConfigurationHandler';
+import { getProjectsMaster } from '../../handlers/Project';
+import { autocomplete, search } from '../../handlers/Search';
+import { SERVICE_NAMES } from '../../i18n/catalogNames';
+import { contentTextHash } from '../../utils/contentTranslation/texts';
+import { accentInsensitiveRegex } from '../../utils/localizedSearch';
+
+const testUri = process.env.FIXERA_TEST_MONGODB_URI;
+const describeDb = testUri && /test/i.test(testUri) ? describe : describe.skip;
+
+const pro = new Types.ObjectId();
+const customer = new Types.ObjectId();
+const plumbing = new Types.ObjectId();
+const dutchProject = new Types.ObjectId();
+
+const call = async (handler: any, locale: string, req: Record<string, any>) => {
+  let body: any;
+  const request: any = { params: {}, query: {}, body: {}, headers: { 'accept-language': locale }, ...req };
+  const res: any = { req: request, status: () => res, json: (payload: unknown) => { body = payload; return res; }, setHeader: () => res };
+  await handler(request, res, (error: unknown) => { throw error; });
+  return body;
+};
+const translation = (text: string, from: string, translations: Record<string, string>) => ({
+  hash: contentTextHash(text), text, from, translations, mode: 'machine', status: 'done', origin: 'project', attempts: 1,
+});
+
+describe('accentInsensitiveRegex', () => {
+  it('ignores case and accents and takes special characters literally', () => {
+    expect(accentInsensitiveRegex('electricite').test('Travaux d’Électricité')).toBe(true);
+    expect(accentInsensitiveRegex('ÉLECTRICITÉ').test('electricite')).toBe(true);
+    expect(accentInsensitiveRegex('a.b').test('axb')).toBe(false);
+  });
+});
+
+describeDb('search in the selected language', () => {
+  beforeAll(async () => {
+    await mongoose.connect(testUri!, { dbName: `fixera_test_i18nsearch_${process.pid}` });
+    await User.collection.insertMany([
+      { _id: pro, role: 'professional', professionalStatus: 'approved', name: 'Jan', username: 'jan', email: 'jan@search.test', serviceCategories: ['Plumbing'], createdAt: new Date() },
+      { _id: customer, role: 'customer', name: 'Cas', username: 'cas', email: 'cas@search.test', createdAt: new Date() },
+    ] as any[]);
+    const shared = { professionalId: pro, status: 'published', subprojects: [], createdAt: new Date(), updatedAt: new Date() };
+    await Project.collection.insertMany([
+      { _id: plumbing, title: 'Leak repair', description: 'We fix leaks', category: 'Interior', service: 'Plumbing', ...shared },
+      { _id: dutchProject, title: 'Tuinhuis plaatsen', description: 'Wij bouwen', category: 'Outdoor work', service: 'Garden house', ...shared },
+    ] as any[]);
+    await ContentTranslation.collection.insertMany([
+      translation('Leak repair', 'en', { nl: 'Lekken herstellen', fr: 'Réparation de fuite' }),
+      translation('Tuinhuis plaatsen', 'nl', { en: 'Garden shed installation', fr: 'Installation d’abri' }),
+      translation('Bathroom', 'en', { nl: 'Badkamer', fr: 'Salle de bain' }),
+      translation('New pipes', 'en', { nl: 'Nieuwe leidingen', fr: 'Nouveaux tuyaux' }),
+    ] as any[]);
+    await Booking.collection.insertOne({
+      bookingNumber: 'BK-1', bookingType: 'project', project: plumbing, professional: pro, customer, status: 'booked',
+      statusHistory: [{ status: 'rfq' }], rfqData: { serviceType: 'Leak repair', description: 'x' }, createdAt: new Date(), updatedAt: new Date(),
+    } as any);
+    await ServiceConfiguration.collection.insertOne({
+      category: 'Interior', service: 'Plumbing', areaOfWork: 'Bathroom', isActive: true, activeCountries: ['BE'],
+      projectTypes: ['New pipes'], pricingOptions: [], includedItems: [], extraOptions: [], conditionsAndWarnings: [], professionalInputFields: [],
+    } as any);
+  });
+  afterAll(async () => {
+    await mongoose.connection.dropDatabase();
+    await mongoose.disconnect();
+  });
+
+  const titles = async (locale: string, q: string) =>
+    (await call(search, locale, { query: { type: 'projects', q } })).results.map((project: any) => project.title);
+
+  it('knows the Dutch and French name of every service', () => {
+    expect(SERVICE_NAMES.length).toBeGreaterThan(40);
+    for (const name of SERVICE_NAMES) expect(Boolean(name.en && name.nl && name.fr)).toBe(true);
+  });
+
+  it.each([
+    ['nl', 'loodgieter', 'Leak repair'],
+    ['nl', 'Loodgieterij', 'Leak repair'],
+    ['nl', 'Lekken', 'Leak repair'],
+    ['fr', 'plomberie', 'Leak repair'],
+    ['fr', 'reparation', 'Leak repair'],
+    ['en', 'plumbing', 'Leak repair'],
+    ['nl', 'plumbing', 'Leak repair'],
+    ['en', 'shed', 'Tuinhuis plaatsen'],
+    ['nl', 'tuinhuis', 'Tuinhuis plaatsen'],
+  ])('projects: %s "%s"', async (locale, q, expected) => {
+    expect(await titles(locale, q)).toEqual([expected]);
+  });
+
+  it('does not match a word of another language', async () => {
+    expect(await titles('fr', 'Lekken')).toEqual([]);
+    expect(await titles('nl', 'zwembad')).toEqual([]);
+  });
+
+  it('finds professionals by the translated service, and suggests what the visitor sees', async () => {
+    const found = await call(search, 'nl', { query: { type: 'professionals', q: 'loodgieter' } });
+    expect(found.results.map((professional: any) => professional.username)).toEqual(['jan']);
+
+    const { suggestions } = await call(autocomplete, 'nl', { query: { type: 'projects', q: 'lekken' } });
+    expect(suggestions).toHaveLength(1);
+    expect(suggestions[0].value).toBe('Lekken herstellen');
+    expect(suggestions[0].label).toMatch(/^Lekken herstellen \(.*oodgiet/);
+    const services = await call(autocomplete, 'nl', { query: { type: 'professionals', q: 'loodg' } });
+    expect(services.suggestions[0].label).toMatch(/oodgiet/);
+  });
+
+  it('finds the professional’s own projects and bookings', async () => {
+    const own = await call(getProjectsMaster, 'nl', { user: { _id: pro, id: String(pro), role: 'professional' }, query: { search: 'loodgieter' } });
+    expect(JSON.stringify(own)).toContain('Leak repair');
+    expect(JSON.stringify(own)).not.toContain('Tuinhuis plaatsen');
+    for (const q of ['lekken', 'loodgieter']) {
+      const bookings = await call(getMyBookings, 'nl', { user: { _id: String(pro), role: 'professional' }, query: { search: q } });
+      expect(JSON.stringify(bookings)).toContain('BK-1');
+    }
+  });
+
+  it('sends the wizard the translations next to the stored values', async () => {
+    const query = { category: 'Interior', service: 'Plumbing' };
+    const config = await call(getServiceConfigurationForProfessional, 'nl', { query });
+    expect(config.data.projectTypes).toEqual(['New pipes']);
+    expect(config.contentTranslations).toEqual({ locale: 'nl', texts: { Bathroom: 'Badkamer', 'New pipes': 'Nieuwe leidingen' } });
+    expect((await call(getAreasOfWork, 'fr', { query })).contentTranslations.texts).toEqual({ Bathroom: 'Salle de bain' });
+    expect((await call(getAreasOfWork, 'en', { query })).contentTranslations).toBeUndefined();
+  });
+});
