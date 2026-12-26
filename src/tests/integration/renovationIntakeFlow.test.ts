@@ -150,7 +150,7 @@ describeDb('Renovation RFQ intake: slot picking and professional actions (dispos
   });
 
   afterAll(async () => {
-    await mongoose.connection.dropDatabase();
+    await mongoose.connection.db!.dropDatabase();
     await mongoose.disconnect();
     vi.useRealTimers();
   });

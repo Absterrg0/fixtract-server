@@ -98,7 +98,7 @@ describeDb('round 3b #22a/#22b: day-mode multi-resource planning', () => {
     await CalendarReservation.createIndexes();
     await mongoose.connection.createCollection('counters');
   });
-  afterAll(async () => { await mongoose.connection.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
+  afterAll(async () => { await mongoose.connection.db!.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
 
   const expectValidPlan = (plan: ReturnType<typeof planSummary>, startKey: string, endKey: string) => {
     const { farouk: f, michal: mi, mo: m } = ids();
@@ -253,7 +253,7 @@ describeDb('round 3b #24a/#24b: hour-mode multi-resource availability', () => {
     const busy = await Booking.findById(proBusyBooking);
     await reserveBookingCalendar(busy as any);
   });
-  afterAll(async () => { await mongoose.connection.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
+  afterAll(async () => { await mongoose.connection.db!.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
 
   const blockedDayKeys = async () => {
     const res = response();

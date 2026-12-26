@@ -141,7 +141,7 @@ describeDb('FT2-4B wizard checkout sessions (disposable Mongo)', () => {
   });
 
   afterAll(async () => {
-    await mongoose.connection.dropDatabase();
+    await mongoose.connection.db!.dropDatabase();
     await mongoose.disconnect();
     vi.useRealTimers();
   });

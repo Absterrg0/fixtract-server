@@ -51,7 +51,7 @@ describeDb('per-day substitutions survive booking and reschedule contracts', () 
     const blockers = await Booking.find({ bookingNumber: /^PLAN-BLOCKER-/ });
     for (const blocker of blockers) await reserveBookingCalendar(blocker as any);
   });
-  afterAll(async () => { await mongoose.connection.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
+  afterAll(async () => { await mongoose.connection.db!.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
 
   it('returns the exact covering assignment and reserves only those person-days', async () => {
     const window = await buildProjectScheduleWindow({ projectId: String(project), startDate: '2027-01-11', excludeBookingId: String(bookingId) });
@@ -174,7 +174,7 @@ describeDb('FT3 #22a exact case: substitution does not prolong a 10-day booking'
     await CalendarReservation.createIndexes();
     await mongoose.connection.createCollection('counters');
   });
-  afterAll(async () => { await mongoose.connection.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
+  afterAll(async () => { await mongoose.connection.db!.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
 
   it('books A+C on the days B is blocked and ends on the 10th working day', async () => {
     const validation = await validateProjectScheduleSelection({ projectId: String(project), subprojectIndex: 0, startDate: '2027-01-11' });
