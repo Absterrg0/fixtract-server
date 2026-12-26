@@ -597,7 +597,7 @@ async function searchProjects(
 
     // Address predicate shared by the non-geo branch and the geo fallback for
     // projects without geocoded coordinates (client bug list #20).
-    const translatedPlaces = placeNames(location || geographicArea || "").names.map(wholeWordRegex);
+    const translatedPlaces = placeNames((location || geographicArea || "").split(",")[0]).names.map(wholeWordRegex);
     const projectMatchesCustomerAddress = (project: any, parts: string[], customerCountryParam: string): boolean => {
       const distance = project.distance || {};
       if (!projectPassesCountryGate(distance, customerCountryParam)) return false;

@@ -81,16 +81,36 @@ export const localizedAlternatives = (
   fields: { names?: string[]; texts?: string[] }
 ): Array<Record<string, unknown>> => [
   ...(matches.names.length > 0 ? (fields.names || []).map((field) => ({ [field]: { $in: matches.names } })) : []),
-  ...(matches.texts.length > 0 ? (fields.texts || []).map((field) => ({ [field]: { $in: matches.texts } })) : []),
+  // Translated texts are stored without the spaces and line breaks around them.
+  ...(matches.texts.length > 0
+    ? (fields.texts || []).map((field) => ({ $expr: { $in: [{ $trim: { input: `$${field}` } }, { $literal: matches.texts }] } }))
+    : []),
 ];
 
-/** Towns with a different name in Dutch, French or English. */
+/** Towns with a different name in Dutch, French or English: Belgian ones, and larger ones nearby. */
 const CITY_NAMES: readonly string[][] = [
   ['Brussel', 'Bruxelles', 'Brussels'], ['Antwerpen', 'Anvers', 'Antwerp'], ['Gent', 'Gand', 'Ghent'],
   ['Brugge', 'Bruges'], ['Luik', 'Liège'], ['Leuven', 'Louvain'], ['Mechelen', 'Malines'], ['Namen', 'Namur'],
   ['Bergen', 'Mons'], ['Kortrijk', 'Courtrai'], ['Oostende', 'Ostende', 'Ostend'], ['Doornik', 'Tournai'],
   ['Aalst', 'Alost'], ['Ieper', 'Ypres'], ['Waver', 'Wavre'], ['Nijvel', 'Nivelles'], ['Aarlen', 'Arlon'],
-  ['Den Haag', 'La Haye', 'The Hague'], ['Rijsel', 'Lille'], ['Parijs', 'Paris'],
+  // Brussels region
+  ['Oudergem', 'Auderghem'], ['Sint-Agatha-Berchem', 'Berchem-Sainte-Agathe'], ['Vorst', 'Forest'], ['Elsene', 'Ixelles'],
+  ['Sint-Jans-Molenbeek', 'Molenbeek-Saint-Jean'], ['Sint-Gillis', 'Saint-Gilles'], ['Sint-Joost-ten-Node', 'Saint-Josse-ten-Noode'],
+  ['Schaarbeek', 'Schaerbeek'], ['Ukkel', 'Uccle'], ['Watermaal-Bosvoorde', 'Watermael-Boitsfort'], ['Laken', 'Laeken'],
+  ['Sint-Lambrechts-Woluwe', 'Woluwe-Saint-Lambert'], ['Sint-Pieters-Woluwe', 'Woluwe-Saint-Pierre'],
+  // Rest of Belgium
+  ['Roeselare', 'Roulers'], ['Sint-Truiden', 'Saint-Trond'], ['Moeskroen', 'Mouscron'], ['Dendermonde', 'Termonde'],
+  ['Halle', 'Hal'], ['Vilvoorde', 'Vilvorde'], ['Tienen', 'Tirlemont'], ['Tongeren', 'Tongres'], ['Lier', 'Lierre'],
+  ['Oudenaarde', 'Audenarde'], ['Geraardsbergen', 'Grammont'], ['Ronse', 'Renaix'], ['Veurne', 'Furnes'],
+  ['Diksmuide', 'Dixmude'], ['Menen', 'Menin'], ['Mesen', 'Messines'], ['Nieuwpoort', 'Nieuport'], ['De Panne', 'La Panne'],
+  ['Komen-Waasten', 'Comines-Warneton'], ['Zoutleeuw', 'Léau'], ['Geldenaken', 'Jodoigne'], ['Eigenbrakel', "Braine-l'Alleud"],
+  ['Kasteelbrakel', 'Braine-le-Château'], ["'s-Gravenbrakel", 'Braine-le-Comte'], ['Tubeke', 'Tubize'],
+  ['Terhulpen', 'La Hulpe'], ['Edingen', 'Enghien'], ['Zinnik', 'Soignies'], ['Aat', 'Ath'], ['Hoei', 'Huy'],
+  ['Borgworm', 'Waremme'], ['Bitsingen', 'Bassenge'], ['Bastenaken', 'Bastogne'], ['Wezet', 'Visé'],
+  ['Vloesberg', 'Flobecq'], ['Lessen', 'Lessines'], ['Elzele', 'Ellezelles'], ['Sint-Genesius-Rode', 'Rhode-Saint-Genèse'],
+  // Nearby
+  ['Den Haag', 'La Haye', 'The Hague'], ['Rijsel', 'Lille'], ['Parijs', 'Paris'], ['Duinkerke', 'Dunkerque', 'Dunkirk'],
+  ['Keulen', 'Cologne', 'Köln'], ['Aken', 'Aix-la-Chapelle', 'Aachen'],
 ];
 
 let countryNames: Array<{ code: string; names: string[] }> | null = null;

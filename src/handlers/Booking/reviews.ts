@@ -16,6 +16,7 @@ import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
 import { UserFacingError } from '../../utils/appErrors';
 import { isPubliclyViewableProfessional, publicProjectOwnerFilter } from '../../utils/publicVisibility';
 import { updateProfessionalLevel } from '../../utils/professionalLevelSystem';
+import { accentInsensitiveRegex } from '../../utils/localizedSearch';
 
 const MAX_COMMENT_LENGTH = 1000;
 
@@ -35,9 +36,6 @@ const presignReviewImages = async (reviews: any[]): Promise<any[]> => {
   );
 };
 
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 // Customer submits a review for the professional (3 categories + text + optional images)
 export const submitCustomerReview = async (req: Request, res: Response, next: NextFunction) => {
@@ -524,7 +522,7 @@ export const getProfessionalReviews = async (req: Request, res: Response, next: 
 
     // Search filter (matches comment text)
     if (search && typeof search === "string" && search.trim()) {
-      query["customerReview.comment"] = { $regex: escapeRegex(search.trim()), $options: "i" };
+      query["customerReview.comment"] = accentInsensitiveRegex(search);
     }
 
     // Base query for overall stats (unfiltered by search/rating/project)
@@ -681,7 +679,7 @@ export const getProjectReviews = async (req: Request, res: Response, next: NextF
 
     // Search filter (matches comment text)
     if (search && typeof search === "string" && search.trim()) {
-      query["customerReview.comment"] = { $regex: escapeRegex(search.trim()), $options: "i" };
+      query["customerReview.comment"] = accentInsensitiveRegex(search);
     }
 
     const activeStatuses = ['rfq', 'rfq_accepted', 'draft_quote', 'quoted', 'quote_accepted', 'payment_pending', 'booked', 'in_progress'];

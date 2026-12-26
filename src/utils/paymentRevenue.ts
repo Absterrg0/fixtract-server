@@ -75,13 +75,18 @@ const payoutLeft = (row: any): number => {
     const refunds = cashRefunds(row).filter((refund) => refund.kind !== 'extra_cost');
     return Math.max(0, num(row.professionalPayout) - netOfRefunds(row, refunds));
   }
-  const lastPlatformRefund = Math.max(...cashRefunds(row)
+  const recorded = num(row.professionalPayoutAfterRefund);
+  const refunds = cashRefunds(row).filter((refund) => refund.kind !== 'extra_cost');
+  // An earlier milestone's refund writes the share less every refund.
+  const afterAllRefunds = Math.max(0, num(row.professionalPayout) - netOfRefunds(row, refunds));
+  if (Math.abs(recorded - afterAllRefunds) < 0.02) return recorded + num(row.payoutNotTakenBack);
+  const lastPlatformRefund = Math.max(...refunds
     .filter((refund) => refund.source !== 'professional' && refund.refundedAt)
     .map((refund) => new Date(refund.refundedAt).getTime()));
-  const writtenAt = typeof row.milestoneIndex !== 'number' && row.transferredAt
+  const writtenAt = row.transferredAt
     ? new Date(row.transferredAt)
     : Number.isFinite(lastPlatformRefund) ? new Date(lastPlatformRefund) : null;
-  return num(row.professionalPayoutAfterRefund) * payoutShareLeft(row, writtenAt) + num(row.payoutNotTakenBack);
+  return recorded * payoutShareLeft(row, writtenAt) + num(row.payoutNotTakenBack);
 };
 
 /** Payout, excluding VAT, that Stripe refused to take back for an earlier milestone's refund. */
@@ -264,7 +269,8 @@ export const professionalEarnings = (row: any): { receivedAt: Date | null; gross
   return {
     receivedAt: row.capturedAt || row.authorizedAt || row.createdAt || null,
     gross: (settled ? num(row.netAmount ?? row.amount) : 0) + (extraSettled ? num(row.extraCostCustomerNetAmount) : 0),
-    net: (settled ? payoutLeft(row) : 0)
+    // A refund in full leaves only what Stripe refused to take back.
+    net: (settled ? payoutLeft(row) : row.status === 'refunded' ? num(row.payoutNotTakenBack) : 0)
       + (extraSettled ? num(row.extraCostProfessionalPayout) : 0),
   };
 };
@@ -274,7 +280,7 @@ export const loadProfessionalPayments = async (professional: Types.ObjectId): Pr
   const rows: any[] = await Payment.find({ professional, status: { $in: RECEIVED_STATUSES }, canceledAt: null })
     .select(PAYMENT_FIELDS)
     .lean();
-  const refundedMilestones = rows.filter((row) => row.status === 'partially_refunded' && typeof row.milestoneIndex === 'number');
+  const refundedMilestones = rows.filter((row) => ['partially_refunded', 'refunded'].includes(row.status) && typeof row.milestoneIndex === 'number');
   if (refundedMilestones.length === 0) return rows;
   const bookings = await loadBookings(refundedMilestones.map((row) => row.booking));
   return rows.map((row) => ({ ...row, payoutNotTakenBack: payoutNotTakenBack(row, bookings.get(String(row.booking))) }));

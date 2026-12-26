@@ -182,6 +182,9 @@ describeDb('KPI accuracy', () => {
       ],
     } });
     expect((await call(getProfessionalDashboardStats, asPro)).body.data.kpis.revenueNet).toBe(360);
+    // The same on the last milestone of a booking.
+    await Payment.collection.updateOne({ booking: done._id }, { $set: { milestoneIndex: 1 } });
+    expect((await call(getProfessionalDashboardStats, asPro)).body.data.kpis.revenueNet).toBe(360);
   });
 
   it('counts what Stripe refused to take back for an earlier milestone', async () => {
@@ -201,6 +204,13 @@ describeDb('KPI accuracy', () => {
     expect(await summary()).toMatchObject({ grossRevenue: 110, platformRevenue: 0, vatPaidOut: 21 });
     const stats = (await call(getProfessionalDashboardStats, { user: { _id: pro }, query: { range: 'all' } })).body.data;
     expect(stats.kpis.revenueNet).toBe(100);
+
+    // Refunded in full: what Stripe refused to take back is still theirs.
+    await Payment.collection.updateOne({ booking: work._id }, { $set: {
+      status: 'refunded', professionalPayoutAfterRefund: 0, 'refunds.0.amount': 133.1, 'refunds.0.netAmount': 110, 'refunds.0.vatAmount': 23.1,
+    } });
+    const refunded = (await call(getProfessionalDashboardStats, { user: { _id: pro }, query: { range: 'all' } })).body.data;
+    expect(refunded.kpis.revenueNet).toBe(50);
   });
 
   it('keeps the commission when a part is refunded before the payout', async () => {

@@ -58,13 +58,14 @@ describeDb('search in the selected language', () => {
     ] as any[]);
     const shared = { professionalId: pro, status: 'published', subprojects: [], createdAt: new Date(), updatedAt: new Date() };
     await Project.collection.insertMany([
-      { _id: plumbing, title: 'Leak repair', description: 'We fix leaks', category: 'Interior', service: 'Plumbing', ...shared },
+      { _id: plumbing, title: 'Leak repair', description: 'We fix leaks\n', category: 'Interior', service: 'Plumbing', ...shared },
       { _id: dutchProject, title: 'Tuinhuis plaatsen', description: 'Wij bouwen', category: 'Outdoor work', service: 'Garden house', ...shared },
       { _id: frenchProject, title: 'Rénovation de toiture', description: 'Travaux', category: 'Exterior', service: 'Roofing', ...shared },
     ] as any[]);
     await ContentTranslation.collection.insertMany([
       translation('Leak repair', 'en', { nl: 'Lekken herstellen', fr: 'Réparation de fuite' }),
       translation('Tuinhuis plaatsen', 'nl', { en: 'Garden shed installation', fr: 'Installation d’abri' }),
+      translation('We fix leaks', 'en', { nl: 'Wij herstellen druppelende kranen', fr: 'Nous réparons les robinets' }),
       translation('Bathroom', 'en', { nl: 'Badkamer', fr: 'Salle de bain' }),
       translation('New pipes', 'en', { nl: 'Nieuwe leidingen', fr: 'Nouveaux tuyaux' }),
     ] as any[]);
@@ -94,6 +95,8 @@ describeDb('search in the selected language', () => {
     ['nl', 'loodgieter', 'Leak repair'],
     ['nl', 'Loodgieterij', 'Leak repair'],
     ['nl', 'Lekken', 'Leak repair'],
+    // Only in the translated description, whose original ends in a line break.
+    ['nl', 'druppelende', 'Leak repair'],
     ['fr', 'plomberie', 'Leak repair'],
     ['fr', 'plombier', 'Leak repair'],
     ['en', 'plumber', 'Leak repair'],
@@ -140,7 +143,7 @@ describeDb('search in the selected language', () => {
   it('finds a typed place of a project and of a booking without its accents', async () => {
     await Project.collection.updateOne({ _id: plumbing }, { $set: { distance: { address: 'Rue Haute 1, 4000 Liège, Belgique' } } });
     await Booking.collection.updateOne({ bookingNumber: 'BK-1' }, { $set: { location: { address: 'Rue Haute 1', city: 'Liège', country: 'BE' } } });
-    for (const loc of ['Liege', 'Luik', 'belgie']) {
+    for (const loc of ['Liege', 'Luik', 'belgie', 'Luik, België']) {
       const { results } = await call(search, 'nl', { query: { type: 'projects', loc } });
       expect(results.map((project: any) => project.title)).toEqual(['Leak repair']);
       const bookings = await call(getMyBookings, 'nl', { user: { _id: String(customer), role: 'customer' }, query: { addressFilter: loc } });
