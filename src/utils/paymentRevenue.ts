@@ -48,7 +48,7 @@ const BOOKING_FIELDS = [
   'location.country',
   'milestonePayments.payoutTransferId', 'milestonePayments.payoutReversedAt', 'milestonePayments.payoutVat',
   'milestonePayments.payoutGross', 'milestonePayments.payoutReversalFailures',
-  'payment.milestoneIndex', 'payment.stripePaymentIntentId', 'payment.transferStatus',
+  'payment.milestoneIndex', 'payment.stripePaymentIntentId', 'payment.transferStatus', 'payment.transferredAt', 'payment.stripeTransferId',
   'payment.professionalPayoutVat', 'payment.extraCostProfessionalPayoutVat',
 ].join(' ');
 
@@ -89,17 +89,30 @@ const payoutLeft = (row: any): number => {
   return recorded * payoutShareLeft(row, writtenAt) + num(row.payoutNotTakenBack);
 };
 
-/** Payout, excluding VAT, that Stripe refused to take back for an earlier milestone's refund. */
-const payoutNotTakenBack = (row: any, booking: any): number => {
+/**
+ * Payout, excluding VAT, that Stripe refused to take back for an earlier
+ * milestone's refund. After a refund in part, a later final payout holds that
+ * amount back from its own VAT: the professional then no longer keeps it, and
+ * the recorded VAT is that much too low (`heldBack`).
+ */
+const refusedReversals = (row: any, booking: any): { kept: number; heldBack: number } => {
   const milestone = typeof row.milestoneIndex === 'number' ? booking?.milestonePayments?.[row.milestoneIndex] : null;
-  const failed = sum(milestone?.payoutReversalFailures ?? [], (failure: any) => num(failure.amount)) / 100;
+  const final = booking?.payment;
+  const heldBackFrom = row.status === 'partially_refunded' && final?.transferredAt && getTransferStatus(final) === 'succeeded'
+    && num(final.professionalPayoutVat) > 0 ? new Date(final.transferredAt).getTime() : -Infinity;
   const gross = num(milestone?.payoutGross);
-  return gross > 0 ? failed * (1 - num(milestone.payoutVat) / gross) : failed;
+  const netShare = gross > 0 ? 1 - num(milestone.payoutVat) / gross : 1;
+  const net = (isHeldBack: boolean) => netShare * sum(
+    (milestone?.payoutReversalFailures ?? []).filter((failure: any) => (new Date(failure.failedAt).getTime() < heldBackFrom) === isHeldBack),
+    (failure: any) => num(failure.amount) / 100,
+  );
+  return { kept: net(false), heldBack: net(true) };
 };
 
 /** The booking charge and, when the customer paid one, the extra-cost charge of a Payment row. */
 export const revenueParts = (payment: any, booking: any): RevenuePart[] => {
-  const row = { ...payment, payoutNotTakenBack: payoutNotTakenBack(payment, booking) };
+  const refused = refusedReversals(payment, booking);
+  const row = { ...payment, payoutNotTakenBack: refused.kept };
   const refunds = cashRefunds(row);
   const baseRefunds = refunds.filter((refund) => refund.kind !== 'extra_cost');
   const extraRefunds = refunds.filter((refund) => refund.kind === 'extra_cost');
@@ -122,7 +135,7 @@ export const revenueParts = (payment: any, booking: any): RevenuePart[] => {
     gross: net,
     platform,
     vatReceived: refunded ? 0 : Math.max(0, num(row.vatAmount) - refundVat(baseRefunds)),
-    vatPaidOut: num(professionalPayoutVat(row, booking)),
+    vatPaidOut: num(professionalPayoutVat(row, booking)) + refused.heldBack,
   }];
 
   if (row.extraCostPaymentSucceeded === true) {
@@ -283,5 +296,5 @@ export const loadProfessionalPayments = async (professional: Types.ObjectId): Pr
   const refundedMilestones = rows.filter((row) => ['partially_refunded', 'refunded'].includes(row.status) && typeof row.milestoneIndex === 'number');
   if (refundedMilestones.length === 0) return rows;
   const bookings = await loadBookings(refundedMilestones.map((row) => row.booking));
-  return rows.map((row) => ({ ...row, payoutNotTakenBack: payoutNotTakenBack(row, bookings.get(String(row.booking))) }));
+  return rows.map((row) => ({ ...row, payoutNotTakenBack: refusedReversals(row, bookings.get(String(row.booking))).kept }));
 };

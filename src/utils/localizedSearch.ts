@@ -99,7 +99,7 @@ const CITY_NAMES: readonly string[][] = [
   ['Schaarbeek', 'Schaerbeek'], ['Ukkel', 'Uccle'], ['Watermaal-Bosvoorde', 'Watermael-Boitsfort'], ['Laken', 'Laeken'],
   ['Sint-Lambrechts-Woluwe', 'Woluwe-Saint-Lambert'], ['Sint-Pieters-Woluwe', 'Woluwe-Saint-Pierre'],
   // Rest of Belgium
-  ['Roeselare', 'Roulers'], ['Sint-Truiden', 'Saint-Trond'], ['Moeskroen', 'Mouscron'], ['Dendermonde', 'Termonde'],
+  ['Roeselare', 'Roulers'], ['Sint-Truiden', 'Saint-Trond'], ['Sint-Niklaas', 'Saint-Nicolas'], ['Temse', 'Tamise'], ['Moeskroen', 'Mouscron'], ['Dendermonde', 'Termonde'],
   ['Halle', 'Hal'], ['Vilvoorde', 'Vilvorde'], ['Tienen', 'Tirlemont'], ['Tongeren', 'Tongres'], ['Lier', 'Lierre'],
   ['Oudenaarde', 'Audenarde'], ['Geraardsbergen', 'Grammont'], ['Ronse', 'Renaix'], ['Veurne', 'Furnes'],
   ['Diksmuide', 'Dixmude'], ['Menen', 'Menin'], ['Mesen', 'Messines'], ['Nieuwpoort', 'Nieuport'], ['De Panne', 'La Panne'],

@@ -213,6 +213,34 @@ describeDb('KPI accuracy', () => {
     expect(refunded.kpis.revenueNet).toBe(50);
   });
 
+  it('counts a refused reversal once when the final payout held it back', async () => {
+    // Two milestones of 1,000 with 100 commission each. 50 of the first is
+    // refunded after its payout, Stripe refuses the reversal of 60.50, and the
+    // final payout is that much lower: 1,028.50 instead of 1,089.
+    const work = booking({
+      status: 'completed',
+      milestonePayments: [{
+        payoutTransferId: 'tr_1', payoutGross: 1089, payoutVat: 189,
+        payoutReversalFailures: [{ operationKey: 'r1', amount: 6050, currency: 'EUR', failedAt: ago(2) }],
+      }, {}],
+      payment: { milestoneIndex: 1, transferStatus: 'succeeded', stripeTransferId: 'tr_2', transferredAt: ago(1), professionalPayoutVat: 128.5 },
+    });
+    await Booking.collection.insertOne(work as any);
+    const milestone = {
+      transferStatus: 'succeeded', amount: 1000, netAmount: 1000, vatAmount: 210, totalWithVat: 1210, platformCommission: 100, professionalPayout: 900,
+    };
+    await Payment.collection.insertMany([
+      payment(work, {
+        ...milestone, milestoneIndex: 0, status: 'partially_refunded', professionalPayoutAfterRefund: 850, refundedAt: ago(2),
+        refunds: [{ amount: 60.5, netAmount: 50, vatAmount: 10.5, source: 'platform', kind: 'booking', refundedAt: ago(2) }],
+      }),
+      payment(work, { ...milestone, milestoneIndex: 1, status: 'completed', stripeTransferId: 'tr_2' }),
+    ] as any[]);
+    expect(await summary()).toMatchObject({ grossRevenue: 2000, platformRevenue: 200, vatPaidOut: 367.5, platformVat: 42 });
+    const stats = (await call(getProfessionalDashboardStats, { user: { _id: pro }, query: { range: 'all' } })).body.data;
+    expect(stats.kpis.revenueNet).toBe(1750);
+  });
+
   it('keeps the commission when a part is refunded before the payout', async () => {
     const waiting = booking();
     await Booking.collection.insertOne(waiting as any);
