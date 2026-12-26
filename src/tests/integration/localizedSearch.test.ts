@@ -19,7 +19,7 @@ import { getProjectsMaster } from '../../handlers/Project';
 import { autocomplete, search } from '../../handlers/Search';
 import { SERVICE_NAMES } from '../../i18n/catalogNames';
 import { contentTextHash } from '../../utils/contentTranslation/texts';
-import { accentInsensitiveRegex } from '../../utils/localizedSearch';
+import { accentInsensitiveRegex, placeNames } from '../../utils/localizedSearch';
 
 const testUri = process.env.FIXERA_TEST_MONGODB_URI;
 const describeDb = testUri && /test/i.test(testUri) ? describe : describe.skip;
@@ -28,6 +28,7 @@ const pro = new Types.ObjectId();
 const customer = new Types.ObjectId();
 const plumbing = new Types.ObjectId();
 const dutchProject = new Types.ObjectId();
+const frenchProject = new Types.ObjectId();
 
 const call = async (handler: any, locale: string, req: Record<string, any>) => {
   let body: any;
@@ -52,13 +53,14 @@ describeDb('search in the selected language', () => {
   beforeAll(async () => {
     await mongoose.connect(testUri!, { dbName: `fixera_test_i18nsearch_${process.pid}` });
     await User.collection.insertMany([
-      { _id: pro, role: 'professional', professionalStatus: 'approved', name: 'Jan', username: 'jan', email: 'jan@search.test', serviceCategories: ['Plumbing'], createdAt: new Date() },
+      { _id: pro, role: 'professional', professionalStatus: 'approved', name: 'Jan', username: 'jan', email: 'jan@search.test', serviceCategories: ['Plumbing'], businessInfo: { city: 'Brussel', country: 'BE' }, createdAt: new Date() },
       { _id: customer, role: 'customer', name: 'Cas', username: 'cas', email: 'cas@search.test', createdAt: new Date() },
     ] as any[]);
     const shared = { professionalId: pro, status: 'published', subprojects: [], createdAt: new Date(), updatedAt: new Date() };
     await Project.collection.insertMany([
       { _id: plumbing, title: 'Leak repair', description: 'We fix leaks', category: 'Interior', service: 'Plumbing', ...shared },
       { _id: dutchProject, title: 'Tuinhuis plaatsen', description: 'Wij bouwen', category: 'Outdoor work', service: 'Garden house', ...shared },
+      { _id: frenchProject, title: 'Rénovation de toiture', description: 'Travaux', category: 'Exterior', service: 'Roofing', ...shared },
     ] as any[]);
     await ContentTranslation.collection.insertMany([
       translation('Leak repair', 'en', { nl: 'Lekken herstellen', fr: 'Réparation de fuite' }),
@@ -93,6 +95,11 @@ describeDb('search in the selected language', () => {
     ['nl', 'Loodgieterij', 'Leak repair'],
     ['nl', 'Lekken', 'Leak repair'],
     ['fr', 'plomberie', 'Leak repair'],
+    ['fr', 'plombier', 'Leak repair'],
+    ['en', 'plumber', 'Leak repair'],
+    ['nl', 'dakdekker', 'Rénovation de toiture'],
+    // The visitor's own language, typed without accents.
+    ['fr', 'renovation de toit', 'Rénovation de toiture'],
     ['fr', 'reparation', 'Leak repair'],
     ['en', 'plumbing', 'Leak repair'],
     ['nl', 'plumbing', 'Leak repair'],
@@ -119,11 +126,20 @@ describeDb('search in the selected language', () => {
     expect(services.suggestions[0].label).toMatch(/oodgiet/);
   });
 
+  it('finds a place by its name in another language', async () => {
+    const names = async (locale: string, loc: string) =>
+      (await call(search, locale, { query: { type: 'professionals', loc } })).results.map((professional: any) => professional.username);
+    for (const loc of ['Bruxelles', 'Brussel', 'brussels', 'Belgique', 'België']) expect(await names('fr', loc)).toEqual(['jan']);
+    expect(await names('fr', 'Gand')).toEqual([]);
+    expect(placeNames('Belgie')).toMatchObject({ countryCodes: ['BE'], names: ['Belgium', 'Belgique'] });
+    expect(placeNames('Meidoorn 8')).toEqual({ names: [], countryCodes: [] });
+  });
+
   it('finds the professional’s own projects and bookings', async () => {
     const own = await call(getProjectsMaster, 'nl', { user: { _id: pro, id: String(pro), role: 'professional' }, query: { search: 'loodgieter' } });
     expect(JSON.stringify(own)).toContain('Leak repair');
     expect(JSON.stringify(own)).not.toContain('Tuinhuis plaatsen');
-    for (const q of ['lekken', 'loodgieter']) {
+    for (const q of ['lekken', 'loodgieter', 'plumbing']) {
       const bookings = await call(getMyBookings, 'nl', { user: { _id: String(pro), role: 'professional' }, query: { search: q } });
       expect(JSON.stringify(bookings)).toContain('BK-1');
     }

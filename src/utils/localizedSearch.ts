@@ -24,10 +24,10 @@ const MAX_TEXTS = 1_000;
 
 export const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-const plain = (value: string): string => value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+const plain = (value: string): string => value.normalize('NFD').replace(/\p{M}/gu, '').replace(/[’‘]/g, "'").toLowerCase();
 
 const ACCENTS: Record<string, string> = {
-  a: 'aàáâãäå', c: 'cç', e: 'eèéêë', i: 'iìíîï', n: 'nñ', o: 'oòóôõö', u: 'uùúûü', y: 'yýÿ',
+  a: 'aàáâãäå', c: 'cç', e: 'eèéêë', i: 'iìíîï', n: 'nñ', o: 'oòóôõö', u: 'uùúûü', y: 'yýÿ', "'": "'’‘",
 };
 
 /** Case and accent insensitive "contains": "electricite" finds "Électricité". */
@@ -79,3 +79,46 @@ export const localizedAlternatives = (
   ...(matches.names.length > 0 ? (fields.names || []).map((field) => ({ [field]: { $in: matches.names } })) : []),
   ...(matches.texts.length > 0 ? (fields.texts || []).map((field) => ({ [field]: { $in: matches.texts } })) : []),
 ];
+
+/** Towns with a different name in Dutch, French or English. */
+const CITY_NAMES: readonly string[][] = [
+  ['Brussel', 'Bruxelles', 'Brussels'], ['Antwerpen', 'Anvers', 'Antwerp'], ['Gent', 'Gand', 'Ghent'],
+  ['Brugge', 'Bruges'], ['Luik', 'Liège'], ['Leuven', 'Louvain'], ['Mechelen', 'Malines'], ['Namen', 'Namur'],
+  ['Bergen', 'Mons'], ['Kortrijk', 'Courtrai'], ['Oostende', 'Ostende', 'Ostend'], ['Doornik', 'Tournai'],
+  ['Aalst', 'Alost'], ['Ieper', 'Ypres'], ['Waver', 'Wavre'], ['Nijvel', 'Nivelles'], ['Aarlen', 'Arlon'],
+  ['Den Haag', 'La Haye', 'The Hague'], ['Rijsel', 'Lille'], ['Parijs', 'Paris'],
+];
+
+let countryNames: Array<{ code: string; names: string[] }> | null = null;
+const allCountries = () => {
+  if (countryNames) return countryNames;
+  const letters = Array.from({ length: 26 }, (_, index) => String.fromCharCode(65 + index));
+  const inLanguage = ['en', 'nl', 'fr'].map((language) => new Intl.DisplayNames([language], { type: 'region', fallback: 'none' }));
+  countryNames = letters.flatMap((first) => letters.map((second) => first + second)).flatMap((code) => {
+    const names = inLanguage.map((language) => language.of(code)).filter((name): name is string => Boolean(name));
+    return names.length > 0 ? [{ code, names }] : [];
+  });
+  return countryNames;
+};
+
+/** The typed place in the other languages: "Bruxelles" also gives "Brussel", "Belgique" also "België". */
+export const placeNames = (place: string): { names: string[]; countryCodes: string[] } => {
+  const typed = plain(place.trim());
+  if (typed.length < 3) return { names: [], countryCodes: [] };
+  const is = (name: string) => plain(name) === typed;
+  const cities = CITY_NAMES.filter((names) => names.some(is)).flat();
+  const countries = allCountries().filter((country) => country.names.some(is));
+  return {
+    names: Array.from(new Set([...cities, ...countries.flatMap((country) => country.names)])).filter((name) => !is(name)),
+    countryCodes: countries.map((country) => country.code),
+  };
+};
+
+/** `$or` alternatives that find a typed place in the given fields, in any of the languages. */
+export const placeAlternatives = (place: string, fields: string[], countryField: string): Array<Record<string, unknown>> => {
+  const { names, countryCodes } = placeNames(place);
+  return [
+    ...[place, ...names].flatMap((name) => [...fields, countryField].map((field) => ({ [field]: accentInsensitiveRegex(name) }))),
+    ...(countryCodes.length > 0 ? [{ [countryField]: new RegExp(`^(${countryCodes.join('|')})$`, 'i') }] : []),
+  ];
+};

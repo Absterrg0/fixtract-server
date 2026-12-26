@@ -63,9 +63,7 @@ import { withSignedProjectMediaList } from "../../utils/projectMedia";
 import { getCountryCode } from "../../utils/geocoding";
 import { getCheckoutCommissionPercent } from "../../utils/checkoutCommission";
 import { publicProjectPricingView, viewerSeesBasePricing } from "../../utils/customerPriceView";
-import { findLocalizedMatches, localizedAlternatives } from "../../utils/localizedSearch";
-
-const escapeSearchRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+import { accentInsensitiveRegex, findLocalizedMatches, localizedAlternatives, placeAlternatives, placeNames } from "../../utils/localizedSearch";
 
 const SEARCH_BATCH_SIZE = 500;
 const aggregateProjectRatingsInBatches = async (ids: any[]) => {
@@ -270,7 +268,7 @@ async function searchProfessionals(
 
     // Search query - search in name, company name, and service categories
     if (query && query.trim()) {
-      const searchRegex = new RegExp(escapeSearchRegex(query.trim()), "i");
+      const searchRegex = accentInsensitiveRegex(query);
       filter.$or = [
         { name: searchRegex },
         { username: searchRegex },
@@ -285,14 +283,8 @@ async function searchProfessionals(
 
     // Location filter - exact match first, then broader match
     if (location && location.trim()) {
-      const locationRegex = new RegExp(escapeSearchRegex(location.trim()), "i");
       filter.$and = filter.$and || [];
-      filter.$and.push({
-        $or: [
-          { "businessInfo.city": locationRegex },
-          { "businessInfo.country": locationRegex },
-        ],
-      });
+      filter.$and.push({ $or: placeAlternatives(location, ["businessInfo.city"], "businessInfo.country") });
     }
 
     // Price range filter
@@ -313,8 +305,6 @@ async function searchProfessionals(
     }
 
     // Execute query with pagination
-    console.log('[SEARCH] Professional filter:', JSON.stringify(filter, null, 2));
-
     const levelConfig = await getCachedLevelConfig();
     const boostByLevel = new Map<string, number>();
     for (const lvl of levelConfig.levels) {
@@ -530,7 +520,7 @@ async function searchProjects(
 
     // Search query - search in title, description, category, and service
     if (query && query.trim()) {
-      const searchRegex = new RegExp(escapeSearchRegex(query.trim()), "i");
+      const searchRegex = accentInsensitiveRegex(query);
       filter.$or = [
         { title: searchRegex },
         { description: searchRegex },
@@ -647,14 +637,13 @@ async function searchProjects(
 
     const locationParts = [
       locationValue,
+      ...placeNames(locationValue).names.map(normalizeValue),
       customerAddressValue,
       customerCityValue,
       customerStateValue,
       customerCountryValue,
     ].filter(Boolean);
     // Execute query with pagination and populate professional info
-    console.log('[SEARCH] Project filter:', JSON.stringify(filter, null, 2));
-
     const baseQuery = Project.find(filter).select(CANDIDATE_PROJECTION).sort({ createdAt: -1, _id: 1 });
 
     let projects: any[] = [];
@@ -1317,7 +1306,7 @@ export const autocomplete = async (req: Request, res: Response) => {
       return res.json({ suggestions: [] });
     }
 
-    const searchRegex = new RegExp(escapeSearchRegex(q.trim()), "i");
+    const searchRegex = accentInsensitiveRegex(q);
     const locale = contentLocaleOf(req);
 
     if (type === "professionals") {
