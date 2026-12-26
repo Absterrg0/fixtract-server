@@ -98,7 +98,8 @@ const payoutLeft = (row: any): number => {
 const refusedReversals = (row: any, booking: any): { kept: number; heldBack: number } => {
   const milestone = typeof row.milestoneIndex === 'number' ? booking?.milestonePayments?.[row.milestoneIndex] : null;
   const final = booking?.payment;
-  const heldBackFrom = row.status === 'partially_refunded' && final?.transferredAt && getTransferStatus(final) === 'succeeded'
+  // A share refunded in full is not in the final payout, which then holds nothing back.
+  const heldBackFrom = row.status === 'partially_refunded' && num(row.professionalPayoutAfterRefund) > 0 && final?.transferredAt && getTransferStatus(final) === 'succeeded'
     && num(final.professionalPayoutVat) > 0 ? new Date(final.transferredAt).getTime() : -Infinity;
   const gross = num(milestone?.payoutGross);
   const netShare = gross > 0 ? 1 - num(milestone.payoutVat) / gross : 1;

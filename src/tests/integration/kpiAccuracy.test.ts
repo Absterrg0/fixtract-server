@@ -239,6 +239,18 @@ describeDb('KPI accuracy', () => {
     expect(await summary()).toMatchObject({ grossRevenue: 2000, platformRevenue: 200, vatPaidOut: 367.5, platformVat: 42 });
     const stats = (await call(getProfessionalDashboardStats, { user: { _id: pro }, query: { range: 'all' } })).body.data;
     expect(stats.kpis.revenueNet).toBe(1750);
+
+    // The whole share of the first milestone refunded: the final payout leaves
+    // that milestone out, so the professional still has the refused 1,089.
+    await Booking.collection.updateOne({ _id: work._id }, { $set: {
+      'milestonePayments.0.payoutReversalFailures.0.amount': 108900, 'payment.professionalPayoutVat': 189,
+    } });
+    await Payment.collection.updateOne({ booking: work._id, milestoneIndex: 0 }, { $set: {
+      professionalPayoutAfterRefund: 0, 'refunds.0.amount': 1089, 'refunds.0.netAmount': 900, 'refunds.0.vatAmount': 189,
+    } });
+    expect(await summary()).toMatchObject({ vatPaidOut: 378 });
+    const whole = (await call(getProfessionalDashboardStats, { user: { _id: pro }, query: { range: 'all' } })).body.data;
+    expect(whole.kpis.revenueNet).toBe(1800);
   });
 
   it('keeps the commission when a part is refunded before the payout', async () => {
