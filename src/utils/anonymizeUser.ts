@@ -19,6 +19,7 @@ import Notification from "../models/notification";
 import Payment from "../models/payment";
 import PointTransaction from "../models/pointTransaction";
 import ProfileView from "../models/profileView";
+import ProjectView from "../models/projectView";
 import Project from "../models/project";
 import Referral from "../models/referral";
 import SupportMeetingNotification from "../models/supportMeetingNotification";
@@ -2254,6 +2255,9 @@ const redactAncillaryData = async (
       ],
     }, { session }),
     () => ProfileView.deleteMany({
+      $or: [{ professional: userId }, { viewer: userId }],
+    }, { session }),
+    () => ProjectView.deleteMany({
       $or: [{ professional: userId }, { viewer: userId }],
     }, { session }),
     () => EmailLog.updateMany(

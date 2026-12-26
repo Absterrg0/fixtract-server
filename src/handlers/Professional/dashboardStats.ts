@@ -4,9 +4,14 @@ import Booking from '../../models/booking';
 import Favorite from '../../models/favorite';
 import WarrantyClaim from '../../models/warrantyClaim';
 import ProfileView from '../../models/profileView';
+import Project from '../../models/project';
+import { ACCEPTED_STATUSES, BOOKED_STATUSES, QUOTATION_SENT_EXPR, QUOTE_REQUEST_EXPR } from '../../utils/bookingOrigin';
 import { escapeCsv } from '../../utils/csv';
-import { buildSettledTransferExpression } from '../../utils/paymentSafety';
 import { maskAnonymizedUser } from '../../utils/accountAnonymity';
+import { loadProfessionalPayments, professionalEarnings, refundedInRange } from '../../utils/paymentRevenue';
+import { loadProjectBookingRate } from '../../utils/projectBookingRate';
+
+const round2 = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
 
 type RangeKey = 'month' | '3months' | '12months' | 'all';
 
@@ -49,139 +54,77 @@ export const getProfessionalDashboardStats = async (req: Request, res: Response)
       : 'all';
     const startDate = resolveRangeStart(range);
 
-    const dateFilter = startDate ? { createdAt: { $gte: startDate } } : {};
-    const baseMatch: any = { professional: professionalId, ...dateFilter };
+    const now = new Date();
+    const createdInRange = startDate ? { createdAt: { $gte: startDate } } : {};
 
-    const activeStatuses = ['booked', 'in_progress', 'professional_completed', 'completed'];
-    const settledPayoutMatch = { $expr: buildSettledTransferExpression('payment') };
-    const settledPayoutExpression = buildSettledTransferExpression('payment');
+    // Older project bookings name their professional only through the project.
+    const projectIds = await Project.find({ professionalId: String(userId) }).distinct('_id');
+    const owned = { $or: [{ professional: professionalId }, { professional: null, project: { $in: projectIds } }] };
+    const bookingMatch = { $and: [owned, createdInRange] };
+    const countIf = (...conditions: unknown[]) => ({ $sum: { $cond: [{ $and: conditions }, 1, 0] } });
+    const breakdownFields = {
+      bookingIds: { $push: '$_id' },
+      bookings: { $sum: 1 },
+      completed: countIf({ $eq: ['$status', 'completed'] }),
+    };
 
     const [
-      totalBookings,
-      allBookingsCount,
-      completedBookings,
-      cancelledBookings,
-      quotedBookings,
-      acceptedQuoteBookings,
-      revenueAgg,
-      refundsAgg,
+      bookingCounts,
+      payments,
       warrantyClaims,
       favoritesCount,
-      monthlyRevenue,
       views,
+      projectRate,
       overdueAgg,
-      serviceBreakdown,
-      projectBreakdown,
+      serviceRows,
+      projectRows,
     ] = await Promise.all([
-      Booking.countDocuments({ ...baseMatch, status: { $in: activeStatuses } }),
-      Booking.countDocuments(baseMatch),
-      Booking.countDocuments({ ...baseMatch, status: 'completed' }),
-      Booking.countDocuments({ ...baseMatch, status: 'cancelled' }),
-      Booking.countDocuments({
-        ...baseMatch,
-        $or: [
-          { 'quoteVersions.0': { $exists: true } },
-          { 'quote.amount': { $gt: 0 } },
-        ],
-      }),
-      Booking.countDocuments({
-        ...baseMatch,
-        status: { $in: ['quote_accepted', 'payment_pending', 'booked', 'in_progress', 'professional_completed', 'completed'] },
-        $or: [
-          { 'quoteVersions.0': { $exists: true } },
-          { 'quote.amount': { $gt: 0 } },
-        ],
-      }),
       Booking.aggregate([
-        {
-          $match: {
-            professional: professionalId,
-            'payment.status': 'completed',
-            ...settledPayoutMatch,
-          },
-        },
-        {
-          $addFields: {
-            _paymentAt: {
-              $ifNull: [
-                '$payment.paidAt',
-                { $ifNull: ['$payment.capturedAt', { $ifNull: ['$payment.authorizedAt', '$createdAt'] }] },
-              ],
-            },
-          },
-        },
-        ...(startDate ? [{ $match: { _paymentAt: { $gte: startDate } } }] : []),
+        { $match: bookingMatch },
+        { $project: { status: 1, request: QUOTE_REQUEST_EXPR, quoted: QUOTATION_SENT_EXPR } },
         {
           $group: {
             _id: null,
-            gross: { $sum: { $ifNull: ['$payment.amount', 0] } },
-            net: { $sum: { $ifNull: ['$payment.professionalPayout', 0] } },
-            count: { $sum: 1 },
+            booked: countIf({ $in: ['$status', BOOKED_STATUSES] }),
+            completed: countIf({ $eq: ['$status', 'completed'] }),
+            cancelled: countIf({ $eq: ['$status', 'cancelled'] }),
+            quoted: countIf('$quoted'),
+            accepted: countIf('$quoted', { $in: ['$status', ACCEPTED_STATUSES] }),
+            requests: countIf('$request'),
+            requestsQuoted: countIf('$request', '$quoted'),
+            requestsAccepted: countIf('$request', '$quoted', { $in: ['$status', ACCEPTED_STATUSES] }),
+            requestsCompleted: countIf('$request', '$quoted', { $eq: ['$status', 'completed'] }),
           },
         },
       ]),
-      Booking.aggregate([
-        { $match: { ...baseMatch, 'cancellation.refundAmount': { $gt: 0 } } },
-        { $group: { _id: null, total: { $sum: '$cancellation.refundAmount' } } },
-      ]),
-      WarrantyClaim.countDocuments({ professional: professionalId, ...(startDate ? { createdAt: { $gte: startDate } } : {}) }),
+      loadProfessionalPayments(professionalId),
+      WarrantyClaim.countDocuments({ professional: professionalId, ...createdInRange }),
+      // A customer can save the professional or one of their projects.
       Favorite.countDocuments({
-        targetType: 'professional',
-        targetId: professionalId,
-        ...(startDate ? { createdAt: { $gte: startDate } } : {}),
+        $or: [
+          { targetType: 'professional', targetId: professionalId },
+          { targetType: 'project', targetId: { $in: projectIds } },
+        ],
+        ...createdInRange,
+      }),
+      ProfileView.countDocuments({ professional: professionalId, ...createdInRange }),
+      loadProjectBookingRate({
+        from: startDate ?? new Date(0),
+        to: now,
+        viewMatch: { professional: professionalId },
+        bookingMatch: owned,
       }),
       Booking.aggregate([
         {
           $match: {
-            professional: professionalId,
-            'payment.status': 'completed',
-            ...settledPayoutMatch,
+            $and: [bookingMatch, {
+              status: 'completed',
+              actualEndDate: { $ne: null },
+              scheduledExecutionEndDate: { $ne: null },
+            }],
           },
         },
-        {
-          $addFields: {
-            _paymentAt: {
-              $ifNull: [
-                '$payment.paidAt',
-                { $ifNull: ['$payment.capturedAt', { $ifNull: ['$payment.authorizedAt', '$createdAt'] }] },
-              ],
-            },
-          },
-        },
-        ...(startDate ? [{ $match: { _paymentAt: { $gte: startDate } } }] : []),
-        {
-          $group: {
-            _id: {
-              $dateToString: {
-                format: '%Y-%m',
-                date: '$_paymentAt',
-              },
-            },
-            revenue: { $sum: { $ifNull: ['$payment.professionalPayout', 0] } },
-            bookings: { $sum: 1 },
-          },
-        },
-        { $sort: { _id: 1 } },
-      ]),
-      ProfileView.countDocuments({
-        professional: professionalId,
-        ...(startDate ? { createdAt: { $gte: startDate } } : {}),
-      }),
-      Booking.aggregate([
-        {
-          $match: {
-            professional: professionalId,
-            status: 'completed',
-            actualEndDate: { $ne: null },
-            scheduledExecutionEndDate: { $ne: null },
-            ...(startDate ? { createdAt: { $gte: startDate } } : {}),
-          },
-        },
-        {
-          $project: {
-            overdueMs: { $subtract: ['$actualEndDate', '$scheduledExecutionEndDate'] },
-          },
-        },
+        { $project: { overdueMs: { $subtract: ['$actualEndDate', '$scheduledExecutionEndDate'] } } },
         {
           $group: {
             _id: null,
@@ -192,95 +135,62 @@ export const getProfessionalDashboardStats = async (req: Request, res: Response)
         },
       ]),
       Booking.aggregate([
-        {
-          $match: {
-            professional: professionalId,
-            'rfqData.serviceType': { $exists: true, $ne: null },
-            ...(startDate ? { createdAt: { $gte: startDate } } : {}),
-          },
-        },
-        {
-          $group: {
-            _id: '$rfqData.serviceType',
-            bookings: { $sum: 1 },
-            revenue: {
-              $sum: {
-                $cond: [
-                  { $and: [{ $eq: ['$payment.status', 'completed'] }, settledPayoutExpression] },
-                  { $ifNull: ['$payment.professionalPayout', 0] },
-                  0,
-                ],
-              },
-            },
-            completed: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] } },
-          },
-        },
-        { $sort: { revenue: -1 } },
-        { $limit: 10 },
+        { $match: { $and: [bookingMatch, { 'rfqData.serviceType': { $exists: true, $ne: null } }] } },
+        { $group: { _id: '$rfqData.serviceType', ...breakdownFields } },
       ]),
       Booking.aggregate([
+        { $match: { $and: [bookingMatch, { project: { $exists: true, $ne: null } }] } },
+        { $group: { _id: '$project', ...breakdownFields } },
+        { $lookup: { from: 'projects', localField: '_id', foreignField: '_id', as: 'projectInfo' } },
         {
-          $match: {
-            professional: professionalId,
-            project: { $exists: true, $ne: null },
-            ...(startDate ? { createdAt: { $gte: startDate } } : {}),
-          },
+          $addFields: { title: { $ifNull: [{ $arrayElemAt: ['$projectInfo.title', 0] }, 'Untitled'] } },
         },
-        {
-          $group: {
-            _id: '$project',
-            bookings: { $sum: 1 },
-            revenue: {
-              $sum: {
-                $cond: [
-                  { $and: [{ $eq: ['$payment.status', 'completed'] }, settledPayoutExpression] },
-                  { $ifNull: ['$payment.professionalPayout', 0] },
-                  0,
-                ],
-              },
-            },
-            completed: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] } },
-          },
-        },
-        {
-          $lookup: {
-            from: 'projects',
-            localField: '_id',
-            foreignField: '_id',
-            as: 'projectInfo',
-          },
-        },
-        {
-          $project: {
-            _id: 0,
-            projectId: '$_id',
-            title: { $ifNull: [{ $arrayElemAt: ['$projectInfo.title', 0] }, 'Untitled'] },
-            bookings: 1,
-            revenue: 1,
-            completed: 1,
-          },
-        },
-        { $sort: { revenue: -1 } },
-        { $limit: 10 },
+        { $project: { projectInfo: 0 } },
       ]),
     ]);
 
-    const gross = revenueAgg[0]?.gross || 0;
-    const net = revenueAgg[0]?.net || 0;
-    const paidCount = revenueAgg[0]?.count || 0;
-    const refundTotal = refundsAgg[0]?.total || 0;
+    const counts = bookingCounts[0] || {};
+    const count = (key: string): number => Number(counts[key]) || 0;
 
-    const conversionRate = quotedBookings > 0
-      ? Math.round((acceptedQuoteBookings / quotedBookings) * 100)
-      : 0;
+    // Every charge of the ledger counts, so a milestone booking adds up all
+    // its milestones and the extra costs the customer paid.
+    const netByBooking = new Map<string, number>();
+    const months = new Map<string, { revenue: number; bookings: Set<string> }>();
+    const paidBookings = new Set<string>();
+    let gross = 0;
+    let net = 0;
+    let refundTotal = 0;
+    for (const payment of payments) {
+      refundTotal += refundedInRange(payment, startDate, now);
+      const earned = professionalEarnings(payment);
+      if (!(earned.gross > 0 || earned.net > 0)) continue;
+      const bookingId = String(payment.booking);
+      netByBooking.set(bookingId, (netByBooking.get(bookingId) || 0) + earned.net);
+      if (!earned.receivedAt || (startDate && earned.receivedAt < startDate)) continue;
+      gross += earned.gross;
+      net += earned.net;
+      paidBookings.add(bookingId);
+      const month = earned.receivedAt.toISOString().slice(0, 7);
+      const entry = months.get(month) ?? { revenue: 0, bookings: new Set<string>() };
+      entry.revenue += earned.net;
+      entry.bookings.add(bookingId);
+      months.set(month, entry);
+    }
+    const monthlyRevenue = Array.from(months, ([month, entry]) => ({
+      month,
+      revenue: round2(entry.revenue),
+      bookings: entry.bookings.size,
+    })).sort((a, b) => a.month.localeCompare(b.month));
+    const topByRevenue = (rows: any[]) => rows
+      .map((row) => ({
+        ...row,
+        revenue: round2(row.bookingIds.reduce((total: number, id: unknown) => total + (netByBooking.get(String(id)) || 0), 0)),
+      }))
+      .sort((a, b) => b.revenue - a.revenue || b.bookings - a.bookings)
+      .slice(0, 10);
 
-    const avgBookingValue = paidCount > 0
-      ? Math.round((gross / paidCount) * 100) / 100
-      : 0;
-
-    const bookingRate = views > 0
-      ? Math.round((totalBookings / views) * 1000) / 10
-      : 0;
+    const conversionRate = count('quoted') > 0 ? Math.round((count('accepted') / count('quoted')) * 100) : 0;
+    const avgBookingValue = paidBookings.size > 0 ? round2(gross / paidBookings.size) : 0;
 
     const completedWithDeadline = overdueAgg[0]?.completedWithDeadline || 0;
     const overdueCount = overdueAgg[0]?.overdueCount || 0;
@@ -297,46 +207,44 @@ export const getProfessionalDashboardStats = async (req: Request, res: Response)
       data: {
         range,
         kpis: {
-          totalBookings,
-          completedBookings,
-          cancelledBookings,
-          quotesSent: quotedBookings,
-          quotesAccepted: acceptedQuoteBookings,
+          totalBookings: count('booked'),
+          completedBookings: count('completed'),
+          cancelledBookings: count('cancelled'),
+          quotesSent: count('quoted'),
+          quotesAccepted: count('accepted'),
           conversionRate,
-          revenueGross: Math.round(gross * 100) / 100,
-          revenueNet: Math.round(net * 100) / 100,
+          revenueGross: round2(gross),
+          revenueNet: round2(net),
           avgBookingValue,
-          refundTotal: Math.round(refundTotal * 100) / 100,
+          refundTotal: round2(refundTotal),
           warrantyClaims,
           favorites: favoritesCount,
           views,
-          bookingRate,
+          projectViews: projectRate?.viewed ?? 0,
+          // Null until project page views have been recorded.
+          bookingRate: projectRate?.rate ?? null,
           overdueRate,
           avgOverdueDays,
         },
         funnel: {
-          rfq: allBookingsCount,
-          quoted: quotedBookings,
-          accepted: acceptedQuoteBookings,
-          completed: completedBookings,
+          rfq: count('requests'),
+          quoted: count('requestsQuoted'),
+          accepted: count('requestsAccepted'),
+          completed: count('requestsCompleted'),
         },
-        monthlyRevenue: monthlyRevenue.map((m: any) => ({
-          month: m._id,
-          revenue: Math.round((m.revenue || 0) * 100) / 100,
-          bookings: m.bookings || 0,
+        monthlyRevenue,
+        serviceBreakdown: topByRevenue(serviceRows).map((row) => ({
+          service: row._id,
+          bookings: row.bookings,
+          revenue: row.revenue,
+          completed: row.completed,
         })),
-        serviceBreakdown: serviceBreakdown.map((s: any) => ({
-          service: s._id,
-          bookings: s.bookings || 0,
-          revenue: Math.round((s.revenue || 0) * 100) / 100,
-          completed: s.completed || 0,
-        })),
-        projectBreakdown: projectBreakdown.map((p: any) => ({
-          projectId: p.projectId?.toString(),
-          title: p.title,
-          bookings: p.bookings || 0,
-          revenue: Math.round((p.revenue || 0) * 100) / 100,
-          completed: p.completed || 0,
+        projectBreakdown: topByRevenue(projectRows).map((row) => ({
+          projectId: String(row._id),
+          title: row.title,
+          bookings: row.bookings,
+          revenue: row.revenue,
+          completed: row.completed,
         })),
       },
     });

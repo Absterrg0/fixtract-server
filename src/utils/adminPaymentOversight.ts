@@ -13,7 +13,7 @@ const num = (value: unknown): number | null => {
 };
 
 /** Refund rows that returned cash (legacy rows without a status count). */
-const cashRefunds = (row: any): any[] => (Array.isArray(row?.refunds) ? row.refunds : [])
+export const cashRefunds = (row: any): any[] => (Array.isArray(row?.refunds) ? row.refunds : [])
   .filter((refund: any) => refund && Number(refund.amount) > 0 && !['failed', 'canceled', 'pending', 'requires_action'].includes(refund.status));
 
 export type OversightRefundFigures = {
@@ -23,22 +23,25 @@ export type OversightRefundFigures = {
   refundedVatAmount: number;
 };
 
-export const oversightRefundFigures = (row: any): OversightRefundFigures => {
-  const refunds = cashRefunds(row);
+/** VAT part of one refund: the recorded split, else pro rata to the charge it returned. */
+export const refundVatAmount = (refund: any, row: any): number => {
+  const recorded = num(refund.vatAmount);
+  if (recorded != null) return recorded;
+  const amount = Number(refund.amount) || 0;
+  if (refund.kind === 'extra_cost') {
+    const extraTotal = num(row?.extraCostAmount) ?? 0;
+    return extraTotal > 0 ? amount * (num(row?.extraCostVatAmount) ?? 0) / extraTotal : 0;
+  }
   const net = num(row?.netAmount) ?? 0;
   const vat = num(row?.vatAmount) ?? 0;
-  const extraTotal = num(row?.extraCostAmount) ?? 0;
-  const extraVat = num(row?.extraCostVatAmount) ?? 0;
-  const vatOf = (refund: any): number => {
-    const recorded = num(refund.vatAmount);
-    if (recorded != null) return recorded;
-    const amount = Number(refund.amount) || 0;
-    if (refund.kind === 'extra_cost') return extraTotal > 0 ? amount * extraVat / extraTotal : 0;
-    return net + vat > 0 ? amount * vat / (net + vat) : 0;
-  };
+  return net + vat > 0 ? amount * vat / (net + vat) : 0;
+};
+
+export const oversightRefundFigures = (row: any): OversightRefundFigures => {
+  const refunds = cashRefunds(row);
   return {
     refundedTotal: money(refunds.reduce((sum, refund) => sum + (Number(refund.amount) || 0), 0)),
-    refundedVatAmount: money(refunds.reduce((sum, refund) => sum + vatOf(refund), 0)),
+    refundedVatAmount: money(refunds.reduce((sum, refund) => sum + refundVatAmount(refund, row), 0)),
   };
 };
 
@@ -47,7 +50,7 @@ export const oversightRefundFigures = (row: any): OversightRefundFigures => {
  * current checkout's payoutVat on booking.payment, an earlier milestone's on
  * its milestone entry. Null while that payout has not been transferred.
  */
-const professionalPayoutVat = (row: any, booking: any): number | null => {
+export const professionalPayoutVat = (row: any, booking: any): number | null => {
   const index = typeof row?.milestoneIndex === 'number' ? row.milestoneIndex : null;
   const payment = booking?.payment || {};
   const sameCheckout = row?.stripePaymentIntentId && payment.stripePaymentIntentId
