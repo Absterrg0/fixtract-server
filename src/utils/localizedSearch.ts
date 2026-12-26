@@ -24,18 +24,22 @@ const MAX_TEXTS = 1_000;
 
 export const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-const plain = (value: string): string => value.normalize('NFD').replace(/\p{M}/gu, '').replace(/[’‘]/g, "'").toLowerCase();
+/** Lower case without accents, to compare two texts. */
+export const plain = (value: string): string => value.normalize('NFD').replace(/\p{M}/gu, '').replace(/[’‘]/g, "'").toLowerCase();
 
 const ACCENTS: Record<string, string> = {
   a: 'aàáâãäå', c: 'cç', e: 'eèéêë', i: 'iìíîï', n: 'nñ', o: 'oòóôõö', u: 'uùúûü', y: 'yýÿ', "'": "'’‘",
 };
 
+const accentPattern = (text: string): string =>
+  Array.from(plain(text.trim()), (letter) => (ACCENTS[letter] ? `[${ACCENTS[letter]}]` : escapeRegExp(letter))).join('');
+
 /** Case and accent insensitive "contains": "electricite" finds "Électricité". */
-export const accentInsensitiveRegex = (query: string): RegExp =>
-  new RegExp(
-    Array.from(plain(query.trim()), (letter) => (ACCENTS[letter] ? `[${ACCENTS[letter]}]` : escapeRegExp(letter))).join(''),
-    'i'
-  );
+export const accentInsensitiveRegex = (query: string): RegExp => new RegExp(accentPattern(query), 'i');
+
+/** The same for a whole word: "Mons" finds "7000 Mons", not "Simonsstraat". */
+export const wholeWordRegex = (word: string): RegExp =>
+  new RegExp(`(^|[^a-zà-ÿ])${accentPattern(word)}($|[^a-zà-ÿ])`, 'i');
 
 const NO_MATCHES = { names: [], texts: [] };
 
@@ -114,11 +118,28 @@ export const placeNames = (place: string): { names: string[]; countryCodes: stri
   };
 };
 
-/** `$or` alternatives that find a typed place in the given fields, in any of the languages. */
-export const placeAlternatives = (place: string, fields: string[], countryField: string): Array<Record<string, unknown>> => {
+const placeMatch = (place: string, fields: string[], countryField: string): Array<Record<string, unknown>> => {
   const { names, countryCodes } = placeNames(place);
+  const patterns = [accentInsensitiveRegex(place), ...names.map(wholeWordRegex)];
   return [
-    ...[place, ...names].flatMap((name) => [...fields, countryField].map((field) => ({ [field]: accentInsensitiveRegex(name) }))),
+    ...patterns.flatMap((pattern) => [...fields, countryField].map((field) => ({ [field]: pattern }))),
     ...(countryCodes.length > 0 ? [{ [countryField]: new RegExp(`^(${countryCodes.join('|')})$`, 'i') }] : []),
+  ];
+};
+
+/**
+ * `$or` alternatives that find a place in the given fields, in any of the
+ * languages. A picked suggestion ("Gent, Oost-Vlaanderen, België") names the
+ * town first and the country last; records without a country match on the town.
+ */
+export const placeAlternatives = (place: string, fields: string[], countryField: string): Array<Record<string, unknown>> => {
+  const parts = place.split(',').map((part) => part.trim()).filter(Boolean);
+  if (parts.length < 2) return placeMatch(place, fields, countryField);
+  return [
+    ...placeMatch(place, fields, countryField),
+    { $and: [
+      { $or: placeMatch(parts[0], fields, countryField) },
+      { $or: [...placeMatch(parts[parts.length - 1], fields, countryField), { [countryField]: { $in: [null, ''] } }] },
+    ] },
   ];
 };

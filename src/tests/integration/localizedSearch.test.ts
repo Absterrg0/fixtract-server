@@ -19,7 +19,7 @@ import { getProjectsMaster } from '../../handlers/Project';
 import { autocomplete, search } from '../../handlers/Search';
 import { SERVICE_NAMES } from '../../i18n/catalogNames';
 import { contentTextHash } from '../../utils/contentTranslation/texts';
-import { accentInsensitiveRegex, placeNames } from '../../utils/localizedSearch';
+import { accentInsensitiveRegex, placeNames, wholeWordRegex } from '../../utils/localizedSearch';
 
 const testUri = process.env.FIXERA_TEST_MONGODB_URI;
 const describeDb = testUri && /test/i.test(testUri) ? describe : describe.skip;
@@ -130,9 +130,24 @@ describeDb('search in the selected language', () => {
     const names = async (locale: string, loc: string) =>
       (await call(search, locale, { query: { type: 'professionals', loc } })).results.map((professional: any) => professional.username);
     for (const loc of ['Bruxelles', 'Brussel', 'brussels', 'Belgique', 'België']) expect(await names('fr', loc)).toEqual(['jan']);
-    expect(await names('fr', 'Gand')).toEqual([]);
+    // A picked suggestion, and the "city, country" of a saved address.
+    for (const loc of ['Brussel, Brussels Hoofdstedelijk Gewest, België', 'Bruxelles, Belgique', 'Brussels, BE']) expect(await names('fr', loc)).toEqual(['jan']);
+    for (const loc of ['Gand', 'Gent, Oost-Vlaanderen, België', 'Brussel, Nederland']) expect(await names('fr', loc)).toEqual([]);
     expect(placeNames('Belgie')).toMatchObject({ countryCodes: ['BE'], names: ['Belgium', 'Belgique'] });
     expect(placeNames('Meidoorn 8')).toEqual({ names: [], countryCodes: [] });
+  });
+
+  it('finds a typed place of a project and of a booking without its accents', async () => {
+    await Project.collection.updateOne({ _id: plumbing }, { $set: { distance: { address: 'Rue Haute 1, 4000 Liège, Belgique' } } });
+    await Booking.collection.updateOne({ bookingNumber: 'BK-1' }, { $set: { location: { address: 'Rue Haute 1', city: 'Liège', country: 'BE' } } });
+    for (const loc of ['Liege', 'Luik', 'belgie']) {
+      const { results } = await call(search, 'nl', { query: { type: 'projects', loc } });
+      expect(results.map((project: any) => project.title)).toEqual(['Leak repair']);
+      const bookings = await call(getMyBookings, 'nl', { user: { _id: String(customer), role: 'customer' }, query: { addressFilter: loc } });
+      expect(JSON.stringify(bookings)).toContain('BK-1');
+    }
+    expect(wholeWordRegex('Mons').test('7000 Mons, België')).toBe(true);
+    expect(wholeWordRegex('Mons').test('Simonsstraat')).toBe(false);
   });
 
   it('finds the professional’s own projects and bookings', async () => {

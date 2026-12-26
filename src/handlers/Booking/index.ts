@@ -72,7 +72,7 @@ import type { ICheckoutSchedule } from '../../models/checkoutSession';
 import { CHECKOUT_SLOT_UNAVAILABLE_MESSAGE } from '../Stripe/checkoutPromotion';
 import { startCheckoutSession, populateCheckoutBooking, findOpenCheckoutForCustomer, abandonCheckoutSession, CheckoutPaymentInProgressError } from '../../utils/checkoutSession';
 import { contentLocaleOf } from "../../utils/contentTranslation/localize";
-import { accentInsensitiveRegex, findLocalizedMatches, localizedAlternatives, placeAlternatives } from "../../utils/localizedSearch";
+import { accentInsensitiveRegex, escapeRegExp, findLocalizedMatches, localizedAlternatives, placeAlternatives } from "../../utils/localizedSearch";
 
 /** When VAT logic returns RFQ, customer may opt in to book at the standard rate instead. */
 const applyProceedAtStandardVatIfRequested = (
@@ -1584,8 +1584,7 @@ export const getMyBookings = async (req: Request, res: Response, next: NextFunct
     if (customerNameFilter && typeof customerNameFilter === 'string' && user.role === 'professional') {
       const trimmed = customerNameFilter.trim();
       if (trimmed.length >= 2) {
-        const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const regex = new RegExp(escaped, 'i');
+        const regex = accentInsensitiveRegex(trimmed);
         const matchingCustomerIds = await User.find({ role: 'customer', name: regex }).select('_id');
         if (matchingCustomerIds.length > 0) {
           otherAnd.push({
@@ -2649,8 +2648,7 @@ export const getMyPayments = async (req: Request, res: Response, next: NextFunct
       : typeof search === 'string' && search ? search : '';
     const trimmedSearch = searchRaw.trim().slice(0, 80);
     if (trimmedSearch) {
-      const escaped = trimmedSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(escaped, 'i');
+      const regex = new RegExp(escapeRegExp(trimmedSearch), 'i');
       const searchOr: Record<string, any>[] = [{ bookingNumber: regex }];
       if (/^[a-f\d]{24}$/i.test(trimmedSearch)) {
         searchOr.push({ booking: new mongoose.Types.ObjectId(trimmedSearch) });
@@ -2662,7 +2660,7 @@ export const getMyPayments = async (req: Request, res: Response, next: NextFunct
       if (bookingsByNumber.length > 0) {
         searchOr.push({ booking: { $in: bookingsByNumber.map((b: any) => b._id) } });
       }
-      const matchingProfessionals = await User.find({ role: 'professional', name: regex }).select('_id');
+      const matchingProfessionals = await User.find({ role: 'professional', name: accentInsensitiveRegex(trimmedSearch) }).select('_id');
       if (matchingProfessionals.length > 0) {
         searchOr.push({ professional: { $in: matchingProfessionals.map(p => p._id) } });
       }

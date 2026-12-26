@@ -63,7 +63,7 @@ import { withSignedProjectMediaList } from "../../utils/projectMedia";
 import { getCountryCode } from "../../utils/geocoding";
 import { getCheckoutCommissionPercent } from "../../utils/checkoutCommission";
 import { publicProjectPricingView, viewerSeesBasePricing } from "../../utils/customerPriceView";
-import { accentInsensitiveRegex, findLocalizedMatches, localizedAlternatives, placeAlternatives, placeNames } from "../../utils/localizedSearch";
+import { accentInsensitiveRegex, findLocalizedMatches, localizedAlternatives, placeAlternatives, placeNames, plain, wholeWordRegex } from "../../utils/localizedSearch";
 
 const SEARCH_BATCH_SIZE = 500;
 const aggregateProjectRatingsInBatches = async (ids: any[]) => {
@@ -554,7 +554,7 @@ async function searchProjects(
     };
 
     const normalizeValue = (value?: string | null) =>
-      value ? value.trim().toLowerCase() : "";
+      value ? plain(value.trim()) : "";
 
     const parseCoordinate = (value?: string) => {
       if (!value) return null;
@@ -577,9 +577,6 @@ async function searchProjects(
       return id && Types.ObjectId.isValid(id) ? id : null;
     };
 
-    const escapeRegExp = (value: string) =>
-      value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
     // Country gate shared by the geo and address-fallback branches: a
     // noBorders project serves only its own country. The customer value may be
     // a name ("belgium") or a code ("be"); both are accepted against the
@@ -600,13 +597,15 @@ async function searchProjects(
 
     // Address predicate shared by the non-geo branch and the geo fallback for
     // projects without geocoded coordinates (client bug list #20).
+    const translatedPlaces = placeNames(location || geographicArea || "").names.map(wholeWordRegex);
     const projectMatchesCustomerAddress = (project: any, parts: string[], customerCountryParam: string): boolean => {
       const distance = project.distance || {};
       if (!projectPassesCountryGate(distance, customerCountryParam)) return false;
       const projectAddress = normalizeValue(distance.address);
       if (!projectAddress) return false;
       if (parts.length === 0) return false;
-      return parts.some((part) => projectAddress.includes(part));
+      return parts.some((part) => projectAddress.includes(part))
+        || translatedPlaces.some((pattern) => pattern.test(projectAddress));
     };
 
     const customerLatValue = parseCoordinate(customerLat);
@@ -637,7 +636,6 @@ async function searchProjects(
 
     const locationParts = [
       locationValue,
-      ...placeNames(locationValue).names.map(normalizeValue),
       customerAddressValue,
       customerCityValue,
       customerStateValue,
@@ -683,7 +681,7 @@ async function searchProjects(
           mappedCountryCode && mappedCountryCode !== countryCodeUpper
             ? [countryCodeUpper, mappedCountryCode]
             : [countryCodeUpper];
-        const countryRegex = new RegExp(escapeRegExp(customerCountryValue), "i");
+        const countryRegex = accentInsensitiveRegex(customerCountryValue);
         // noBorders=true means "don't cross borders" (stay in same country)
         // noBorders=false means project can serve customers across borders
         geoPipeline.push({
@@ -735,7 +733,7 @@ async function searchProjects(
             locationExactMatch: {
               $eq: [
                 { $toLower: { $ifNull: ["$distance.address", ""] } },
-                locationValue,
+                (location || geographicArea || "").trim().toLowerCase(),
               ],
             },
           },
@@ -773,7 +771,7 @@ async function searchProjects(
                 { "distance.location": { $exists: false } },
                 { "distance.location.coordinates.1": { $exists: false } },
               ] },
-              { "distance.address": new RegExp(escapeRegExp(streetPart), "i") },
+              { "distance.address": accentInsensitiveRegex(streetPart) },
             ] } },
             { $project: CANDIDATE_PROJECTION },
             ...eligibleProjectOwnerStages(),
