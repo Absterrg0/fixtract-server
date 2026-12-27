@@ -1,6 +1,17 @@
 import { Request, Response } from 'express';
 import ServiceConfiguration from '../../models/serviceConfiguration';
 import { withArticle47ProfessionalQuestion, resolveArticle47Classification } from '../../utils/vatManagement';
+import { contentLocaleOf, loadContentTranslations } from '../../utils/contentTranslation/localize';
+import { collectServiceConfigurationTexts } from '../../utils/contentTranslation/texts';
+
+/**
+ * Translations of the catalogue texts in a response, for the project wizard.
+ * The original values stay in the response: they are what a project stores.
+ */
+const withTranslations = async (req: Request, texts: string[]) => {
+    const contentTranslations = await loadContentTranslations(texts, contentLocaleOf(req));
+    return contentTranslations ? { contentTranslations } : {};
+};
 
 /**
  * Get service configuration for professional based on category, service, and area of work
@@ -68,7 +79,8 @@ export const getServiceConfigurationForProfessional = async (req: Request, res: 
                 ...configObj,
                 pricingModels, // Array of pricing option names for Step1 dropdown
                 pricingOptions: configObj.pricingOptions || [] // Structured options for Step2
-            }
+            },
+            ...(await withTranslations(req, [...collectServiceConfigurationTexts(configObj), ...pricingModels]))
         });
     } catch (error: any) {
         res.status(500).json({
@@ -118,7 +130,8 @@ export const getDynamicFieldsForService = async (req: Request, res: Response) =>
             data: {
                 professionalInputFields: configuration.professionalInputFields,
                 projectTypes: configuration.projectTypes
-            }
+            },
+            ...(await withTranslations(req, collectServiceConfigurationTexts(configuration.toObject())))
         });
     } catch (error: any) {
         res.status(500).json({
@@ -207,7 +220,8 @@ export const getAreasOfWork = async (req: Request, res: Response) => {
 
         res.status(200).json({
             success: true,
-            data: validAreas.sort()
+            data: validAreas.sort(),
+            ...(await withTranslations(req, validAreas))
         });
     } catch (error: any) {
         res.status(500).json({

@@ -63,8 +63,7 @@ import { withSignedProjectMediaList } from "../../utils/projectMedia";
 import { getCountryCode } from "../../utils/geocoding";
 import { getCheckoutCommissionPercent } from "../../utils/checkoutCommission";
 import { publicProjectPricingView, viewerSeesBasePricing } from "../../utils/customerPriceView";
-
-const escapeSearchRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+import { accentInsensitiveRegex, addressInPlace, findLocalizedMatches, localizedAlternatives, placeAlternatives, plain } from "../../utils/localizedSearch";
 
 const SEARCH_BATCH_SIZE = 500;
 const aggregateProjectRatingsInBatches = async (ids: any[]) => {
@@ -269,25 +268,25 @@ async function searchProfessionals(
 
     // Search query - search in name, company name, and service categories
     if (query && query.trim()) {
-      const searchRegex = new RegExp(escapeSearchRegex(query.trim()), "i");
+      const searchRegex = accentInsensitiveRegex(query);
       filter.$or = [
         { name: searchRegex },
         { username: searchRegex },
         { "businessInfo.companyName": searchRegex },
         { serviceCategories: searchRegex },
+        ...localizedAlternatives(
+          await findLocalizedMatches(query, contentLocaleOf(res.req), { texts: false }),
+          { names: ["serviceCategories"] }
+        ),
       ];
     }
 
     // Location filter - exact match first, then broader match
     if (location && location.trim()) {
-      const locationRegex = new RegExp(escapeSearchRegex(location.trim()), "i");
       filter.$and = filter.$and || [];
-      filter.$and.push({
-        $or: [
-          { "businessInfo.city": locationRegex },
-          { "businessInfo.country": locationRegex },
-        ],
-      });
+      filter.$and.push({ $or: placeAlternatives(location, {
+        town: ["businessInfo.city"], country: "businessInfo.country", postcode: "businessInfo.postalCode",
+      }) });
     }
 
     // Price range filter
@@ -308,8 +307,6 @@ async function searchProfessionals(
     }
 
     // Execute query with pagination
-    console.log('[SEARCH] Professional filter:', JSON.stringify(filter, null, 2));
-
     const levelConfig = await getCachedLevelConfig();
     const boostByLevel = new Map<string, number>();
     for (const lvl of levelConfig.levels) {
@@ -525,12 +522,16 @@ async function searchProjects(
 
     // Search query - search in title, description, category, and service
     if (query && query.trim()) {
-      const searchRegex = new RegExp(escapeSearchRegex(query.trim()), "i");
+      const searchRegex = accentInsensitiveRegex(query);
       filter.$or = [
         { title: searchRegex },
         { description: searchRegex },
         { category: searchRegex },
         { service: searchRegex },
+        ...localizedAlternatives(
+          await findLocalizedMatches(query, contentLocaleOf(res.req)),
+          { names: ["category", "service"], texts: ["title", "description"] }
+        ),
       ];
     }
 
@@ -555,7 +556,7 @@ async function searchProjects(
     };
 
     const normalizeValue = (value?: string | null) =>
-      value ? value.trim().toLowerCase() : "";
+      value ? plain(value.trim()) : "";
 
     const parseCoordinate = (value?: string) => {
       if (!value) return null;
@@ -578,9 +579,6 @@ async function searchProjects(
       return id && Types.ObjectId.isValid(id) ? id : null;
     };
 
-    const escapeRegExp = (value: string) =>
-      value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
     // Country gate shared by the geo and address-fallback branches: a
     // noBorders project serves only its own country. The customer value may be
     // a name ("belgium") or a code ("be"); both are accepted against the
@@ -601,13 +599,14 @@ async function searchProjects(
 
     // Address predicate shared by the non-geo branch and the geo fallback for
     // projects without geocoded coordinates (client bug list #20).
-    const projectMatchesCustomerAddress = (project: any, parts: string[], customerCountryParam: string): boolean => {
+    // The typed place decides; the country only says where that town is.
+    const typedPlaces = [location || geographicArea, customerAddress, customerCity].filter(Boolean);
+    const inPlace = (typedPlaces.length > 0 ? typedPlaces : [customerState || customerCountry || ""]).map((place) => addressInPlace(String(place)));
+    const projectMatchesCustomerAddress = (project: any, customerCountryParam: string): boolean => {
       const distance = project.distance || {};
       if (!projectPassesCountryGate(distance, customerCountryParam)) return false;
-      const projectAddress = normalizeValue(distance.address);
-      if (!projectAddress) return false;
-      if (parts.length === 0) return false;
-      return parts.some((part) => projectAddress.includes(part));
+      if (!distance.address) return false;
+      return inPlace.some((matches) => matches(distance.address, distance.countryCode));
     };
 
     const customerLatValue = parseCoordinate(customerLat);
@@ -636,16 +635,7 @@ async function searchProjects(
       hasGeoCoordinates
     );
 
-    const locationParts = [
-      locationValue,
-      customerAddressValue,
-      customerCityValue,
-      customerStateValue,
-      customerCountryValue,
-    ].filter(Boolean);
     // Execute query with pagination and populate professional info
-    console.log('[SEARCH] Project filter:', JSON.stringify(filter, null, 2));
-
     const baseQuery = Project.find(filter).select(CANDIDATE_PROJECTION).sort({ createdAt: -1, _id: 1 });
 
     let projects: any[] = [];
@@ -685,7 +675,7 @@ async function searchProjects(
           mappedCountryCode && mappedCountryCode !== countryCodeUpper
             ? [countryCodeUpper, mappedCountryCode]
             : [countryCodeUpper];
-        const countryRegex = new RegExp(escapeRegExp(customerCountryValue), "i");
+        const countryRegex = accentInsensitiveRegex(customerCountryValue);
         // noBorders=true means "don't cross borders" (stay in same country)
         // noBorders=false means project can serve customers across borders
         geoPipeline.push({
@@ -737,7 +727,7 @@ async function searchProjects(
             locationExactMatch: {
               $eq: [
                 { $toLower: { $ifNull: ["$distance.address", ""] } },
-                locationValue,
+                (location || geographicArea || "").trim().toLowerCase(),
               ],
             },
           },
@@ -775,7 +765,7 @@ async function searchProjects(
                 { "distance.location": { $exists: false } },
                 { "distance.location.coordinates.1": { $exists: false } },
               ] },
-              { "distance.address": new RegExp(escapeRegExp(streetPart), "i") },
+              { "distance.address": accentInsensitiveRegex(streetPart) },
             ] } },
             { $project: CANDIDATE_PROJECTION },
             ...eligibleProjectOwnerStages(),
@@ -788,8 +778,8 @@ async function searchProjects(
             ? unlocated.filter(
               (project: any) =>
                 !seen.has(String(project._id)) &&
-                normalizeValue(project.distance?.address).includes(streetPart) &&
-                projectMatchesCustomerAddress(project, locationParts, customerCountryValue)
+                accentInsensitiveRegex(streetPart).test(project.distance?.address || "") &&
+                projectMatchesCustomerAddress(project, customerCountryValue)
             )
             : [];
           fallbackMatches.sort(
@@ -848,7 +838,7 @@ async function searchProjects(
 
     if (hasLocationFilter && !usedGeoSearch) {
       filteredResults = projects.filter((project: any) =>
-        projectMatchesCustomerAddress(project, locationParts, customerCountryValue)
+        projectMatchesCustomerAddress(project, customerCountryValue)
       );
 
       if (locationValue) {
@@ -1308,9 +1298,11 @@ export const autocomplete = async (req: Request, res: Response) => {
       return res.json({ suggestions: [] });
     }
 
-    const searchRegex = new RegExp(escapeSearchRegex(q.trim()), "i");
+    const searchRegex = accentInsensitiveRegex(q);
+    const locale = contentLocaleOf(req);
 
     if (type === "professionals") {
+      const localized = await findLocalizedMatches(q, locale, { texts: false });
       const professionals = await User.find({
         role: "professional",
         professionalStatus: "approved",
@@ -1337,15 +1329,17 @@ export const autocomplete = async (req: Request, res: Response) => {
         professionalStatus: "approved",
         deletedAt: null,
         isAnonymized: { $ne: true },
-        serviceCategories: searchRegex,
+        $or: [{ serviceCategories: searchRegex }, ...localizedAlternatives(localized, { names: ["serviceCategories"] })],
       });
 
+      // The names a visitor sees and can search on, in their own language.
       const categorysuggestions = uniqueCategories
+        .filter((cat: string) => searchRegex.test(cat) || localized.names.includes(cat))
         .slice(0, 5)
         .map((cat: string) => ({
           type: "category",
-          value: cat,
-          label: cat,
+          value: localized.nameOf(cat),
+          label: localized.nameOf(cat),
         }));
 
       return res.json({
@@ -1353,19 +1347,28 @@ export const autocomplete = async (req: Request, res: Response) => {
       });
     } else if (type === "projects") {
       // Get project title and service suggestions
+      const localized = await findLocalizedMatches(q, locale);
       const projects = await Project.find({
         status: "published",
-        $or: [{ title: searchRegex }, { service: searchRegex }],
+        $or: [
+          { title: searchRegex },
+          { service: searchRegex },
+          ...localizedAlternatives(localized, { names: ["service"], texts: ["title"] }),
+        ],
       })
         .select("title service category")
         .limit(10)
         .lean();
 
-      const suggestions = projects.map((p: any) => ({
-        type: "project",
-        value: p.title,
-        label: `${p.title} (${p.service || p.category})`,
-      }));
+      const translations = await loadContentTranslations(projects.map((p: any) => p.title), locale);
+      const suggestions = projects.map((p: any) => {
+        const title = translations?.texts[p.title] ?? p.title;
+        return {
+          type: "project",
+          value: title,
+          label: `${title} (${localized.nameOf(p.service || p.category)})`,
+        };
+      });
 
       return res.json({ suggestions });
     } else {

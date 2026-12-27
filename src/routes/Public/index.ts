@@ -42,6 +42,7 @@ import { unsubscribeMarketing } from "../../handlers/Public/marketingUnsubscribe
 import { getMarketingLanguages } from "../../handlers/Public/marketingLanguages";
 import { recordProfessionalView } from "../../handlers/Public/profileView";
 import { recordServiceView } from "../../handlers/Public/serviceView";
+import { recordProjectView } from "../../handlers/Public/projectView";
 import {
   runNotificationRemindersCron,
   runPeppolRetryCron,
@@ -160,6 +161,11 @@ publicRouter
 publicRouter
   .route("/professionals/:id/view")
   .post(schedulingRateLimiter, optionalProtect, recordProfessionalView);
+
+// Project-page view tracking (public, rate-limited, dedup per visitor/day)
+publicRouter
+  .route("/projects/:id/view")
+  .post(schedulingRateLimiter, optionalProtect, recordProjectView);
 
 // Service-page view tracking (public, rate-limited, dedup per visitor/day)
 publicRouter

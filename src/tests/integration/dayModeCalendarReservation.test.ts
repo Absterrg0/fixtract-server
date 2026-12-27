@@ -156,7 +156,7 @@ describeDb('FT3-2 day-mode reservation uses the >=3 free hours rule (disposable 
   });
 
   afterAll(async () => {
-    await mongoose.connection.dropDatabase();
+    await mongoose.connection.db!.dropDatabase();
     await mongoose.disconnect();
     vi.useRealTimers();
   });

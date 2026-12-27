@@ -121,6 +121,7 @@ vi.mock('../../../utils/pointsSystem', () => ({
 
 import { getMyBookings, getMyPayments } from '../../../handlers/Booking';
 import { getTransactions, getPaymentStats } from '../../../handlers/Professional/payments';
+import { accentInsensitiveRegex } from '../../../utils/localizedSearch';
 
 const mockRes = () => {
   const res: any = {
@@ -229,7 +230,7 @@ describe('dashboard list counts and search', () => {
       value instanceof RegExp ? value.source : value,
     );
     expect(statusSources).not.toContain('"status"');
-    expect(statusSources).toContain('anna');
+    expect(statusSources).toContain(accentInsensitiveRegex('anna').source);
     // Service-count aggregation must respect status but drop the service facet.
     const serviceMatch = mocks.bookingAggregate.mock.calls[1][0].find((stage: any) => stage.$match)?.$match;
     const serviceSources = JSON.stringify(serviceMatch, (_key, value) =>

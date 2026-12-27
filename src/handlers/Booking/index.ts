@@ -71,6 +71,9 @@ import { getCheckoutCommissionPercent } from '../../utils/checkoutCommission';
 import type { ICheckoutSchedule } from '../../models/checkoutSession';
 import { CHECKOUT_SLOT_UNAVAILABLE_MESSAGE } from '../Stripe/checkoutPromotion';
 import { startCheckoutSession, populateCheckoutBooking, findOpenCheckoutForCustomer, abandonCheckoutSession, CheckoutPaymentInProgressError } from '../../utils/checkoutSession';
+import { contentLocaleOf } from "../../utils/contentTranslation/localize";
+import { escapeRegExp } from "../../utils/escapeRegExp";
+import { accentInsensitiveRegex, findLocalizedMatches, localizedAlternatives, placeAlternatives } from "../../utils/localizedSearch";
 
 /** When VAT logic returns RFQ, customer may opt in to book at the standard rate instead. */
 const applyProceedAtStandardVatIfRequested = (
@@ -1548,8 +1551,7 @@ export const getMyBookings = async (req: Request, res: Response, next: NextFunct
     const searchRaw = typeof search === 'string' && search ? search
       : typeof q === 'string' && q ? q : '';
     if (searchRaw) {
-      const escaped = searchRaw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(escaped, 'i');
+      const regex = accentInsensitiveRegex(searchRaw);
       const matchingCustomerIds = await User.find({ name: regex }).select("_id");
       const searchOr: any[] = [
         { 'rfqData.serviceType': regex },
@@ -1559,29 +1561,31 @@ export const getMyBookings = async (req: Request, res: Response, next: NextFunct
       if (matchingCustomerIds.length > 0) {
         searchOr.push({ customer: { $in: matchingCustomerIds.map(c => c._id) } });
       }
+      const localized = await findLocalizedMatches(searchRaw, contentLocaleOf(req));
+      searchOr.push(...localizedAlternatives(localized, { names: ['rfqData.serviceType'], texts: ['rfqData.serviceType'] }));
+      const bookedProjectIds = await Booking.distinct('project', baseQuery);
+      const matchingProjects = await Project.find({
+        _id: { $in: bookedProjectIds },
+        $or: [
+          { title: regex }, { service: regex }, { category: regex },
+          ...localizedAlternatives(localized, { names: ['service', 'category'], texts: ['title'] }),
+        ],
+      }).distinct('_id');
+      if (matchingProjects.length > 0) searchOr.push({ project: { $in: matchingProjects } });
       otherAnd.push({ $or: searchOr });
     }
 
     if (addressFilter && typeof addressFilter === 'string' && user.role === 'customer') {
       const trimmedAddress = addressFilter.trim();
       if (trimmedAddress.length >= 2) {
-        const escaped = trimmedAddress.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const regex = new RegExp(escaped, 'i');
-        otherAnd.push({
-          $or: [
-            { 'location.address': regex },
-            { 'location.city': regex },
-            { 'location.country': regex },
-          ],
-        });
+        otherAnd.push({ $or: placeAlternatives(trimmedAddress, { town: ['location.address', 'location.city'], country: 'location.country', postcode: 'location.postalCode' }) });
       }
     }
 
     if (customerNameFilter && typeof customerNameFilter === 'string' && user.role === 'professional') {
       const trimmed = customerNameFilter.trim();
       if (trimmed.length >= 2) {
-        const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const regex = new RegExp(escaped, 'i');
+        const regex = accentInsensitiveRegex(trimmed);
         const matchingCustomerIds = await User.find({ role: 'customer', name: regex }).select('_id');
         if (matchingCustomerIds.length > 0) {
           otherAnd.push({
@@ -2645,8 +2649,7 @@ export const getMyPayments = async (req: Request, res: Response, next: NextFunct
       : typeof search === 'string' && search ? search : '';
     const trimmedSearch = searchRaw.trim().slice(0, 80);
     if (trimmedSearch) {
-      const escaped = trimmedSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(escaped, 'i');
+      const regex = new RegExp(escapeRegExp(trimmedSearch), 'i');
       const searchOr: Record<string, any>[] = [{ bookingNumber: regex }];
       if (/^[a-f\d]{24}$/i.test(trimmedSearch)) {
         searchOr.push({ booking: new mongoose.Types.ObjectId(trimmedSearch) });
@@ -2658,7 +2661,7 @@ export const getMyPayments = async (req: Request, res: Response, next: NextFunct
       if (bookingsByNumber.length > 0) {
         searchOr.push({ booking: { $in: bookingsByNumber.map((b: any) => b._id) } });
       }
-      const matchingProfessionals = await User.find({ role: 'professional', name: regex }).select('_id');
+      const matchingProfessionals = await User.find({ role: 'professional', name: accentInsensitiveRegex(trimmedSearch) }).select('_id');
       if (matchingProfessionals.length > 0) {
         searchOr.push({ professional: { $in: matchingProfessionals.map(p => p._id) } });
       }

@@ -15,6 +15,7 @@ import Favorite from '../../models/favorite';
 import CancellationRequest from '../../models/cancellationRequest';
 import SupportTicket from '../../models/supportTicket';
 import ProfileView from '../../models/profileView';
+import ProjectView from '../../models/projectView';
 import DiscountCodeUsage from '../../models/discountCodeUsage';
 import Payment from '../../models/payment';
 import { auditLog } from '../../utils/auditLogger';
@@ -53,6 +54,7 @@ export const exportMyData = async (req: Request, res: Response) => {
       cancellationRequests,
       supportTickets,
       profileViews,
+      projectViews,
       discountCodeUsages,
       payments,
     ] = await Promise.all([
@@ -85,6 +87,7 @@ export const exportMyData = async (req: Request, res: Response) => {
         $or: [{ userId }, { 'replies.authorId': userId }],
       }).lean(),
       ProfileView.find({ $or: [{ professional: userId }, { viewer: userId }] }).lean(),
+      ProjectView.find({ viewer: userId }).lean(),
       DiscountCodeUsage.find({ user: userId }).lean(),
       Payment.find({ $or: [{ customer: userId }, { professional: userId }] }).lean(),
     ]);
@@ -120,6 +123,7 @@ export const exportMyData = async (req: Request, res: Response) => {
       cancellationRequests,
       supportTickets: await serializeSupportTicketsForExport(supportTickets as any[]),
       profileViews,
+      projectViews,
       discountCodeUsages,
     };
 

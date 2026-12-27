@@ -1,14 +1,11 @@
 import { Request, Response } from 'express';
-import crypto from 'crypto';
 import mongoose from 'mongoose';
 import ProfileView from '../../models/profileView';
 import User from '../../models/user';
 import { params } from '../../utils/requestParams';
 import { withAnonymizationWriteFence } from '../../utils/support/accountGuard';
 import { UserFacingError } from '../../utils/appErrors';
-
-const hashVisitor = (ip: string, userAgent: string): string =>
-  crypto.createHash('sha256').update(`${ip}|${userAgent}`).digest('hex').slice(0, 32);
+import { pageVisitorOf } from '../../utils/pageVisitor';
 
 export const recordProfessionalView = async (req: Request, res: Response) => {
   try {
@@ -28,16 +25,11 @@ export const recordProfessionalView = async (req: Request, res: Response) => {
       return res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Professional not found' } });
     }
 
-    const viewerId = (req as any).user?._id ? new mongoose.Types.ObjectId((req as any).user._id) : undefined;
+    const { viewerId, visitorKey, dayKey } = pageVisitorOf(req);
 
     if (viewerId && viewerId.equals(professionalId)) {
       return res.json({ success: true, data: { recorded: false, reason: 'self_view' } });
     }
-
-    const ip = req.ip || 'unknown';
-    const ua = (req.headers['user-agent'] as string) || 'unknown';
-    const visitorKey = viewerId ? `u:${viewerId.toString()}` : `ip:${hashVisitor(ip, ua)}`;
-    const dayKey = new Date().toISOString().slice(0, 10);
 
     try {
       await withAnonymizationWriteFence([professionalId, viewerId], async (session) => {

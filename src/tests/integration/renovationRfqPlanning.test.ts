@@ -149,7 +149,7 @@ describeDb('Renovation RFQ: intake, preparation and execution planning (disposab
   });
 
   afterAll(async () => {
-    await mongoose.connection.dropDatabase();
+    await mongoose.connection.db!.dropDatabase();
     await mongoose.disconnect();
     vi.useRealTimers();
   });

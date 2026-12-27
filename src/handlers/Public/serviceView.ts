@@ -1,26 +1,14 @@
 import { Request, Response } from 'express';
-import crypto from 'crypto';
-import mongoose from 'mongoose';
 import ServiceView from '../../models/serviceView';
-import User from '../../models/user';
 import CmsContent from '../../models/cmsContent';
+import { pageVisitorOf, visitorPlace } from '../../utils/pageVisitor';
 import { param } from '../../utils/requestParams';
 import {
   filterCmsDocsWithPublishedSource,
   type CmsVisibilityDoc,
 } from '../../utils/cms/publicVisibility';
 
-const hashVisitor = (ip: string, userAgent: string): string =>
-  crypto.createHash('sha256').update(`${ip}|${userAgent}`).digest('hex').slice(0, 32);
-
 const SERVICE_ID_PATTERN = /^[a-z0-9][a-z0-9\-_]{0,80}$/i;
-
-const pickTrimmed = (...values: unknown[]): string | null => {
-  for (const value of values) {
-    if (typeof value === 'string' && value.trim()) return value.trim();
-  }
-  return null;
-};
 
 export const recordServiceView = async (req: Request, res: Response) => {
   try {
@@ -47,23 +35,8 @@ export const recordServiceView = async (req: Request, res: Response) => {
       return res.json({ success: true, data: { recorded: false, reason: 'unknown_service' } });
     }
 
-    const viewerId = (req as any).user?._id ? new mongoose.Types.ObjectId((req as any).user._id) : undefined;
-
-    let city: string | null = null;
-    let country: string | null = null;
-    if (viewerId) {
-      const user = await User.findById(viewerId)
-        .select('location.city location.country companyAddress.city companyAddress.country businessInfo.city businessInfo.country')
-        .lean();
-      const u: any = user;
-      city = pickTrimmed(u?.location?.city, u?.companyAddress?.city, u?.businessInfo?.city);
-      country = pickTrimmed(u?.location?.country, u?.companyAddress?.country, u?.businessInfo?.country);
-    }
-
-    const ip = req.ip || 'unknown';
-    const ua = (req.headers['user-agent'] as string) || 'unknown';
-    const visitorKey = viewerId ? `u:${viewerId.toString()}` : `ip:${hashVisitor(ip, ua)}`;
-    const dayKey = new Date().toISOString().slice(0, 10);
+    const { viewerId, visitorKey, dayKey } = pageVisitorOf(req);
+    const { city, country } = await visitorPlace(viewerId);
 
     try {
       await ServiceView.create({

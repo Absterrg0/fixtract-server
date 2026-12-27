@@ -514,6 +514,8 @@ export interface IBooking extends Document {
     balanceTopUpAmount?: number;
     balanceTopUpCurrency?: string;
     balanceTopUpAttempt?: number;
+    /** Part of the main transfer reversed by later refunds (minor units). */
+    transferReversedAmount?: number;
     /** Part of the top-up reversed by later refunds (minor units). */
     balanceTopUpReversedAmount?: number;
     /** Background payout retry: next due time and failed attempts (backoff). */
@@ -1508,6 +1510,7 @@ const BookingSchema = new Schema({
     balanceTopUpAmount: { type: Number, min: 0 },
     balanceTopUpCurrency: { type: String },
     balanceTopUpAttempt: { type: Number, min: 0 },
+    transferReversedAmount: { type: Number, min: 0 },
     balanceTopUpReversedAmount: { type: Number, min: 0 },
     payoutRetryAt: { type: Date },
     payoutRetryCount: { type: Number, min: 0 },

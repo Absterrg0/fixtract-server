@@ -183,7 +183,7 @@ describeDb('WS4 hour mode (disposable local MongoDB)', () => {
       await projects.deleteMany({ title: /WS4 hour/ });
       await bookings.deleteMany({ bookingNumber: /WS4T/ });
       await CalendarReservation.deleteMany({});
-      await mongoose.connection.dropDatabase();
+      await mongoose.connection.db!.dropDatabase();
       await mongoose.disconnect();
     }
     vi.useRealTimers();

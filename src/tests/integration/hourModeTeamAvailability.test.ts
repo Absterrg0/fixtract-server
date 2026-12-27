@@ -48,7 +48,7 @@ describeDb('hour-mode calendar scan uses the request time zone', () => {
     });
   });
   afterAll(async () => {
-    await mongoose.connection.dropDatabase();
+    await mongoose.connection.db!.dropDatabase();
     await mongoose.disconnect();
     vi.useRealTimers();
   });
@@ -116,7 +116,7 @@ describeDb('hour-mode calendar capacity follows the slot engine', () => {
     });
   });
   afterAll(async () => {
-    await mongoose.connection.dropDatabase();
+    await mongoose.connection.db!.dropDatabase();
     await mongoose.disconnect();
     vi.useRealTimers();
   });
@@ -167,7 +167,7 @@ describeDb('hour-mode calendar ignores the day-mode short-schedule rule', () => 
     });
   });
   afterAll(async () => {
-    await mongoose.connection.dropDatabase();
+    await mongoose.connection.db!.dropDatabase();
     await mongoose.disconnect();
     vi.useRealTimers();
   });

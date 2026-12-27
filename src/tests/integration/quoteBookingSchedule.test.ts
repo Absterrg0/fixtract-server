@@ -55,7 +55,7 @@ describeDb('quote bookings are scheduled with the accepted quotation durations',
     await CalendarReservation.createCollection();
     await CalendarReservation.createIndexes();
   });
-  afterAll(async () => { await mongoose.connection.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
+  afterAll(async () => { await mongoose.connection.db!.dropDatabase(); await mongoose.disconnect(); vi.useRealTimers(); });
 
   it('uses the quotation durations as the schedule override', async () => {
     const booking = await Booking.findById(bookingId).lean();
