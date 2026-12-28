@@ -3,11 +3,11 @@
  *
  * CMS (blogs, news, FAQ, ...):
  * - GET  /api/admin/cms/translation-backfill  coverage overview (+ resumes a stalled drain)
- * - POST /api/admin/cms/translation-backfill  super admin: translate all existing content
+ * - POST /api/admin/cms/translation-backfill  super admin: translate all, only missing or only failed content
  *
  * Catalogue + project text (translation memory):
  * - GET  /api/admin/content-translations/status    counts per status (+ resumes a stalled drain)
- * - POST /api/admin/content-translations/backfill  super admin: queue every catalogue entry and visible project
+ * - POST /api/admin/content-translations/backfill  super admin: the same for every catalogue entry and visible project
  * - GET  /api/admin/content-translations           list rows (search / status filter)
  * - PUT  /api/admin/content-translations/:id       super admin: manual override of one row
  *
@@ -23,12 +23,18 @@ import { isTranslatorConfigured } from "../../utils/cms/azureTranslator";
 import {
   loadCmsTranslationOverview,
   processQueuedCmsTranslations,
+  queueCmsTranslationGaps,
   queueCmsTranslationBackfill,
 } from "../../utils/cms/translationBackfill";
-import { scheduleContentTranslationWork } from "../../utils/contentTranslation/queue";
+import {
+  loadContentTranslationFailures,
+  requeueFailedContentTranslations,
+  scheduleContentTranslationWork,
+} from "../../utils/contentTranslation/queue";
 import { backfillContentTranslations } from "../../utils/contentTranslation/sources";
 import { CONTENT_LOCALES } from "../../utils/contentTranslation/texts";
 import { escapeRegExp } from "../../utils/escapeRegExp";
+import { isTranslationRunScope } from "../../utils/translation/failures";
 
 /** Shown wherever auto-translation is off; names the missing setting. */
 export const TRANSLATOR_DISABLED_MESSAGE =
@@ -80,6 +86,10 @@ function translatorDisabled(res: Response): Response {
   });
 }
 
+function invalidScope(res: Response): Response {
+  return res.status(400).json({ success: false, msg: "scope must be all, missing or failed" });
+}
+
 // ------------------------------------------------------------------ CMS
 
 /** GET /api/admin/cms/translation-backfill */
@@ -101,13 +111,17 @@ export const getCmsTranslationOverview = async (_req: Request, res: Response) =>
   }
 };
 
-/** POST /api/admin/cms/translation-backfill */
+/** POST /api/admin/cms/translation-backfill  body: { scope?: "all" | "missing" | "failed" } */
 export const runCmsTranslationBackfill = async (req: Request, res: Response) => {
   try {
     if (denyUnlessSuper(req, res)) return;
     if (!isTranslatorConfigured()) return translatorDisabled(res);
+    const scope = req.body?.scope ?? "all";
+    if (!isTranslationRunScope(scope)) return invalidScope(res);
+    // Marking the known gaps is one write, so the answer already counts them as queued.
+    if (scope !== "all") await queueCmsTranslationGaps(scope);
     runInBackground("cmsBackfill", async () => {
-      await queueCmsTranslationBackfill();
+      if (scope === "all") await queueCmsTranslationBackfill();
       await processQueuedCmsTranslations();
     });
     const overview = await loadCmsTranslationOverview();
@@ -122,15 +136,16 @@ export const runCmsTranslationBackfill = async (req: Request, res: Response) => 
 
 async function contentTranslationCounts() {
   const now = new Date();
-  const [byStatus, running] = await Promise.all([
+  const [byStatus, running, reasons] = await Promise.all([
     ContentTranslation.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]),
     ContentTranslation.countDocuments({ leaseUntil: { $gt: now } }),
+    loadContentTranslationFailures(),
   ]);
   const counts = { pending: 0, done: 0, failed: 0 };
   for (const row of byStatus as Array<{ _id: keyof typeof counts; count: number }>) {
     if (row._id in counts) counts[row._id] = row.count;
   }
-  return { ...counts, running };
+  return { ...counts, running, ...reasons };
 }
 
 /** GET /api/admin/content-translations/status */
@@ -151,20 +166,24 @@ export const getContentTranslationStatus = async (_req: Request, res: Response) 
   }
 };
 
-/** POST /api/admin/content-translations/backfill */
+/**
+ * POST /api/admin/content-translations/backfill
+ * body: { scope?: "all" | "missing" | "failed" }; older web apps send
+ * { retryFailed } instead (true: all, otherwise: missing).
+ */
 export const runContentTranslationBackfill = async (req: Request, res: Response) => {
   try {
     if (denyUnlessSuper(req, res)) return;
     if (!isTranslatorConfigured()) return translatorDisabled(res);
-    // Retry rows parked as failed (e.g. after a quota or key problem was fixed).
-    if (req.body?.retryFailed === true) {
-      await ContentTranslation.updateMany(
-        { status: "failed", mode: { $ne: "manual" } },
-        { $set: { status: "pending", attempts: 0 }, $unset: { errorCode: 1 } }
-      );
-    }
-    void scheduleContentTranslationWork(() => backfillContentTranslations());
-    return res.status(202).json({ success: true, data: { enabled: true, ...(await contentTranslationCounts()) } });
+    const scope = req.body?.scope ?? (req.body?.retryFailed === true ? "all" : "missing");
+    if (!isTranslationRunScope(scope)) return invalidScope(res);
+    let queued = 0;
+    if (scope !== "missing") queued += await requeueFailedContentTranslations();
+    // "Missing" answers with how many texts were new, so an admin knows when there was nothing to do.
+    if (scope === "missing") queued += (await backfillContentTranslations()).queued;
+    void scheduleContentTranslationWork(scope === "all" ? () => backfillContentTranslations() : undefined);
+    const counts = await contentTranslationCounts();
+    return res.status(202).json({ success: true, data: { enabled: true, ...counts, queued } });
   } catch (error) {
     console.error("Content translation backfill error:", error);
     return res.status(500).json({ success: false, msg: "Translation sync failed" });
@@ -183,7 +202,7 @@ export const listContentTranslations = async (req: Request, res: Response) => {
     if (q) filter.text = { $regex: escapeRegExp(q), $options: "i" };
     const [items, total] = await Promise.all([
       ContentTranslation.find(filter)
-        .select("text from translations mode status origin errorCode attempts translatedAt updatedAt")
+        .select("text from translations mode status origin errorCode errorDetail attempts translatedAt updatedAt")
         .sort({ updatedAt: -1 })
         .skip((page - 1) * limit)
         .limit(limit)
@@ -222,7 +241,7 @@ export const updateContentTranslation = async (req: Request, res: Response) => {
       id,
       {
         $set: { ...set, mode: "manual", status: "done", translatedAt: new Date() },
-        $unset: { ...unset, errorCode: 1, claimId: 1, leaseUntil: 1 },
+        $unset: { ...unset, errorCode: 1, errorDetail: 1, claimId: 1, leaseUntil: 1 },
       },
       { new: true }
     )

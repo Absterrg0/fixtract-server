@@ -562,6 +562,79 @@ describeDb('catalogue/project content translation (real MongoDB, local translato
     expect(refused.body.code).toBe('TRANSLATOR_NOT_CONFIGURED');
   });
 
+  const run = async (scope?: string) => {
+    const response = await call('POST', '/api/admin/content-translations/backfill', { cookie: superCookie, body: scope ? { scope } : {} });
+    await waitForContentTranslationJobs();
+    return response;
+  };
+  const contentStatus = async () =>
+    (await call('GET', '/api/admin/content-translations/status', { cookie: superCookie })).body.data;
+
+  it('"failed" retries only failed texts, "missing" adds only new ones, and the reason is shown', async () => {
+    fixture.failStatus = 400;
+    await enqueueContentTexts([{ text: 'Ceiling painting', from: 'en' }], 'catalogue');
+    await drainContentTranslationQueue();
+    const before = await contentStatus();
+    expect(before.failed).toBe(1);
+    expect(before.failures).toEqual([{
+      code: 'provider_error',
+      reason: expect.stringMatching(/^The translation service returned an error\. Retry later\. \(.*HTTP status 400 - 400000: boom\)$/),
+      count: 1,
+      examples: [{ label: 'Ceiling painting' }],
+    }]);
+
+    fixture.failStatus = 0;
+    const missing = await run('missing');
+    expect(missing.status).toBe(202);
+    expect(missing.body.data.queued).toBeGreaterThan(5);
+    expect(await ContentTranslation.findOne({ text: 'Ceiling painting' }).lean()).toMatchObject({ status: 'failed' });
+    expect((await run('missing')).body.data.queued).toBe(0);
+
+    fixture.translate.length = 0;
+    expect((await run('failed')).body.data.queued).toBe(1);
+    expect(new Set(fixture.translate.flatMap((request) => request.texts))).toEqual(new Set(['Ceiling painting']));
+    const after = await contentStatus();
+    expect(after).toMatchObject({ failed: 0, pending: 0, failures: [], waitingReasons: [] });
+    expect((await ContentTranslation.findOne({ text: 'Ceiling painting' }).lean())?.errorDetail).toBeUndefined();
+
+    expect((await run('everything')).status).toBe(400);
+  });
+
+  it('says why texts keep waiting when the service refuses everything', async () => {
+    fixture.failStatus = 403;
+    await enqueueContentTexts([{ text: 'Ceiling painting', from: 'en' }], 'catalogue');
+    await drainContentTranslationQueue();
+    const status = await contentStatus();
+    await waitForContentTranslationJobs();
+    expect(status).toMatchObject({ pending: 1, failed: 0, failures: [] });
+    expect(status.waitingReasons).toEqual([
+      { code: 'quota_exceeded', reason: 'The monthly translation quota is used up.', count: 1, examples: [{ label: 'Ceiling painting' }] },
+    ]);
+  });
+
+  it('a text in an unsupported language is detected again on retry and never stays waiting', async () => {
+    fixture.detectAs = () => 'de';
+    await enqueueContentTexts([{ text: 'Wir streichen die Wände', from: 'auto' }], 'project');
+    await drainContentTranslationQueue();
+    expect((await contentStatus()).failures).toEqual([{
+      code: 'unsupported_language',
+      reason: 'The text is not written in Dutch, French or English.',
+      count: 1,
+      examples: [{ label: 'Wir streichen die Wände', locale: 'de' }],
+    }]);
+    await run('failed');
+    expect(await contentStatus()).toMatchObject({ pending: 0, failed: 1 });
+
+    // Left behind as waiting by a retry before this was handled.
+    await ContentTranslation.updateMany({}, { $set: { status: 'pending', from: 'de' }, $unset: { errorCode: 1 } });
+    expect(await drainContentTranslationQueue()).toMatchObject({ failed: 1 });
+    expect(await contentStatus()).toMatchObject({ pending: 0, failed: 1, running: 0 });
+
+    fixture.detectAs = () => 'nl';
+    await run('failed');
+    expect(await contentStatus()).toMatchObject({ pending: 0, failed: 0, done: 1 });
+  });
+
   it('without a key, saves queue nothing and pages are served as before', async () => {
     configureTranslator(false);
     const project = await insertProject();
@@ -646,6 +719,69 @@ describeDb('catalogue/project content translation (real MongoDB, local translato
       translatorTiming.now = () => Date.now();
       expect(await processQueuedCmsTranslations()).toEqual({ processed: 1, remaining: 0 });
       expect((await loadCmsTranslationOverview()).missing).toBe(0);
+    });
+
+    it('runs only the missing or only the failed items, and says why they failed', async () => {
+      const cmsRun = async (scope: string) => {
+        const response = await call('POST', '/api/admin/cms/translation-backfill', { cookie: superCookie, body: { scope } });
+        await waitForAdminTranslationJobs();
+        return response;
+      };
+      const failing = await CmsContent.collection.insertOne(legacyDoc('legacy-failing') as any);
+      fixture.failStatus = 403;
+      await cmsRun('missing');
+      fixture.failStatus = 0;
+      const missing = await CmsContent.collection.insertOne(legacyDoc('legacy-missing') as any);
+      // A Dutch page of its own on the same address: not ours to translate, so not missing either.
+      await CmsContent.collection.insertOne(legacyDoc('legacy-own', { locale: 'nl' }) as any);
+      await CmsContent.collection.insertOne(legacyDoc('legacy-own') as any);
+      await CmsContent.collection.insertOne(legacyDoc('legacy-own', { locale: 'fr' }) as any);
+
+      const overview = await loadCmsTranslationOverview();
+      expect(overview).toMatchObject({ sources: 5, missing: 1, failed: 1, queued: 0 });
+      expect(overview.failures).toEqual([{
+        code: 'quota_exceeded',
+        reason: 'The monthly translation quota is used up.',
+        count: 2,
+        examples: [
+          { id: String(failing.insertedId), label: 'Legacy post legacy-failing', locale: 'nl' },
+          { id: String(failing.insertedId), label: 'Legacy post legacy-failing', locale: 'fr' },
+        ],
+      }]);
+
+      const made = async (source: { insertedId: unknown }) => CmsContent.countDocuments({ translatedFrom: source.insertedId });
+      const started = await cmsRun('missing');
+      expect(started.body.data.queued).toBe(1);
+      expect([await made(failing), await made(missing)]).toEqual([0, 2]);
+      expect((await cmsRun('failed')).body.data.queued).toBe(1);
+      expect(await made(failing)).toBe(2);
+      expect(await loadCmsTranslationOverview()).toMatchObject({ missing: 0, failed: 0, failures: [], queued: 0 });
+      expect((await cmsRun('some')).status).toBe(400);
+    });
+
+    it('counts a failed refresh of an existing translation, and a run whose worker died', async () => {
+      const source = await CmsContent.collection.insertOne(legacyDoc('legacy-stale') as any);
+      await queueCmsTranslationBackfill();
+      await processQueuedCmsTranslations();
+      // Text edited, and the run after it failed: the old translation is still there.
+      await CmsContent.updateOne({ _id: source.insertedId }, { $set: { title: 'New title', 'translationRun.requested': true } });
+      fixture.failStatus = 401;
+      await processQueuedCmsTranslations();
+      expect(await loadCmsTranslationOverview()).toMatchObject({ missing: 0, failed: 1, failures: [{ code: 'auth', count: 2 }] });
+      // Taken over by hand: nothing left to retry for that language.
+      await CmsContent.updateOne({ translatedFrom: source.insertedId, locale: 'nl' }, { $set: { autoTranslated: false } });
+      expect((await loadCmsTranslationOverview()).failures).toMatchObject([{ count: 1, examples: [{ locale: 'fr' }] }]);
+
+      fixture.failStatus = 0;
+      await CmsContent.updateOne(
+        { _id: source.insertedId },
+        { $set: { 'translationRun.runId': 'dead', 'translationRun.leaseUntil': new Date(Date.now() - 1_000) } },
+      );
+      expect((await loadCmsTranslationOverview()).failures).toMatchObject([{ code: 'interrupted', count: 1 }]);
+      const retried = await call('POST', '/api/admin/cms/translation-backfill', { cookie: superCookie, body: { scope: 'failed' } });
+      expect(retried.status).toBe(202);
+      await waitForAdminTranslationJobs();
+      expect(await loadCmsTranslationOverview()).toMatchObject({ missing: 0, failed: 0 });
     });
 
     it('admin overview + backfill endpoint (super admin only; clear message without a key)', async () => {

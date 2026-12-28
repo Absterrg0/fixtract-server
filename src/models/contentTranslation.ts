@@ -42,6 +42,8 @@ export interface IContentTranslation extends Document {
   status: ContentTranslationStatus;
   origin: ContentTranslationOrigin;
   errorCode?: string;
+  /** What the provider said, when the code alone does not explain it. */
+  errorDetail?: string;
   attempts: number;
   claimId?: string;
   leaseUntil?: Date;
@@ -65,6 +67,7 @@ const ContentTranslationSchema = new Schema<IContentTranslation>(
     status: { type: String, enum: CONTENT_TRANSLATION_STATUSES, default: "pending" },
     origin: { type: String, enum: CONTENT_TRANSLATION_ORIGINS, default: "project" },
     errorCode: { type: String },
+    errorDetail: { type: String },
     attempts: { type: Number, default: 0 },
     claimId: { type: String },
     leaseUntil: { type: Date },
