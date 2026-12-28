@@ -408,7 +408,7 @@ describeDb('CMS auto-translation (real MongoDB, local translator transport fixtu
         locale: 'fr',
         status: 'failed',
         errorCode: 'provider_error',
-        error: 'The translation service returned an error. Retry later.',
+        error: expect.stringMatching(/^The translation service returned an error\. Retry later\. \(.*HTTP status 5\d\d/),
       },
     ]);
     expect(fixture.requests.filter((r) => r.query.to === 'fr')).toHaveLength(4);

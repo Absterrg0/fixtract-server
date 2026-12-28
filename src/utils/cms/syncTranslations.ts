@@ -103,6 +103,16 @@ export function translationErrorMessage(code: TranslationErrorCode): string {
   return ERROR_MESSAGES[code];
 }
 
+/**
+ * The message for `code`. "The service returned an error" explains nothing by
+ * itself, so that one also carries the provider's own words (never the key,
+ * see azureTranslator.ts).
+ */
+export function translationFailureReason(code: TranslationErrorCode, err?: unknown): string {
+  const detail = code === "provider_error" && err instanceof TranslatorError ? err.message.trim() : "";
+  return detail ? `${ERROR_MESSAGES[code]} (${detail.slice(0, 300)})` : ERROR_MESSAGES[code];
+}
+
 export function failedResult(
   locale: string,
   errorCode: TranslationErrorCode,
@@ -120,7 +130,7 @@ function resultForError(err: any, source: Record<string, any>, locale: string): 
     );
   }
   if (err instanceof TranslatorError && err.code !== "not_configured") {
-    return failedResult(locale, err.code);
+    return failedResult(locale, err.code, translationFailureReason(err.code, err));
   }
   return failedResult(locale, "internal");
 }

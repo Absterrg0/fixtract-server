@@ -39,6 +39,8 @@ import {
   translateTexts,
   TranslatorError,
 } from "../cms/azureTranslator";
+import { translationErrorMessage, type TranslationErrorCode } from "../cms/syncTranslations";
+import { MAX_FAILURE_EXAMPLES, type TranslationFailureGroup } from "../translation/failures";
 import { CONTENT_LOCALES, contentTextHash, isContentLocale, isTranslatableText } from "./texts";
 
 /** Minimum lease of a claim. */
@@ -61,6 +63,8 @@ const STOP_CODES = new Set(["not_configured", "auth", "quota_exceeded", "rate_li
  * the row, so they never park it as failed.
  */
 const TRANSIENT_CODES = new Set(["rate_limited", "budget_exceeded", "timeout", "not_configured", "auth", "quota_exceeded"]);
+/** Of those, the refusals by the provider: the reason why texts keep waiting. */
+const REFUSAL_CODES = Array.from(TRANSIENT_CODES).filter((code) => code !== "budget_exceeded");
 
 export interface QueuedText {
   text: string;
@@ -148,6 +152,66 @@ export function scheduleContentTranslationWork(work?: () => Promise<unknown>): P
 
 // ---------------------------------------------------------------- draining
 
+const CONTENT_ERROR_MESSAGES: Record<string, string> = {
+  unsupported_language: "The text is not written in Dutch, French or English.",
+  language_undecided: "The language of the text could not be decided yet.",
+};
+
+function contentFailureReason(code: string, detail?: string): string {
+  const message = CONTENT_ERROR_MESSAGES[code] ?? translationErrorMessage(code as TranslationErrorCode);
+  const known = message ?? translationErrorMessage("internal");
+  return detail ? `${known} (${detail})` : known;
+}
+
+async function groupContentFailures(match: Record<string, unknown>): Promise<TranslationFailureGroup[]> {
+  const groups = (await ContentTranslation.aggregate([
+    { $match: match },
+    { $group: { _id: { code: "$errorCode", detail: "$errorDetail" }, count: { $sum: 1 } } },
+    { $sort: { count: -1 } },
+    { $limit: 10 },
+  ])) as Array<{ _id: { code?: string; detail?: string }; count: number }>;
+  return Promise.all(
+    groups.map(async ({ _id, count }) => {
+      const rows = await ContentTranslation.find({
+        $and: [match, { errorCode: _id.code ?? null, errorDetail: _id.detail ?? null }],
+      })
+        .select("text from")
+        .sort({ updatedAt: -1 })
+        .limit(MAX_FAILURE_EXAMPLES)
+        .lean();
+      const code = _id.code ?? "internal";
+      return {
+        code,
+        reason: contentFailureReason(code, _id.detail),
+        count,
+        examples: rows.map((row) => ({
+          label: row.text.length > 80 ? `${row.text.slice(0, 80)}…` : row.text,
+          ...(code === "unsupported_language" && row.from !== "auto" ? { locale: row.from } : {}),
+        })),
+      };
+    })
+  );
+}
+
+/**
+ * Why texts are not translated: parked as failed, or still waiting because the
+ * translation service refuses everything (key, quota, rate limit). A text that
+ * is being tried again keeps its last reason until it succeeds.
+ */
+export async function loadContentTranslationFailures(): Promise<{
+  failures: TranslationFailureGroup[];
+  waitingReasons: TranslationFailureGroup[];
+}> {
+  const [failures, waitingReasons] = await Promise.all([
+    groupContentFailures({ status: "failed" }),
+    groupContentFailures({
+      status: "pending",
+      errorCode: { $in: REFUSAL_CODES },
+    }),
+  ]);
+  return { failures, waitingReasons };
+}
+
 export interface DrainSummary {
   claimed: number;
   translated: number;
@@ -157,6 +221,11 @@ export interface DrainSummary {
 
 function errorCodeOf(err: unknown): string {
   return err instanceof TranslatorError ? err.code : "internal";
+}
+
+/** The provider's own words for a refused text; the other codes say enough. */
+function errorDetailOf(err: unknown): string | undefined {
+  return err instanceof TranslatorError && err.code === "provider_error" ? err.message.slice(0, 300) : undefined;
 }
 
 /** Longest texts first, joined up to the sample size: one detection call per project. */
@@ -245,7 +314,7 @@ async function resolveAutoLanguages(
         { _id: { $in: group.map((row) => row._id) }, claimId },
         {
           $set: { status: "failed", errorCode: "unsupported_language", ...(language ? { from: language } : {}) },
-          $unset: { claimId: 1, leaseUntil: 1 },
+          $unset: { claimId: 1, leaseUntil: 1, errorDetail: 1 },
         }
       );
       failed += result.modifiedCount ?? 0;
@@ -319,7 +388,8 @@ async function releaseWithError(
   rows: Array<Record<string, any>>,
   claimId: string,
   code: string,
-  countsAsAttempt = !TRANSIENT_CODES.has(code)
+  countsAsAttempt = !TRANSIENT_CODES.has(code),
+  detail?: string
 ) {
   if (rows.length === 0) return;
   await ContentTranslation.bulkWrite(
@@ -330,14 +400,52 @@ async function releaseWithError(
         updateOne: {
           filter: { _id: row._id, claimId },
           update: {
-            $set: { attempts, errorCode: code, status: failed ? "failed" : "pending" },
-            $unset: { claimId: 1, leaseUntil: 1 },
+            $set: {
+              attempts,
+              errorCode: code,
+              status: failed ? "failed" : "pending",
+              ...(detail ? { errorDetail: detail } : {}),
+            },
+            $unset: { claimId: 1, leaseUntil: 1, ...(detail ? {} : { errorDetail: 1 }) },
           },
         },
       };
     }),
     { ordered: false }
   );
+}
+
+/**
+ * A row whose detected language is not one of ours can never be translated.
+ * Left pending it would be claimed again by every drain without an outcome.
+ */
+async function parkUnsupportedRows(rows: Array<Record<string, any>>, claimId: string): Promise<number> {
+  const unsupported = rows.filter((row) => row.from !== "auto" && !isContentLocale(row.from));
+  if (unsupported.length === 0) return 0;
+  const result = await ContentTranslation.updateMany(
+    { _id: { $in: unsupported.map((row) => row._id) }, claimId },
+    {
+      $set: { status: "failed", errorCode: "unsupported_language" },
+      $unset: { claimId: 1, leaseUntil: 1, errorDetail: 1 },
+    }
+  );
+  return result.modifiedCount ?? 0;
+}
+
+/** Puts failed texts back in the queue with a clean slate. Returns how many. */
+export async function requeueFailedContentTranslations(): Promise<number> {
+  const failed = { status: "failed", mode: { $ne: "manual" } };
+  const fresh = { $set: { status: "pending", attempts: 0 }, $unset: { errorCode: 1, errorDetail: 1 } };
+  // The language was the problem, so it has to be detected again, for a project without its stored language.
+  const unsupported = { ...failed, errorCode: "unsupported_language" };
+  const projects = (await ContentTranslation.distinct("detectGroup", unsupported)).filter(Boolean);
+  if (projects.length) await ContentLanguageDecision.deleteMany({ group: { $in: projects } });
+  const undetected = await ContentTranslation.updateMany(
+    unsupported,
+    { ...fresh, $set: { ...fresh.$set, from: "auto" } }
+  );
+  const others = await ContentTranslation.updateMany(failed, fresh);
+  return (undetected.modifiedCount ?? 0) + (others.modifiedCount ?? 0);
 }
 
 /**
@@ -349,7 +457,7 @@ async function translateBatch(
   claimId: string,
   deadline: number
 ): Promise<{ translated: number; failed: number; stopCode?: string }> {
-  let failed = 0;
+  let failed = await parkUnsupportedRows(rows, claimId);
   try {
     failed += await resolveAutoLanguages(rows, claimId, deadline);
   } catch (err) {
@@ -359,7 +467,7 @@ async function translateBatch(
     // language are translated as usual, or (provider-wide stop) released
     // without an attempt.
     const undetected = rows.filter((row) => row.from === "auto");
-    await releaseWithError(undetected, claimId, code);
+    await releaseWithError(undetected, claimId, code, undefined, errorDetailOf(err));
     if (STOP_CODES.has(code)) {
       await releaseWithError(rows.filter((row) => isContentLocale(row.from)), claimId, code, false);
       return { translated: 0, failed, stopCode: code };
@@ -382,11 +490,11 @@ async function translateBatch(
   }
 
   const results = new Map<string, Record<string, string>>();
-  const errors = new Map<string, string>();
+  const errors = new Map<string, { code: string; detail?: string }>();
   let stopCode: string | undefined;
   for (const [key, jobRows] of jobs) {
     if (stopCode) {
-      for (const row of jobRows) errors.set(String(row._id), stopCode);
+      for (const row of jobRows) errors.set(String(row._id), { code: stopCode });
       continue;
     }
     const [from, to] = key.split(">");
@@ -401,13 +509,14 @@ async function translateBatch(
           const id = String(row._id);
           results.set(id, { ...(results.get(id) || {}), [to]: text.trim() });
         } else {
-          errors.set(String(row._id), "provider_error");
+          errors.set(String(row._id), { code: "provider_error" });
         }
       });
     } catch (err) {
       const code = errorCodeOf(err);
       if (!(err instanceof TranslatorError)) console.error("[contentTranslations] translate crashed:", err);
-      for (const row of jobRows) errors.set(String(row._id), code);
+      const detail = errorDetailOf(err);
+      for (const row of jobRows) errors.set(String(row._id), { code, detail });
       if (STOP_CODES.has(code)) stopCode = code;
     }
   }
@@ -437,7 +546,7 @@ async function translateBatch(
         filter: { _id: row._id, claimId },
         update: {
           $set: { ...(row.mode === "manual" ? {} : set), status: "done", translatedAt: now },
-          $unset: { claimId: 1, leaseUntil: 1, errorCode: 1 },
+          $unset: { claimId: 1, leaseUntil: 1, errorCode: 1, errorDetail: 1 },
         },
       },
     });
@@ -445,20 +554,35 @@ async function translateBatch(
   }
   if (operations.length) await ContentTranslation.bulkWrite(operations, { ordered: false });
 
-  // Group errored rows by code so each gets its own attempt accounting.
-  const byCode = new Map<string, Array<Record<string, any>>>();
+  // Group errored rows by cause so each gets its own attempt accounting.
+  const causes = new Map<string, { code: string; detail?: string; rows: Array<Record<string, any>> }>();
   for (const row of errored) {
-    const code = errors.get(String(row._id)) || "internal";
-    if (!byCode.has(code)) byCode.set(code, []);
-    byCode.get(code)!.push(row);
+    const { code, detail } = errors.get(String(row._id))!;
+    const key = `${code}|${detail ?? ""}`;
+    if (!causes.has(key)) causes.set(key, { code, detail, rows: [] });
+    causes.get(key)!.rows.push(row);
   }
-  for (const [code, codeRows] of byCode) {
-    await releaseWithError(codeRows, claimId, code);
+  for (const { code, detail, rows: causeRows } of causes.values()) {
+    await releaseWithError(causeRows, claimId, code, undefined, detail);
     if (!TRANSIENT_CODES.has(code)) {
-      failed += codeRows.filter((row) => Number(row.attempts || 0) + 1 >= CONTENT_TRANSLATION_MAX_ATTEMPTS).length;
+      failed += causeRows.filter((row) => Number(row.attempts || 0) + 1 >= CONTENT_TRANSLATION_MAX_ATTEMPTS).length;
     }
   }
   return { translated, failed, stopCode };
+}
+
+/** The provider refused everything, so the texts that were not tried wait for the same reason. */
+async function markWaiting(code: string): Promise<void> {
+  if (!REFUSAL_CODES.includes(code)) return;
+  await ContentTranslation.updateMany(
+    {
+      status: "pending",
+      errorCode: { $ne: code },
+      $or: [{ leaseUntil: null }, { leaseUntil: { $lte: new Date() } }],
+    },
+    { $set: { errorCode: code }, $unset: { errorDetail: 1 } },
+    { timestamps: false }
+  );
 }
 
 /**
@@ -482,6 +606,7 @@ export async function drainContentTranslationQueue(
     summary.failed += outcome.failed;
     if (outcome.stopCode) {
       summary.stoppedBy = outcome.stopCode;
+      await markWaiting(outcome.stopCode);
       break;
     }
   }
