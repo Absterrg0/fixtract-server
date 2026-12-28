@@ -87,7 +87,7 @@ export async function findLocalizedMatches(
   if (!locale || needle.length < 2) return { ...NO_MATCHES, nameOf };
 
   const names = catalogue
-    .filter((name) => [name[locale], ...(name.also?.[locale] ?? [])].some((word) => sameName(word).includes(needle)))
+    .filter((name) => [name[locale], ...(name.also?.[locale] ?? [])].some((word) => nameContains(word, needle)))
     .map((name) => name.en);
   if (options.texts === false) return { names, texts: [], nameOf };
 
@@ -167,6 +167,14 @@ const BELGIAN_AREAS: ReadonlyArray<{ names: readonly string[]; postcodes: string
 ];
 
 const sameName = (name: string): string => plain(name.trim()).replace(/[-\s]+/g, ' ');
+
+/** "zonnepanelen en batterij" also finds "Zonnepanelen & Batterij", and the other way round. */
+const withAmpersand = (name: string): string => name.replace(/ (?:en|et|and)(?= |$)/g, ' &');
+
+const nameContains = (name: string, needle: string): boolean => {
+  const stored = sameName(name);
+  return stored.includes(needle) || withAmpersand(stored).includes(withAmpersand(needle));
+};
 
 /** Pattern of the postcodes in a Belgian province or region, or null when the place is not one. */
 const areaPostcodes = (place: string): string | null => {

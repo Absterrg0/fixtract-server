@@ -19,7 +19,7 @@ import { getProjectsMaster } from '../../handlers/Project';
 import { autocomplete, search } from '../../handlers/Search';
 import { SERVICE_NAMES } from '../../i18n/catalogNames';
 import { contentTextHash } from '../../utils/contentTranslation/texts';
-import { accentInsensitiveRegex, addressInPlace, placeNames, wholeWordRegex } from '../../utils/localizedSearch';
+import { accentInsensitiveRegex, addressInPlace, findLocalizedMatches, placeNames, wholeWordRegex } from '../../utils/localizedSearch';
 
 const testUri = process.env.FIXERA_TEST_MONGODB_URI;
 const describeDb = testUri && /test/i.test(testUri) ? describe : describe.skip;
@@ -152,6 +152,16 @@ describeDb('search in the selected language', () => {
     expect(dutch.get('Demolition Service')).toBe('Afbraakwerken');
     expect(dutch.get('Solar Panel & Battery')).toBe('Zonnepanelen & Batterij');
     expect(dutch.get('Home Survey')).toBe('Woninginspectie: EPC & Asbest');
+  });
+
+  it('reads "&" and "en", "et" or "and" in a service name as the same', async () => {
+    const found = async (locale: 'nl' | 'fr', q: string) => (await findLocalizedMatches(q, locale, { texts: false })).names;
+    expect(await found('nl', 'zonnepanelen en batterij')).toContain('Solar Panel & Battery');
+    expect(await found('nl', 'Opruimcoach en Ordener')).toEqual(['Organizer']);
+    expect(await found('nl', 'ramen & deuren')).toEqual(['Windows & Doors']);
+    expect(await found('nl', 'ramen e')).toEqual(['Windows & Doors']);
+    expect(await found('fr', 'panneaux solaires & batterie')).toContain('Solar Panel & Battery');
+    expect(await found('nl', 'ramen en batterij')).toEqual([]);
   });
 
   it.each([
