@@ -147,11 +147,17 @@ describeDb('search in the selected language', () => {
   it('knows the Dutch and French name of every service', () => {
     expect(SERVICE_NAMES.length).toBeGreaterThan(40);
     for (const name of SERVICE_NAMES) expect(Boolean(name.en && name.nl && name.fr)).toBe(true);
+    const dutch = new Map(SERVICE_NAMES.map((name) => [name.en, name.nl]));
+    // The client's own wording, under the names the live catalogue uses.
+    expect(dutch.get('Demolition Service')).toBe('Afbraakwerken');
+    expect(dutch.get('Solar Panel & Battery')).toBe('Zonnepanelen & Batterij');
+    expect(dutch.get('Home Survey')).toBe('Woninginspectie: EPC & Asbest');
   });
 
   it.each([
     ['nl', 'loodgieter', 'Leak repair'],
     ['nl', 'Loodgieterij', 'Leak repair'],
+    ['nl', 'Loodgieterswerk', 'Leak repair'],
     ['nl', 'Lekken', 'Leak repair'],
     // Only in the translated description, whose original ends in a line break.
     ['nl', 'druppelende', 'Leak repair'],
