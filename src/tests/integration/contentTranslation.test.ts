@@ -63,6 +63,8 @@ const fixture = {
   failStatus: 0,
   /** Fails only /detect with this status. */
   failDetectStatus: 0,
+  /** Refuses /translate with this message, by source language. */
+  failTranslate: undefined as undefined | ((from: string) => string),
   /** Overrides the detected language of a text. */
   detectAs: undefined as undefined | ((text: string) => string | undefined),
   /** Runs before a /translate answer (sees the claimed rows). */
@@ -98,6 +100,7 @@ const translatorServer = http.createServer((req, res) => {
     }
     const to = url.searchParams.get('to') || '';
     const from = url.searchParams.get('from') || '';
+    if (fixture.failTranslate) return send(400, { error: { code: 400000, message: fixture.failTranslate(from) } });
     void (fixture.beforeTranslate?.() ?? Promise.resolve()).then(() => {
       fixture.translate.push({ from, to, texts });
       send(200, texts.map((text) => ({ translations: [{ to, text: `${to}:${text}` }] })));
@@ -259,6 +262,7 @@ describeDb('catalogue/project content translation (real MongoDB, local translato
     fixture.detect.length = 0;
     fixture.failStatus = 0;
     fixture.failDetectStatus = 0;
+    fixture.failTranslate = undefined;
     fixture.detectAs = undefined;
     fixture.beforeTranslate = undefined;
     translatorTiming.now = () => Date.now();
@@ -610,6 +614,61 @@ describeDb('catalogue/project content translation (real MongoDB, local translato
     expect(status.waitingReasons).toEqual([
       { code: 'quota_exceeded', reason: 'The monthly translation quota is used up.', count: 1, examples: [{ label: 'Ceiling painting' }] },
     ]);
+  });
+
+  it('keeps the reason while a drain is trying again, and counts texts that were not tried', async () => {
+    fixture.failStatus = 403;
+    await enqueueContentTexts(['One', 'Two', 'Three'].map((n) => ({ text: `${n} ceiling painting`, from: 'en' })), 'catalogue');
+    await drainContentTranslationQueue({ batchSize: 1 });
+    // Another drain holds the texts, as it does for minutes during a rate limit.
+    await ContentTranslation.updateMany({}, { $set: { claimId: 'busy', leaseUntil: new Date(Date.now() + 60_000) } });
+    expect((await contentStatus()).waitingReasons).toMatchObject([{ code: 'quota_exceeded', count: 3 }]);
+
+    fixture.failStatus = 0;
+    await ContentTranslation.updateMany({}, { $unset: { claimId: 1, leaseUntil: 1 } });
+    await drainContentTranslationQueue();
+    expect(await contentStatus()).toMatchObject({ done: 3, pending: 0, waitingReasons: [] });
+  });
+
+  it('shows each text the reason of its own failure', async () => {
+    // Detection breaks first; the text then turns out to be German.
+    fixture.failDetectStatus = 400;
+    fixture.detectAs = () => 'de';
+    await enqueueContentTexts([{ text: 'Wir streichen die Wände', from: 'auto', detectGroup: 'project-de' }], 'project');
+    await drainContentTranslationQueue({ budgetMs: 5_000 });
+    expect((await ContentTranslation.findOne({}).lean())?.errorDetail).toMatch(/400/);
+    fixture.failDetectStatus = 0;
+    await ContentTranslation.updateMany({}, { $set: { status: 'pending', attempts: 0 } });
+    await drainContentTranslationQueue();
+    expect((await contentStatus()).failures).toMatchObject([
+      { code: 'unsupported_language', reason: 'The text is not written in Dutch, French or English.' },
+    ]);
+
+    // A retry asks for the language of the project again instead of reusing the stored answer.
+    fixture.detectAs = () => 'nl';
+    await run('failed');
+    expect(await contentStatus()).toMatchObject({ failed: 0, pending: 0, done: 1 });
+
+    // Two causes in one batch stay apart.
+    fixture.failTranslate = (from) => (from === 'en' ? 'English refused' : 'French refused');
+    await enqueueContentTexts([{ text: 'Ceiling painting', from: 'en' }, { text: 'Peinture du plafond', from: 'fr' }], 'catalogue');
+    await drainContentTranslationQueue();
+    const failures = (await contentStatus()).failures as Array<{ reason: string; examples: Array<{ label: string }> }>;
+    expect(Object.fromEntries(failures.map((f) => [f.examples[0].label, /(English|French) refused/.exec(f.reason)?.[1]]))).toEqual({
+      'Ceiling painting': 'English',
+      'Peinture du plafond': 'French',
+    });
+  });
+
+  it('still understands the request of the previous web app', async () => {
+    fixture.failStatus = 400;
+    await enqueueContentTexts([{ text: 'Ceiling painting', from: 'en' }], 'catalogue');
+    await drainContentTranslationQueue();
+    fixture.failStatus = 0;
+    await call('POST', '/api/admin/content-translations/backfill', { cookie: superCookie, body: { retryFailed: true } });
+    await waitForContentTranslationJobs();
+    expect(await ContentTranslation.findOne({ text: 'Ceiling painting' }).lean()).toMatchObject({ status: 'done' });
+    expect(await ContentTranslation.countDocuments({ status: 'done' })).toBeGreaterThan(5);
   });
 
   it('a text in an unsupported language is detected again on retry and never stays waiting', async () => {
