@@ -46,6 +46,9 @@ export const STRIPE_CONFIG = {
 
   // Webhook secret
   webhookSecret: process.env.STRIPE_WEBHOOK_SECRET || "",
+  // Stripe signs events of connected accounts (account.updated, ...) through a
+  // separate Connect endpoint, which has its own signing secret.
+  connectWebhookSecret: process.env.STRIPE_CONNECT_WEBHOOK_SECRET || "",
 
   // Environment
   isProduction: process.env.NODE_ENV === "production",

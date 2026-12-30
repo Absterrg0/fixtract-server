@@ -28,7 +28,7 @@ vi.mock('../../../services/stripe', () => ({
     paymentIntents: { retrieve: mocks.retrieveIntent }, charges: { retrieve: mocks.retrieveCharge },
     webhooks: { constructEvent: mocks.constructEvent },
   },
-  STRIPE_CONFIG: { environment: 'test' },
+  STRIPE_CONFIG: { environment: 'test', webhookSecret: 'whsec_test' },
 }));
 vi.mock('../../../handlers/Stripe/payment', () => ({ captureAndTransferPayment: mocks.captureAndTransfer }));
 vi.mock('../../../services/invoiceArtifacts', () => ({ ensureBookingInvoiceArtifacts: mocks.invoiceArtifacts }));

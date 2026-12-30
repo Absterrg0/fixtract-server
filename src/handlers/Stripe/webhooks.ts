@@ -144,6 +144,24 @@ const markWebhookEventFailed = async (eventId: string, error: unknown) => {
 };
 
 /**
+ * Verify the signature with each configured endpoint secret: the platform
+ * endpoint and the Connect endpoint post to this same route. An unset secret
+ * is skipped, because an empty one would accept events anyone can sign.
+ */
+const constructWebhookEvent = (payload: Buffer, signature: string | string[]): Stripe.Event => {
+  const secrets = [STRIPE_CONFIG.webhookSecret, STRIPE_CONFIG.connectWebhookSecret].filter(Boolean);
+  let lastError: unknown = new Error('No Stripe webhook secret configured');
+  for (const secret of secrets) {
+    try {
+      return stripe.webhooks.constructEvent(payload, signature, secret);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+};
+
+/**
  * Main webhook endpoint handler
  * POST /api/stripe/webhooks
  */
@@ -158,11 +176,7 @@ export const handleWebhook = async (req: Request, res: Response) => {
 
   try {
     // Verify webhook signature
-    event = stripe.webhooks.constructEvent(
-      req.body,
-      sig,
-      STRIPE_CONFIG.webhookSecret
-    );
+    event = constructWebhookEvent(req.body, sig);
   } catch (err: any) {
     console.error('Webhook signature verification failed:', err.message);
     return res.status(400).send('Webhook Error: Invalid signature');
