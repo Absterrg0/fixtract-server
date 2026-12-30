@@ -23,7 +23,12 @@ export interface NotifyDeliveryOptions {
   sendPush?: boolean;
   /** Override registry/pref email channel resolution. */
   sendEmail?: boolean;
-  /** Propagate persistence/channel failures to retryable producers (for example Stripe webhooks). */
+  /**
+   * Propagate persistence and email failures to retryable producers (for
+   * example Stripe webhooks). With an idempotencyKey nothing is sent unless the
+   * inbox row is stored: it is what keeps a retry from sending twice. A refused
+   * push is only reported as pushOutcome, so it cannot fail a payment webhook.
+   */
   strict?: boolean;
 }
 
@@ -43,13 +48,14 @@ export interface NotifyArgs {
   idempotencyKey?: string;
 }
 
-export type EmailDeliveryOutcome = 'sent' | 'not_eligible' | 'failed' | 'in_progress';
+export type DeliveryOutcome = 'sent' | 'not_eligible' | 'failed' | 'in_progress';
 
 export interface NotifyResult {
   notificationId: string | null;
   emailSent: boolean;
   pushSent: boolean;
-  emailOutcome?: EmailDeliveryOutcome;
+  emailOutcome?: DeliveryOutcome;
+  pushOutcome?: DeliveryOutcome;
   skipped?: 'unknown_event' | 'user_not_found' | 'missing_provenance';
 }
 
@@ -113,6 +119,10 @@ async function claimDelivery(notificationId: string, channel: DeliveryChannel): 
   return { state: current?.[fields.sent as keyof typeof current] ? 'sent' : 'in_progress' };
 }
 
+/**
+ * The provider has already answered here, so a failed write does not change the
+ * outcome. The claim then stays, and keeps others from sending, until its lease ends.
+ */
 async function finishDelivery(
   notificationId: string,
   channel: DeliveryChannel,
@@ -120,12 +130,17 @@ async function finishDelivery(
   sent: boolean,
 ): Promise<void> {
   const fields = deliveryFields(channel);
-  await Notification.updateOne(
+  const write = () => Notification.updateOne(
     { _id: notificationId, [fields.token]: token },
     sent
       ? { $set: { [fields.sent]: true }, $unset: { [fields.claimedAt]: 1, [fields.token]: 1 } }
       : { $unset: { [fields.claimedAt]: 1, [fields.token]: 1 } },
   );
+  try {
+    await write().catch(write);
+  } catch (err) {
+    console.error(`[notify] Could not record the ${channel} result of ${notificationId}:`, err);
+  }
 }
 
 /**
@@ -260,6 +275,7 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
         };
       }
       console.error(`[notify] Failed to persist inbox for ${args.eventKey}:`, err);
+      if (strict && args.idempotencyKey) throw err;
       deliveryError = err;
       // Continue to attempt channels even if persist failed (best-effort)
     }
@@ -283,7 +299,8 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
   const sendPush = args.delivery?.sendPush ?? channels.sendPush;
   let emailSent = false;
   let pushSent = false;
-  let emailOutcome: EmailDeliveryOutcome | undefined;
+  let emailOutcome: DeliveryOutcome | undefined;
+  let pushOutcome: DeliveryOutcome | undefined;
 
   if (sendEmail && built.sendEmail && user.email) {
     let emailClaim: DeliveryClaim | null = null;
@@ -329,11 +346,11 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
     try {
       pushClaim = notificationId ? await claimDelivery(notificationId, 'push') : null;
       if (pushClaim?.state === 'sent' || pushClaim?.state === 'in_progress') {
-        if (pushClaim.state === 'sent') pushSent = true;
-        return { notificationId, emailSent, pushSent, emailOutcome };
+        pushSent = pushClaim.state === 'sent';
+        return { notificationId, emailSent, pushSent, emailOutcome, pushOutcome: pushClaim.state };
       }
       // claimDelivery already sets pushAttempted when the lease is acquired.
-      await sendPushToUser(
+      pushOutcome = await sendPushToUser(
         user._id.toString(),
         {
           title: built.title,
@@ -349,14 +366,16 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
         },
         { skipPrefCheck: true },
       );
-      pushSent = true;
+      // Nothing left to push also counts as done, for later tries.
+      pushSent = pushOutcome !== 'failed';
       if (notificationId && pushClaim?.state === 'claimed') {
-        await finishDelivery(notificationId, 'push', pushClaim.token, true);
+        await finishDelivery(notificationId, 'push', pushClaim.token, pushSent);
       }
     } catch (err) {
       if (notificationId && pushClaim?.state === 'claimed') {
         await finishDelivery(notificationId, 'push', pushClaim.token, false);
       }
+      pushOutcome = 'failed';
       console.error(`[notify] Push failed for ${args.eventKey}:`, err);
       deliveryError ??= err;
     }
@@ -366,7 +385,7 @@ export async function notify(args: NotifyArgs): Promise<NotifyResult> {
     const message = deliveryError instanceof Error ? deliveryError.message : String(deliveryError);
     throw new Error(`Notification delivery failed for ${args.eventKey}: ${message}`);
   }
-  return { notificationId, emailSent, pushSent, emailOutcome };
+  return { notificationId, emailSent, pushSent, emailOutcome, pushOutcome };
 }
 
 /**

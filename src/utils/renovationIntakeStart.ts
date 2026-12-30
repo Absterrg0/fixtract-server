@@ -1,5 +1,6 @@
 import { waitUntil } from "@vercel/functions";
 import Booking from "../models/booking";
+import Notification from "../models/notification";
 import { notify } from "./notifications/notify";
 
 const dueIntakes = (now: Date) => ({
@@ -7,6 +8,7 @@ const dueIntakes = (now: Date) => ({
   "intakeSchedule.status": "accepted",
   "intakeSchedule.startDate": { $lte: now },
   "intakeSchedule.quotationRequestedAt": { $exists: false },
+  $or: [{ "intakeSchedule.quotationRetryAt": { $exists: false } }, { "intakeSchedule.quotationRetryAt": { $lte: now } }],
 });
 
 const findDueIntakes = (now: Date, professionalId?: string): Promise<any[]> =>
@@ -30,35 +32,50 @@ const quotationRequest = (booking: any) => ({
   idempotencyKey: `renovation-intake-start:${booking._id}:${booking.intakeSchedule.startDate.toISOString()}`,
 });
 
-/** Puts the request in the professional's bell. No email or push yet. */
-const storeQuotationRequest = async (booking: any) => {
-  const { notificationId, skipped } = await notify({ ...quotationRequest(booking), delivery: { sendEmail: false, sendPush: false } });
-  if (!notificationId && !skipped) throw new Error("The notification was not stored");
+/** The request this caller read is still waiting for the professional's answer, for the same intake start. */
+const stillOpen = (booking: any) => ({
+  _id: booking._id,
+  status: "rfq",
+  "intakeSchedule.status": "accepted",
+  "intakeSchedule.startDate": booking.intakeSchedule.startDate,
+});
+
+/**
+ * Puts the request in the professional's bell, without email or push. False
+ * when it was answered or moved in the meantime: then it is taken out again.
+ */
+const storeQuotationRequest = async (booking: any): Promise<boolean> => {
+  const request = quotationRequest(booking);
+  await notify({ ...request, delivery: { strict: true, sendEmail: false, sendPush: false } });
+  if (await Booking.exists(stillOpen(booking))) return true;
+  await Notification.deleteOne({ deliveryKey: request.idempotencyKey, emailAttempted: false, pushAttempted: false });
+  return false;
 };
 
-/** A refused email or push is tried again by later checks for this long after the start; the bell entry stays. */
-const DELIVERY_RETRY_MS = 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
 
 /**
  * Emails and pushes a stored request, then marks the booking. The notification
  * keeps what was already sent, so callers at the same time and later tries
- * never send the same email twice.
+ * never repeat it. After a failure the next try waits as long as the intake
+ * has been running, at most a day, for as long as the request is open.
  */
 const deliverQuotationRequest = async (booking: any, now: Date): Promise<boolean> => {
-  let failure: unknown;
   try {
-    const { emailOutcome } = await notify({ ...quotationRequest(booking), delivery: { strict: true } });
-    if (emailOutcome === "in_progress") return false; // Another caller is sending it, and marks the booking.
-    if (emailOutcome === "failed") throw new Error("The email was refused"); // notify() does not throw this once the push is out.
+    const { emailOutcome, pushOutcome } = await notify({ ...quotationRequest(booking), delivery: { strict: true } });
+    const outcomes = [emailOutcome, pushOutcome];
+    if (outcomes.includes("failed")) throw new Error(`email ${emailOutcome}, push ${pushOutcome}`);
+    if (outcomes.includes("in_progress")) return false; // Another caller is sending it.
   } catch (error) {
-    if (now.getTime() - booking.intakeSchedule.startDate.getTime() < DELIVERY_RETRY_MS) throw error;
-    failure = error;
+    const wait = Math.min(Math.max(now.getTime() - booking.intakeSchedule.startDate.getTime(), MINUTE_MS), DAY_MS);
+    await Booking.updateOne(stillOpen(booking), { $set: { "intakeSchedule.quotationRetryAt": new Date(now.getTime() + wait) } });
+    throw error;
   }
   const marked = await Booking.updateOne(
-    { ...dueIntakes(now), _id: booking._id },
+    { ...stillOpen(booking), "intakeSchedule.quotationRequestedAt": { $exists: false } },
     { $set: { "intakeSchedule.quotationRequestedAt": now } },
   );
-  if (failure) throw failure;
   return marked.modifiedCount === 1;
 };
 
@@ -68,22 +85,19 @@ const deliverQuotationRequest = async (booking: any, now: Date): Promise<boolean
  * reject like a normal RFQ. Accepting is gated on the start time itself
  * (renovationPlanning.intakeQuotationBlock), so a late sweep only delays the
  * notification. The booking is marked (quotationRequestedAt) only after the
- * notification went out, so the next sweep repeats one that failed.
+ * notification went out. Requests do not wait for each other's email.
  */
 export const runRenovationIntakeStartSweep = async (now = new Date()) => {
   const bookings = await findDueIntakes(now);
   let notified = 0;
   const errors: string[] = [];
-  for (const booking of bookings) {
+  await Promise.all(bookings.map(async (booking) => {
     try {
-      // Earlier emails in this loop take time: the request may be answered or sent by now.
-      if (!(await Booking.exists({ ...dueIntakes(now), _id: booking._id }))) continue;
-      await storeQuotationRequest(booking);
-      if (await deliverQuotationRequest(booking, now)) notified += 1;
+      if ((await storeQuotationRequest(booking)) && (await deliverQuotationRequest(booking, now))) notified += 1;
     } catch (error) {
       errors.push(`intakeStart ${String(booking._id)}: ${(error as Error)?.message || error}`);
     }
-  }
+  }));
   return { checked: bookings.length, notified, errors };
 };
 
@@ -127,8 +141,7 @@ export const storeStartedIntakesOf = async (professionalId: string): Promise<voi
   try {
     const now = new Date();
     await Promise.all((await findDueIntakes(now, professionalId)).map(async (booking) => {
-      await storeQuotationRequest(booking);
-      waitUntil(deliverQuotationRequest(booking, now).catch(failed));
+      if (await storeQuotationRequest(booking)) waitUntil(deliverQuotationRequest(booking, now).catch(failed));
     }));
   } catch (error) {
     failed(error);

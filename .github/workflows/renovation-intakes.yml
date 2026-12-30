@@ -21,7 +21,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      # Any /api route starts the check. Set the API_URL variable when the server moves.
-      - run: curl --fail --silent --show-error --output /dev/null --max-time 60 --retry 2 "$API_URL/api/public/marketing/languages"
+      # With the CRON_SECRET secret (the server's own) the run fails when a request
+      # could not be sent. Without it any /api route starts the check, unseen.
+      # Set the API_URL variable when the server moves.
+      - shell: bash
+        run: |
+          get() { curl --fail --silent --show-error --max-time 60 --retry 2 "$@"; }
+          if [ -n "$CRON_SECRET" ]; then
+            get --header "Authorization: Bearer $CRON_SECRET" "$API_URL/api/public/cron/renovation-intakes" | jq --exit-status '.data | ., .errors == 0'
+          else
+            get --output /dev/null "$API_URL/api/public/marketing/languages"
+          fi
         env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
           API_URL: ${{ vars.API_URL || 'https://fixera-server-silk.vercel.app' }}
