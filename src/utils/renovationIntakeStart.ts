@@ -1,3 +1,4 @@
+import { waitUntil } from "@vercel/functions";
 import Booking from "../models/booking";
 import { notify } from "./notifications/notify";
 
@@ -8,8 +9,9 @@ import { notify } from "./notifications/notify";
  * (renovationPlanning.intakeQuotationBlock), so a late sweep only delays the
  * notification. Each booking is claimed once via quotationRequestedAt.
  */
-export const runRenovationIntakeStartSweep = async (now = new Date()) => {
+export const runRenovationIntakeStartSweep = async (now = new Date(), professionalId?: string) => {
   const due = {
+    ...(professionalId ? { professional: professionalId } : {}),
     status: "rfq",
     "intakeSchedule.status": "accepted",
     "intakeSchedule.startDate": { $lte: now },
@@ -58,8 +60,10 @@ let requestSweep: Promise<unknown> | null = null;
  * and Vercel's own cron runs once a day. So any API request also checks, at
  * most once a minute per instance, for accepted intakes that have started,
  * and sends their quotation request; the caller keeps the function alive
- * until it finishes (waitUntil) without delaying its response. The daily
- * cron and the 5-minute timer of a long-running server stay as backstops.
+ * until it finishes (waitUntil) without delaying its response. A GitHub
+ * schedule (.github/workflows/renovation-intakes.yml) sends a request every
+ * 5 minutes, for when nobody is on the site. The daily cron and the 5-minute
+ * timer of a long-running server stay as backstops.
  * Off in tests unless `enabled` is passed.
  */
 export const sweepIntakeStartsOnRequest = (
@@ -74,6 +78,26 @@ export const sweepIntakeStartsOnRequest = (
     .catch((error) => console.error("Renovation intake start sweep failed:", (error as Error)?.message || error))
     .finally(() => { requestSweep = null; });
   return requestSweep;
+};
+
+/** The bell never waits longer than this, e.g. for a slow email provider. */
+const BELL_WAIT_MS = 3000;
+
+/**
+ * The professional opens or refreshes the notification bell: their started
+ * intakes are sent first, so the request is in the list they get. Waits for a
+ * request sweep in progress, which may have claimed the same intake.
+ */
+export const sendStartedIntakesOf = async (professionalId: string): Promise<void> => {
+  const sending = (async () => {
+    await requestSweep;
+    const { errors } = await runRenovationIntakeStartSweep(new Date(), professionalId);
+    if (errors.length) console.error("Renovation intake start errors:", errors);
+  })().catch((error) => console.error("Renovation intake start check failed:", (error as Error)?.message || error));
+  waitUntil(sending);
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([sending, new Promise((resolve) => { timer = setTimeout(resolve, BELL_WAIT_MS); })]);
+  clearTimeout(timer);
 };
 
 /** Tests: forget the last request sweep. */
