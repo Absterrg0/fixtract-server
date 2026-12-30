@@ -218,5 +218,12 @@ describeDb('Quotation request in the bell when the intake starts', () => {
       await expect(payment(idempotencyKey)).rejects.toThrow();
       await expect(payment(idempotencyKey)).resolves.toMatchObject({ emailOutcome: 'failed' });
     });
+
+    it('a payment still hears that forgetting a phone failed', async () => {
+      const users = mongoose.model('User');
+      vi.spyOn(users, 'findByIdAndUpdate').mockRejectedValueOnce(new Error('hiccup'));
+      sendPush.mockResolvedValue(pushAnswer('messaging/registration-token-not-registered'));
+      await expect(payment()).rejects.toThrow('hiccup');
+    });
   });
 });

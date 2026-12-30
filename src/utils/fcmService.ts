@@ -238,10 +238,9 @@ async function _dispatchTokens(
   }
 
   if (staleTokens.length) {
-    // Tidying up does not change whether the push went out.
     await User.findByIdAndUpdate(userId, {
       $pull: { fcmTokens: { token: { $in: staleTokens } } },
-    }).catch((err) => console.error('FCM stale token cleanup failed:', err));
+    });
   }
   if (sent) return 'sent';
   return failed ? 'failed' : 'not_eligible';
