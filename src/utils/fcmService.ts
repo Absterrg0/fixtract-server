@@ -104,7 +104,7 @@ export interface SendPushOptions {
   skipPrefCheck?: boolean;
 }
 
-/** 'failed': no device got it, and trying again can help. */
+/** 'failed': the user has a device, and none of them got it. */
 export type PushOutcome = 'sent' | 'not_eligible' | 'failed';
 
 /**
@@ -170,16 +170,6 @@ const STALE_TOKEN_CODES = new Set([
   'messaging/invalid-registration-token',
 ]);
 
-/** Firebase or the network was busy or down; other refusals stay the same on a retry. */
-const TEMPORARY_CODES = new Set([
-  'messaging/server-unavailable',
-  'messaging/internal-error',
-  'messaging/message-rate-exceeded',
-  'messaging/device-message-rate-exceeded',
-  'app/network-error',
-  'app/network-timeout',
-]);
-
 function buildMulticastMessage(
   tokens: string[],
   payload: PushPayload,
@@ -237,20 +227,21 @@ async function _dispatchTokens(
         } else if (STALE_TOKEN_CODES.has(resp.error?.code ?? '')) {
           staleTokens.push(chunk[idx]);
         } else {
-          failed ||= TEMPORARY_CODES.has(resp.error?.code ?? '');
+          failed = true;
           console.error('FCM refused a push:', resp.error?.code);
         }
       });
     } catch (err) {
-      failed ||= TEMPORARY_CODES.has((err as { code?: string })?.code ?? '');
+      failed = true;
       console.error('FCM dispatch error:', err);
     }
   }
 
   if (staleTokens.length) {
+    // Tidying up does not change whether the push went out.
     await User.findByIdAndUpdate(userId, {
       $pull: { fcmTokens: { token: { $in: staleTokens } } },
-    });
+    }).catch((err) => console.error('FCM stale token cleanup failed:', err));
   }
   if (sent) return 'sent';
   return failed ? 'failed' : 'not_eligible';

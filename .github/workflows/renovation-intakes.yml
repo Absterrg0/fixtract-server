@@ -30,7 +30,8 @@ jobs:
           if [ -n "$CRON_SECRET" ]; then
             get --header "Authorization: Bearer $CRON_SECRET" "$API_URL/api/public/cron/renovation-intakes" | jq --exit-status '.data | ., .errors == 0'
           else
-            get --output /dev/null "$API_URL/api/public/marketing/languages"
+            echo "::notice::CRON_SECRET is not set, so this run cannot see whether sending worked."
+            test "$(get --output /dev/null --write-out '%{http_code}' "$API_URL/api/public/marketing/languages")" = 200
           fi
         env:
           CRON_SECRET: ${{ secrets.CRON_SECRET }}

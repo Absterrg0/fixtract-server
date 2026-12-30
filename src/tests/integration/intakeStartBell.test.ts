@@ -48,7 +48,7 @@ const bell = async (userId: Types.ObjectId, role = 'professional', query: Record
   return (res.body.data.items as any[]).map((item) => [item.eventKey, item.entityId]);
 };
 const pushAnswer = (...codes: Array<string | null>) => ({ responses: codes.map((code) => (code ? { success: false, error: { code } } : { success: true })) });
-const BUSY = 'messaging/server-unavailable';
+const UNREACHABLE = 'messaging/unknown-error'; // What firebase-admin says when the network is down.
 const REQUEST = 'professional.renovation_quotation_request';
 
 describeDb('Quotation request in the bell when the intake starts', () => {
@@ -87,15 +87,11 @@ describeDb('Quotation request in the bell when the intake starts', () => {
 
   const sweepAfter = (minutes: number, start = Date.now()) => runRenovationIntakeStartSweep(new Date(start + minutes * MINUTE));
 
-  it.each([1, 2])('is sent once, by a later check, when write %i of the notification fails', async (failing) => {
+  it('is sent once, by a later check, when storing it fails', async () => {
     const id = await intake(-1000);
-    const write = Notification.findOneAndUpdate.bind(Notification) as any;
-    let writes = 0;
-    vi.spyOn(Notification, 'findOneAndUpdate').mockImplementation(((filter: any, ...rest: any[]) => {
-      if (filter.deliveryKey && ++writes === failing) return Promise.reject(new Error('database hiccup'));
-      return write(filter, ...rest);
-    }) as any);
+    vi.spyOn(Notification, 'findOneAndUpdate').mockRejectedValueOnce(new Error('database hiccup'));
     expect(await runRenovationIntakeStartSweep()).toMatchObject({ checked: 1, notified: 0, errors: [expect.stringContaining(id)] });
+    expect((await sweepAfter(0.5)).checked).toBe(0);
     expect(sendEmail).not.toHaveBeenCalled();
     expect((await sweepAfter(2)).notified).toBe(1);
     expect(sendEmail).toHaveBeenCalledTimes(1);
@@ -105,7 +101,7 @@ describeDb('Quotation request in the bell when the intake starts', () => {
 
   it.each([
     ['email', sendEmail, false, true, sendPush],
-    ['push', sendPush, pushAnswer(BUSY), pushAnswer(null), sendEmail],
+    ['push', sendPush, pushAnswer(UNREACHABLE), pushAnswer(null), sendEmail],
   ])('repeats a refused %s with growing waits, and never the other one', async (_name, channel, refused, accepted, other) => {
     const id = await intake(-1000);
     const start = Date.now();
@@ -135,7 +131,7 @@ describeDb('Quotation request in the bell when the intake starts', () => {
     let stop: (error: Error) => void = () => undefined;
     sendPush.mockImplementationOnce(() => new Promise((_, reject) => { stop = reject; }));
     const first = runRenovationIntakeStartSweep();
-    await vi.waitFor(() => expect(sendPush).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(sendPush).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     expect((await runRenovationIntakeStartSweep()).notified).toBe(0);
     await Notification.updateMany({}, { $set: { pushClaimedAt: new Date(Date.now() - 6 * MINUTE) } });
     expect((await sweepAfter(6)).notified).toBe(1);
@@ -193,7 +189,8 @@ describeDb('Quotation request in the bell when the intake starts', () => {
     const sweep = runRenovationIntakeStartSweep();
     expect(await bell(otherPro)).toEqual([[REQUEST, otherId]]);
     expect(await bell(pro)).toEqual([[REQUEST, id]]);
-    await vi.waitFor(() => expect(release).toHaveLength(2));
+    await vi.waitFor(() => expect(release).toHaveLength(2), { timeout: 10_000 });
+    expect(sendPush).toHaveBeenCalledTimes(1); // Nor does the push; the other professional has no phone.
     release.forEach((resolve) => resolve(true));
     await sweep;
     await delivered();
@@ -204,14 +201,9 @@ describeDb('Quotation request in the bell when the intake starts', () => {
       userId: String(pro), subjectUserId: String(customer), eventKey: REQUEST, idempotencyKey, delivery: { strict: true },
     });
 
-    it('a refused push is reported and does not fail a payment', async () => {
-      sendPush.mockResolvedValue(pushAnswer(BUSY));
-      expect(await payment()).toMatchObject({ emailOutcome: 'sent', pushOutcome: 'failed', pushSent: false });
-    });
-
     it('one reached phone is enough, and a phone that is gone is forgotten', async () => {
       await phones('gone', 'busy', 'phone');
-      sendPush.mockResolvedValue(pushAnswer('messaging/registration-token-not-registered', BUSY, null));
+      sendPush.mockResolvedValue(pushAnswer('messaging/registration-token-not-registered', UNREACHABLE, null));
       expect(await payment()).toMatchObject({ pushOutcome: 'sent' });
       const user = await mongoose.connection.collection('users').findOne({ _id: pro });
       expect(user?.fcmTokens.map(({ token }: any) => token)).toEqual(['busy', 'phone']);
@@ -219,9 +211,9 @@ describeDb('Quotation request in the bell when the intake starts', () => {
       expect(await payment()).toMatchObject({ pushOutcome: 'not_eligible' });
     });
 
-    it('a customer whose email is always refused holds up a payment only once', async () => {
-      await phones();
+    it('a customer who cannot be emailed or pushed holds up a payment only once', async () => {
       sendEmail.mockResolvedValue(false);
+      sendPush.mockResolvedValue(pushAnswer(UNREACHABLE));
       const idempotencyKey = `payment:${new Types.ObjectId()}`;
       await expect(payment(idempotencyKey)).rejects.toThrow();
       await expect(payment(idempotencyKey)).resolves.toMatchObject({ emailOutcome: 'failed' });

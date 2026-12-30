@@ -1,6 +1,5 @@
 import { waitUntil } from "@vercel/functions";
 import Booking from "../models/booking";
-import Notification from "../models/notification";
 import { notify } from "./notifications/notify";
 
 const dueIntakes = (now: Date) => ({
@@ -40,43 +39,75 @@ const stillOpen = (booking: any) => ({
   "intakeSchedule.startDate": booking.intakeSchedule.startDate,
 });
 
-/**
- * Puts the request in the professional's bell, without email or push. False
- * when it was answered or moved in the meantime: then it is taken out again.
- */
-const storeQuotationRequest = async (booking: any): Promise<boolean> => {
-  const request = quotationRequest(booking);
-  await notify({ ...request, delivery: { strict: true, sendEmail: false, sendPush: false } });
-  if (await Booking.exists(stillOpen(booking))) return true;
-  await Notification.deleteOne({ deliveryKey: request.idempotencyKey, emailAttempted: false, pushAttempted: false });
-  return false;
-};
-
 const MINUTE_MS = 60 * 1000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
 
 /**
+ * After a failure the next try waits as long as the intake has been running,
+ * at most a day, for as long as the request is open.
+ */
+const tryLater = async (booking: any, now: Date) => {
+  const wait = Math.min(Math.max(now.getTime() - booking.intakeSchedule.startDate.getTime(), MINUTE_MS), DAY_MS);
+  await Booking.updateOne(stillOpen(booking), { $set: { "intakeSchedule.quotationRetryAt": new Date(now.getTime() + wait) } });
+};
+
+/** Puts the request in the professional's bell, unless it was answered or moved in the meantime. */
+const storeQuotationRequest = async (booking: any): Promise<string | null> => {
+  const { notificationId } = await notify({
+    ...quotationRequest(booking),
+    delivery: {
+      strict: true,
+      sendEmail: false,
+      sendPush: false,
+      onlyIf: async (session) => Boolean(await Booking.exists(stillOpen(booking)).session(session ?? null)),
+    },
+  });
+  return notificationId;
+};
+
+/**
  * Emails and pushes a stored request, then marks the booking. The notification
  * keeps what was already sent, so callers at the same time and later tries
- * never repeat it. After a failure the next try waits as long as the intake
- * has been running, at most a day, for as long as the request is open.
+ * never repeat it. The push does not wait for the email.
  */
-const deliverQuotationRequest = async (booking: any, now: Date): Promise<boolean> => {
-  try {
-    const { emailOutcome, pushOutcome } = await notify({ ...quotationRequest(booking), delivery: { strict: true } });
-    const outcomes = [emailOutcome, pushOutcome];
-    if (outcomes.includes("failed")) throw new Error(`email ${emailOutcome}, push ${pushOutcome}`);
-    if (outcomes.includes("in_progress")) return false; // Another caller is sending it.
-  } catch (error) {
-    const wait = Math.min(Math.max(now.getTime() - booking.intakeSchedule.startDate.getTime(), MINUTE_MS), DAY_MS);
-    await Booking.updateOne(stillOpen(booking), { $set: { "intakeSchedule.quotationRetryAt": new Date(now.getTime() + wait) } });
-    throw error;
-  }
+const deliverQuotationRequest = async (booking: any, storedId: string, now: Date): Promise<boolean> => {
+  const [email, push] = await Promise.all([
+    notify({ ...quotationRequest(booking), delivery: { storedId, sendPush: false } }),
+    notify({ ...quotationRequest(booking), delivery: { storedId, sendEmail: false } }),
+  ]);
+  const outcomes = [email.emailOutcome, push.pushOutcome];
+  if (outcomes.includes("failed")) throw new Error(`email ${email.emailOutcome}, push ${push.pushOutcome}`);
+  if (outcomes.includes("in_progress")) return false; // Another caller is sending it.
   const marked = await Booking.updateOne(
     { ...stillOpen(booking), "intakeSchedule.quotationRequestedAt": { $exists: false } },
     { $set: { "intakeSchedule.quotationRequestedAt": now } },
   );
   return marked.modifiedCount === 1;
+};
+
+/**
+ * Stores the requests one by one (they share the professional's account lock)
+ * and returns their deliveries, already under way. True: this caller sent it.
+ */
+const startQuotationRequests = async (bookings: any[], now: Date, errors: string[] = []): Promise<Promise<boolean>[]> => {
+  const deliveries: Promise<boolean>[] = [];
+  for (const booking of bookings) {
+    const failed = async (error: unknown) => {
+      const text = `intakeStart ${String(booking._id)}: ${(error as Error)?.message || error}`;
+      errors.push(text);
+      console.error("Renovation intake start failed:", text);
+      await tryLater(booking, now).catch(() => undefined); // Then it is simply still due.
+      return false;
+    };
+    try {
+      const storedId = await storeQuotationRequest(booking);
+      if (storedId) deliveries.push(deliverQuotationRequest(booking, storedId, now).catch(failed));
+      else await tryLater(booking, now); // Answered, or an account that is gone.
+    } catch (error) {
+      await failed(error);
+    }
+  }
+  return deliveries;
 };
 
 /**
@@ -89,16 +120,9 @@ const deliverQuotationRequest = async (booking: any, now: Date): Promise<boolean
  */
 export const runRenovationIntakeStartSweep = async (now = new Date()) => {
   const bookings = await findDueIntakes(now);
-  let notified = 0;
   const errors: string[] = [];
-  await Promise.all(bookings.map(async (booking) => {
-    try {
-      if ((await storeQuotationRequest(booking)) && (await deliverQuotationRequest(booking, now))) notified += 1;
-    } catch (error) {
-      errors.push(`intakeStart ${String(booking._id)}: ${(error as Error)?.message || error}`);
-    }
-  }));
-  return { checked: bookings.length, notified, errors };
+  const sent = await Promise.all(await startQuotationRequests(bookings, now, errors));
+  return { checked: bookings.length, notified: sent.filter(Boolean).length, errors };
 };
 
 /** How often one server instance checks for started intakes while it serves requests. */
@@ -123,9 +147,6 @@ export const sweepIntakeStartsOnRequest = (
   if (!enabled || requestSweep || now - lastRequestSweepAt < REQUEST_SWEEP_INTERVAL_MS) return null;
   lastRequestSweepAt = now;
   requestSweep = runRenovationIntakeStartSweep(new Date(now))
-    .then((result) => {
-      if (result.errors.length) console.error("Renovation intake start sweep errors:", result.errors);
-    })
     .catch((error) => console.error("Renovation intake start sweep failed:", (error as Error)?.message || error))
     .finally(() => { requestSweep = null; });
   return requestSweep;
@@ -137,14 +158,11 @@ export const sweepIntakeStartsOnRequest = (
  * and push follow after the response.
  */
 export const storeStartedIntakesOf = async (professionalId: string): Promise<void> => {
-  const failed = (error: unknown) => console.error("Renovation intake start failed:", (error as Error)?.message || error);
   try {
     const now = new Date();
-    await Promise.all((await findDueIntakes(now, professionalId)).map(async (booking) => {
-      if (await storeQuotationRequest(booking)) waitUntil(deliverQuotationRequest(booking, now).catch(failed));
-    }));
+    (await startQuotationRequests(await findDueIntakes(now, professionalId), now)).forEach((delivery) => waitUntil(delivery));
   } catch (error) {
-    failed(error);
+    console.error("Renovation intake start failed:", (error as Error)?.message || error);
   }
 };
 
