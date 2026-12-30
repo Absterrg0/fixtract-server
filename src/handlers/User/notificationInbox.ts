@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import Notification from '../../models/notification';
-import { sendStartedIntakesOf } from '../../utils/renovationIntakeStart';
+import { storeStartedIntakesOf } from '../../utils/renovationIntakeStart';
 import { localizeNotificationBody, localizeNotificationText, notificationLocaleOf } from '../../i18n/notificationText';
 
 const DEFAULT_LIMIT = 20;
@@ -65,7 +65,7 @@ export const listNotifications = async (req: Request, res: Response): Promise<vo
 
     // The first page of the bell, not older pages or the level-up popup's query.
     if (req.user?.role === 'professional' && !before && rawEventKeys === undefined) {
-      await sendStartedIntakesOf(userId);
+      await storeStartedIntakesOf(userId);
     }
 
     const items = await Notification.find(filter)

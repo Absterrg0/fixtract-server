@@ -12,7 +12,7 @@ vi.mock('../../utils/emailService', async (original) => ({ ...(await original<ob
 import Booking from '../../models/booking';
 import Notification from '../../models/notification';
 import { listNotifications } from '../../handlers/User/notificationInbox';
-import { resetIntakeStartRequestSweep, sweepIntakeStartsOnRequest } from '../../utils/renovationIntakeStart';
+import { runRenovationIntakeStartSweep } from '../../utils/renovationIntakeStart';
 
 const uri = process.env.FIXERA_TEST_MONGODB_URI;
 const describeDb = uri && /test/i.test(uri) ? describe : describe.skip;
@@ -43,6 +43,7 @@ const REQUEST = 'professional.renovation_quotation_request';
 describeDb('Quotation request in the bell when the intake starts', () => {
   beforeAll(async () => {
     await mongoose.connect(uri!, { dbName: `intake_bell_test_${process.pid}_${Date.now().toString(36)}` });
+    await Notification.init();
     await mongoose.connection.collection('users').insertMany([
       { _id: pro, name: 'Reno Pro', username: 'bellpro', email: 'bell-pro@test.example', role: 'professional' },
       { _id: otherPro, name: 'Other Pro', username: 'bellother', email: 'bell-other@test.example', role: 'professional' },
@@ -51,56 +52,76 @@ describeDb('Quotation request in the bell when the intake starts', () => {
   });
   afterAll(async () => { await mongoose.connection.dropDatabase(); await mongoose.disconnect(); });
   beforeEach(async () => {
-    resetIntakeStartRequestSweep();
     sendEmail.mockReset().mockResolvedValue(true);
     await Promise.all([Booking.deleteMany({}), Notification.deleteMany({})]);
   });
 
+  /** Email and push follow the response: wait until every stored request went out. */
+  const delivered = () => vi.waitFor(async () => {
+    const rows = await Notification.find({}).lean();
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((row) => row.emailSent && row.pushSent)).toBe(true);
+  }, { timeout: 5000 });
+
   it('is in the first list after the start, once, with one email', async () => {
     const id = await intake(-1000);
     expect(await bell(pro)).toEqual([[REQUEST, id]]);
+    await delivered();
     expect(await bell(pro)).toEqual([[REQUEST, id]]);
     expect(sendEmail).toHaveBeenCalledTimes(1);
     expect(sendEmail.mock.calls[0][0]).toMatchObject({ to: 'bell-pro@test.example', title: 'Quotation request' });
   });
 
-  it('is sent once when the bell loads twice at the same time', async () => {
+  it('is in every list when tabs and the scheduled check load at the same time, and sent once', async () => {
     const id = await intake(-1000);
-    await Promise.all([bell(pro), bell(pro)]);
-    expect(await bell(pro)).toEqual([[REQUEST, id]]);
+    const [, ...lists] = await Promise.all([runRenovationIntakeStartSweep(), bell(pro), bell(pro), bell(pro)]);
+    expect(lists).toEqual([[[REQUEST, id]], [[REQUEST, id]], [[REQUEST, id]]]);
+    await delivered();
+    expect(await Notification.countDocuments({})).toBe(1);
     expect(sendEmail).toHaveBeenCalledTimes(1);
   });
 
-  it('shows an intake that the check of the same request already picked up', async () => {
+  it('is sent by the next check when storing it failed', async () => {
     const id = await intake(-1000);
-    void sweepIntakeStartsOnRequest({ enabled: true });
-    expect(await bell(pro)).toEqual([[REQUEST, id]]);
+    const failing = vi.spyOn(Notification, 'findOneAndUpdate').mockRejectedValueOnce(new Error('database hiccup'));
+    expect(await runRenovationIntakeStartSweep()).toMatchObject({ checked: 1, notified: 0, errors: [expect.stringContaining(id)] });
+    failing.mockRestore();
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect((await runRenovationIntakeStartSweep()).notified).toBe(1);
     expect(sendEmail).toHaveBeenCalledTimes(1);
+    expect(await bell(pro)).toEqual([[REQUEST, id]]);
   });
 
   it('sends nothing for intakes that have not started, are unanswered or cancelled, or whose request is closed', async () => {
     await intake(5 * MINUTE);
     await intake(-1000, {}, 'requested');
     await intake(-1000, {}, 'cancelled');
-    await intake(-1000, { status: 'rejected' });
+    await intake(-1000, { status: 'cancelled' });
     expect(await bell(pro)).toEqual([]);
+    expect((await runRenovationIntakeStartSweep()).checked).toBe(0);
   });
 
   it("another professional's bell neither shows nor sends it, nor does the customer's", async () => {
     const id = await intake(-1000);
     expect(await bell(otherPro)).toEqual([]);
     expect(await bell(customer, 'customer')).toEqual([]);
-    expect(sendEmail).not.toHaveBeenCalled();
+    expect(await Notification.countDocuments({})).toBe(0);
     expect(await bell(pro)).toEqual([[REQUEST, id]]);
+    await delivered();
   });
 
-  it('still answers with the request when the email provider hangs', async () => {
+  it("no bell waits for an email, its own or another professional's", async () => {
     const id = await intake(-1000);
-    let release = (_sent: boolean) => {};
-    sendEmail.mockImplementation(() => new Promise<boolean>((resolve) => { release = resolve; }));
-    const startedAt = Date.now();
+    const otherId = await intake(-1000, { professional: otherPro });
+    const release: Array<(sent: boolean) => void> = [];
+    sendEmail.mockImplementation(() => new Promise<boolean>((resolve) => { release.push(resolve); }));
+    const sweep = runRenovationIntakeStartSweep();
+    await vi.waitFor(() => expect(release).toHaveLength(1));
+    expect(await bell(otherPro)).toEqual([[REQUEST, otherId]]);
     expect(await bell(pro)).toEqual([[REQUEST, id]]);
-    expect(Date.now() - startedAt).toBeLessThan(5000);
-    release(true);
+    await vi.waitFor(() => expect(release).toHaveLength(2));
+    release.forEach((resolve) => resolve(true));
+    await sweep;
+    await delivered();
   });
 });

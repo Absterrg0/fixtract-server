@@ -2,47 +2,67 @@ import { waitUntil } from "@vercel/functions";
 import Booking from "../models/booking";
 import { notify } from "./notifications/notify";
 
+const dueIntakes = (now: Date) => ({
+  status: "rfq",
+  "intakeSchedule.status": "accepted",
+  "intakeSchedule.startDate": { $lte: now },
+  "intakeSchedule.quotationRequestedAt": { $exists: false },
+});
+
+const findDueIntakes = (now: Date, professionalId?: string): Promise<any[]> =>
+  Booking.find({ ...dueIntakes(now), ...(professionalId ? { professional: professionalId } : {}) })
+    .select("_id customer professional intakeSchedule.startDate")
+    .populate("customer", "name")
+    .limit(200)
+    .exec();
+
+/** One key per booking and intake start: callers at the same time share one notification. */
+const quotationRequest = (booking: any) => ({
+  userId: String(booking.professional),
+  subjectUserId: booking.customer?._id ? String(booking.customer._id) : undefined,
+  eventKey: "professional.renovation_quotation_request",
+  entityType: "booking" as const,
+  entityId: String(booking._id),
+  context: {
+    bookingId: String(booking._id),
+    customerName: booking.customer?.name ? String(booking.customer.name) : undefined,
+  },
+  idempotencyKey: `renovation-intake-start:${booking._id}:${booking.intakeSchedule.startDate.toISOString()}`,
+});
+
+/** Puts the request in the professional's bell. No email or push yet. */
+const storeQuotationRequest = async (booking: any) => {
+  const { notificationId, skipped } = await notify({ ...quotationRequest(booking), delivery: { sendEmail: false, sendPush: false } });
+  if (!notificationId && !skipped) throw new Error("The notification was not stored");
+};
+
+/** Emails and pushes a stored request; only the caller that marks the booking does. */
+const deliverQuotationRequest = async (booking: any, now: Date): Promise<boolean> => {
+  const claimed = await Booking.findOneAndUpdate(
+    { ...dueIntakes(now), _id: booking._id },
+    { $set: { "intakeSchedule.quotationRequestedAt": now } },
+  );
+  if (!claimed) return false;
+  await notify(quotationRequest(booking));
+  return true;
+};
+
 /**
  * Renovation RFQ (Notion "Renovation RFQ" 1c): when an accepted intake
  * meeting starts, the professional gets the "quotation request" to accept or
  * reject like a normal RFQ. Accepting is gated on the start time itself
  * (renovationPlanning.intakeQuotationBlock), so a late sweep only delays the
- * notification. Each booking is claimed once via quotationRequestedAt.
+ * notification. The booking is marked (quotationRequestedAt) only once the
+ * notification is stored, so a sweep that fails before that tries again.
  */
-export const runRenovationIntakeStartSweep = async (now = new Date(), professionalId?: string) => {
-  const due = {
-    ...(professionalId ? { professional: professionalId } : {}),
-    status: "rfq",
-    "intakeSchedule.status": "accepted",
-    "intakeSchedule.startDate": { $lte: now },
-    "intakeSchedule.quotationRequestedAt": { $exists: false },
-  };
-  const bookings = await Booking.find(due)
-    .select("_id customer professional")
-    .populate("customer", "name")
-    .limit(200);
+export const runRenovationIntakeStartSweep = async (now = new Date()) => {
+  const bookings = await findDueIntakes(now);
   let notified = 0;
   const errors: string[] = [];
-  for (const booking of bookings as any[]) {
+  for (const booking of bookings) {
     try {
-      const claimed = await Booking.findOneAndUpdate(
-        { ...due, _id: booking._id },
-        { $set: { "intakeSchedule.quotationRequestedAt": now } },
-      );
-      if (!claimed) continue;
-      const customerId = booking.customer?._id ? String(booking.customer._id) : undefined;
-      await notify({
-        userId: String(booking.professional),
-        subjectUserId: customerId,
-        eventKey: "professional.renovation_quotation_request",
-        entityType: "booking",
-        entityId: String(booking._id),
-        context: {
-          bookingId: String(booking._id),
-          customerName: booking.customer?.name ? String(booking.customer.name) : undefined,
-        },
-      });
-      notified += 1;
+      await storeQuotationRequest(booking);
+      if (await deliverQuotationRequest(booking, now)) notified += 1;
     } catch (error) {
       errors.push(`intakeStart ${String(booking._id)}: ${(error as Error)?.message || error}`);
     }
@@ -80,24 +100,22 @@ export const sweepIntakeStartsOnRequest = (
   return requestSweep;
 };
 
-/** The bell never waits longer than this, e.g. for a slow email provider. */
-const BELL_WAIT_MS = 3000;
-
 /**
- * The professional opens or refreshes the notification bell: their started
- * intakes are sent first, so the request is in the list they get. Waits for a
- * request sweep in progress, which may have claimed the same intake.
+ * The professional opens or refreshes the notification bell: the requests of
+ * their started intakes are stored first, so the list they get has them. Email
+ * and push follow after the response.
  */
-export const sendStartedIntakesOf = async (professionalId: string): Promise<void> => {
-  const sending = (async () => {
-    await requestSweep;
-    const { errors } = await runRenovationIntakeStartSweep(new Date(), professionalId);
-    if (errors.length) console.error("Renovation intake start errors:", errors);
-  })().catch((error) => console.error("Renovation intake start check failed:", (error as Error)?.message || error));
-  waitUntil(sending);
-  let timer: NodeJS.Timeout | undefined;
-  await Promise.race([sending, new Promise((resolve) => { timer = setTimeout(resolve, BELL_WAIT_MS); })]);
-  clearTimeout(timer);
+export const storeStartedIntakesOf = async (professionalId: string): Promise<void> => {
+  const failed = (error: unknown) => console.error("Renovation intake start failed:", (error as Error)?.message || error);
+  try {
+    const now = new Date();
+    await Promise.all((await findDueIntakes(now, professionalId)).map(async (booking) => {
+      await storeQuotationRequest(booking);
+      waitUntil(deliverQuotationRequest(booking, now).catch(failed));
+    }));
+  } catch (error) {
+    failed(error);
+  }
 };
 
 /** Tests: forget the last request sweep. */
