@@ -6,7 +6,11 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
  * starts, the professional gets the quotation request. Real notification
  * sender; only the email provider is replaced.
  */
-const { sendEmail } = vi.hoisted(() => ({ sendEmail: vi.fn(async (..._args: any[]) => true) }));
+const { sendEmail, afterResponse } = vi.hoisted(() => ({
+  sendEmail: vi.fn(async (..._args: any[]) => true),
+  afterResponse: [] as Promise<unknown>[],
+}));
+vi.mock('@vercel/functions', () => ({ waitUntil: (task: Promise<unknown>) => { afterResponse.push(task); } }));
 vi.mock('../../utils/emailService', async (original) => ({ ...(await original<object>()), sendNotificationEmail: sendEmail }));
 
 import Booking from '../../models/booking';
@@ -56,29 +60,17 @@ describeDb('Quotation request in the bell when the intake starts', () => {
     await Promise.all([Booking.deleteMany({}), Notification.deleteMany({})]);
   });
 
-  /** Email and push follow the response: wait until every stored request went out. */
-  const delivered = () => vi.waitFor(async () => {
-    const rows = await Notification.find({}).lean();
-    expect(rows.length).toBeGreaterThan(0);
-    expect(rows.every((row) => row.emailSent && row.pushSent)).toBe(true);
-  }, { timeout: 5000 });
-
-  it('is in the first list after the start, once, with one email', async () => {
-    const id = await intake(-1000);
-    expect(await bell(pro)).toEqual([[REQUEST, id]]);
-    await delivered();
-    expect(await bell(pro)).toEqual([[REQUEST, id]]);
-    expect(sendEmail).toHaveBeenCalledTimes(1);
-    expect(sendEmail.mock.calls[0][0]).toMatchObject({ to: 'bell-pro@test.example', title: 'Quotation request' });
-  });
+  /** Email and push follow the response. */
+  const delivered = () => Promise.all(afterResponse.splice(0));
 
   it('is in every list when tabs and the scheduled check load at the same time, and sent once', async () => {
     const id = await intake(-1000);
     const [, ...lists] = await Promise.all([runRenovationIntakeStartSweep(), bell(pro), bell(pro), bell(pro)]);
     expect(lists).toEqual([[[REQUEST, id]], [[REQUEST, id]], [[REQUEST, id]]]);
     await delivered();
-    expect(await Notification.countDocuments({})).toBe(1);
+    expect(await bell(pro)).toEqual([[REQUEST, id]]);
     expect(sendEmail).toHaveBeenCalledTimes(1);
+    expect(sendEmail.mock.calls[0][0]).toMatchObject({ to: 'bell-pro@test.example', title: 'Quotation request' });
   });
 
   it('is sent by the next check when storing it failed', async () => {
@@ -90,6 +82,36 @@ describeDb('Quotation request in the bell when the intake starts', () => {
     expect((await runRenovationIntakeStartSweep()).notified).toBe(1);
     expect(sendEmail).toHaveBeenCalledTimes(1);
     expect(await bell(pro)).toEqual([[REQUEST, id]]);
+  });
+
+  it('repeats a refused email for an hour, and never one that was sent', async () => {
+    const id = await intake(-1000);
+    const start = Date.now();
+    sendEmail.mockResolvedValue(false);
+    const sweepAfter = (minutes: number) => runRenovationIntakeStartSweep(new Date(start + minutes * MINUTE));
+    expect(await sweepAfter(0)).toMatchObject({ checked: 1, notified: 0, errors: [expect.stringContaining(id)] });
+    sendEmail.mockResolvedValue(true);
+    expect((await sweepAfter(5)).notified).toBe(1);
+    expect((await sweepAfter(10)).checked).toBe(0);
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+
+    await intake(-1000);
+    sendEmail.mockResolvedValue(false);
+    expect((await sweepAfter(61)).checked).toBe(1);
+    expect((await sweepAfter(66)).checked).toBe(0);
+    expect(await bell(pro)).toHaveLength(2);
+  });
+
+  it('is not sent for a request that was cancelled while an earlier one was being emailed', async () => {
+    await intake(-1000);
+    await intake(-1000, { professional: otherPro });
+    sendEmail.mockImplementationOnce(async ({ to }) => {
+      const waiting = to === 'bell-pro@test.example' ? otherPro : pro;
+      await Booking.updateOne({ professional: waiting }, { $set: { status: 'cancelled' } });
+      return true;
+    });
+    expect((await runRenovationIntakeStartSweep()).notified).toBe(1);
+    expect(await Notification.countDocuments({})).toBe(1);
   });
 
   it('sends nothing for intakes that have not started, are unanswered or cancelled, or whose request is closed', async () => {

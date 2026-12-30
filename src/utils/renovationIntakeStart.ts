@@ -36,15 +36,29 @@ const storeQuotationRequest = async (booking: any) => {
   if (!notificationId && !skipped) throw new Error("The notification was not stored");
 };
 
-/** Emails and pushes a stored request; only the caller that marks the booking does. */
+/** A refused email or push is tried again by later checks for this long after the start; the bell entry stays. */
+const DELIVERY_RETRY_MS = 60 * 60 * 1000;
+
+/**
+ * Emails and pushes a stored request, then marks the booking. The notification
+ * keeps what was already sent, so callers at the same time and later tries
+ * never send the same email twice.
+ */
 const deliverQuotationRequest = async (booking: any, now: Date): Promise<boolean> => {
-  const claimed = await Booking.findOneAndUpdate(
+  let failure: unknown;
+  try {
+    const { emailOutcome } = await notify({ ...quotationRequest(booking), delivery: { strict: true } });
+    if (emailOutcome === "in_progress") return false; // Another caller is sending it, and marks the booking.
+  } catch (error) {
+    if (now.getTime() - booking.intakeSchedule.startDate.getTime() < DELIVERY_RETRY_MS) throw error;
+    failure = error;
+  }
+  const marked = await Booking.updateOne(
     { ...dueIntakes(now), _id: booking._id },
     { $set: { "intakeSchedule.quotationRequestedAt": now } },
   );
-  if (!claimed) return false;
-  await notify(quotationRequest(booking));
-  return true;
+  if (failure) throw failure;
+  return marked.modifiedCount === 1;
 };
 
 /**
@@ -52,8 +66,8 @@ const deliverQuotationRequest = async (booking: any, now: Date): Promise<boolean
  * meeting starts, the professional gets the "quotation request" to accept or
  * reject like a normal RFQ. Accepting is gated on the start time itself
  * (renovationPlanning.intakeQuotationBlock), so a late sweep only delays the
- * notification. The booking is marked (quotationRequestedAt) only once the
- * notification is stored, so a sweep that fails before that tries again.
+ * notification. The booking is marked (quotationRequestedAt) only after the
+ * notification went out, so the next sweep repeats one that failed.
  */
 export const runRenovationIntakeStartSweep = async (now = new Date()) => {
   const bookings = await findDueIntakes(now);
@@ -61,6 +75,8 @@ export const runRenovationIntakeStartSweep = async (now = new Date()) => {
   const errors: string[] = [];
   for (const booking of bookings) {
     try {
+      // Earlier emails in this loop take time: the request may be answered or sent by now.
+      if (!(await Booking.exists({ ...dueIntakes(now), _id: booking._id }))) continue;
       await storeQuotationRequest(booking);
       if (await deliverQuotationRequest(booking, now)) notified += 1;
     } catch (error) {
