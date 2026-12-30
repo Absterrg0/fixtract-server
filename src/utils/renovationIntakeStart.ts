@@ -49,6 +49,7 @@ const deliverQuotationRequest = async (booking: any, now: Date): Promise<boolean
   try {
     const { emailOutcome } = await notify({ ...quotationRequest(booking), delivery: { strict: true } });
     if (emailOutcome === "in_progress") return false; // Another caller is sending it, and marks the booking.
+    if (emailOutcome === "failed") throw new Error("The email was refused"); // notify() does not throw this once the push is out.
   } catch (error) {
     if (now.getTime() - booking.intakeSchedule.startDate.getTime() < DELIVERY_RETRY_MS) throw error;
     failure = error;

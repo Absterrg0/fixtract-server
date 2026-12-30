@@ -90,10 +90,11 @@ describeDb('Quotation request in the bell when the intake starts', () => {
     sendEmail.mockResolvedValue(false);
     const sweepAfter = (minutes: number) => runRenovationIntakeStartSweep(new Date(start + minutes * MINUTE));
     expect(await sweepAfter(0)).toMatchObject({ checked: 1, notified: 0, errors: [expect.stringContaining(id)] });
+    expect((await sweepAfter(5)).errors).toHaveLength(1);
     sendEmail.mockResolvedValue(true);
-    expect((await sweepAfter(5)).notified).toBe(1);
-    expect((await sweepAfter(10)).checked).toBe(0);
-    expect(sendEmail).toHaveBeenCalledTimes(2);
+    expect((await sweepAfter(10)).notified).toBe(1);
+    expect((await sweepAfter(15)).checked).toBe(0);
+    expect(sendEmail).toHaveBeenCalledTimes(3);
 
     await intake(-1000);
     sendEmail.mockResolvedValue(false);
