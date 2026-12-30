@@ -19,6 +19,7 @@ import {
   TransactionalEmailsApiApiKeys,
 } from '@getbrevo/brevo';
 import { assertTemplateGreetingContract, MarketingContentError } from './renderCampaign';
+import { mailSender, mailSenderVariable, type MailSender } from '../mailSenders';
 
 const FOLDER_NAME = 'Fixtract Campaigns';
 const CONTACT_ATTRIBUTES = ['FIRSTNAME', 'REGION', 'LOCALE', 'UNSUB_TOKEN'] as const;
@@ -218,6 +219,12 @@ export function isMarketingDryRun(): boolean {
   return process.env.EMAIL_DEV_NO_SEND === 'true' || process.env.MARKETING_CAMPAIGN_DRY_RUN === 'true';
 }
 
+/** Campaigns come from the news address; BREVO_SENDER_NAME overrides its name. */
+function marketingSender(): MailSender {
+  const sender = mailSender('news');
+  return { ...sender, name: process.env.BREVO_SENDER_NAME?.trim() || sender.name };
+}
+
 export async function sendBrevoTransactionalMarketingEmail(input: {
   to: string;
   subject: string;
@@ -225,16 +232,13 @@ export async function sendBrevoTransactionalMarketingEmail(input: {
   previewText?: string;
 }): Promise<void> {
   if (isMarketingDryRun()) return;
-  const fromEmail = process.env.FROM_EMAIL?.trim();
-  if (!fromEmail) throw new Error('FROM_EMAIL is required to send a test email');
+  const sender = marketingSender();
   try {
     await requestBrevoJson('/smtp/email', {
       method: 'POST',
       body: {
-        sender: {
-          email: fromEmail,
-          name: process.env.BREVO_SENDER_NAME?.trim() || 'Fixtract',
-        },
+        sender,
+        replyTo: sender,
         to: [{ email: input.to }],
         subject: input.subject,
         htmlContent: input.htmlContent,
@@ -544,12 +548,7 @@ export async function createBrevoCampaign(
   input: CreateBrevoCampaignInput,
 ): Promise<{ campaignId: number }> {
   const api = createCampaignsApi();
-  const fromEmail = process.env.FROM_EMAIL?.trim();
-  if (!fromEmail) throw new Error('FROM_EMAIL is required to send Brevo campaigns');
-
-  const sender = new CreateEmailCampaignSender();
-  sender.email = fromEmail;
-  sender.name = process.env.BREVO_SENDER_NAME?.trim() || 'Fixtract';
+  const sender = Object.assign(new CreateEmailCampaignSender(), marketingSender());
 
   const recipients = new CreateEmailCampaignRecipients();
   recipients.listIds = [input.listId];
@@ -559,7 +558,7 @@ export async function createBrevoCampaign(
   campaign.subject = input.subject;
   campaign.sender = sender;
   campaign.recipients = recipients;
-  campaign.replyTo = input.replyTo || fromEmail;
+  campaign.replyTo = input.replyTo || sender.email;
   if (input.previewText) campaign.previewText = input.previewText;
   if (input.utmCampaign) {
     const utmCampaign = input.utmCampaign
@@ -665,11 +664,12 @@ export async function fetchBrevoCampaignStats(campaignId: number): Promise<{
 
 /**
  * Live delivery preflight. Brevo only sends campaigns from a sender that is
- * registered and verified in the account, so check FROM_EMAIL before any list,
+ * registered and verified in the account, so check the news address before any list,
  * contact import or campaign draft is created.
  */
 export async function assertBrevoMarketingSender(): Promise<void> {
-  const fromEmail = process.env.FROM_EMAIL?.trim();
+  const variable = mailSenderVariable('news');
+  const fromEmail = process.env[variable]?.trim();
   if (!fromEmail) {
     throw new MarketingDeliveryConfigError(
       'FROM_EMAIL is not set on the server. Set it to a sender address that is verified in Brevo, then send again.',
@@ -692,12 +692,12 @@ export async function assertBrevoMarketingSender(): Promise<void> {
   );
   if (!sender) {
     throw new MarketingDeliveryConfigError(
-      `FROM_EMAIL ${fromEmail} is not a verified sender in Brevo. Add and verify it in Brevo under Senders, domains and dedicated IPs, or set FROM_EMAIL to a sender that is already verified there.`,
+      `${variable} ${fromEmail} is not a verified sender in Brevo. Add and verify it in Brevo under Senders, domains and dedicated IPs, or set ${variable} to a sender that is already verified there.`,
     );
   }
   if (sender.active === false) {
     throw new MarketingDeliveryConfigError(
-      `FROM_EMAIL ${fromEmail} is registered in Brevo but not yet verified (inactive). Confirm the verification email Brevo sent to that address, then send again.`,
+      `${variable} ${fromEmail} is registered in Brevo but not yet verified (inactive). Confirm the verification email Brevo sent to that address, then send again.`,
     );
   }
 }

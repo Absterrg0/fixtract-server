@@ -8,6 +8,7 @@ const logger = vi.hoisted(() => ({ logEmail: vi.fn(async () => undefined) }));
 vi.hoisted(() => {
   process.env.EMAIL_DEV_NO_SEND = 'false';
   process.env.BREVO_API_KEY = 'xkeysib-test-not-real';
+  process.env.FROM_EMAIL = 'info@example.test';
 });
 
 vi.mock('@getbrevo/brevo', () => ({
@@ -41,6 +42,12 @@ describe('dedicated senders write the email log', () => {
     expect((logger.logEmail.mock.calls[0] as any[])[0].subject).toBe('Verify Your Fixtract Account');
     // The code itself is never written to the log.
     expect(JSON.stringify(logger.logEmail.mock.calls)).not.toContain('123456');
+  });
+
+  it('sends from the general address and takes replies there', async () => {
+    await sendOTPEmail('new@example.test', '123456', 'New User');
+    const info = { email: 'info@example.test', name: 'Fixtract' };
+    expect(brevo.send).toHaveBeenCalledWith(expect.objectContaining({ sender: info, replyTo: info }));
   });
 
   it('logs a failed send and keeps the sender result', async () => {

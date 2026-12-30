@@ -5,6 +5,7 @@ const brevo = vi.hoisted(() => ({ send: vi.fn(async () => ({})) }));
 vi.hoisted(() => {
   process.env.EMAIL_DEV_NO_SEND = 'false';
   process.env.BREVO_API_KEY = 'xkeysib-test-not-real';
+  process.env.FROM_EMAIL = 'info@example.test';
   process.env.NODE_ENV = 'production';
 });
 

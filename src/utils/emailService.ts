@@ -1,6 +1,7 @@
 import { TransactionalEmailsApi, SendSmtpEmail, TransactionalEmailsApiApiKeys } from "@getbrevo/brevo";
 import mongoose from "mongoose";
 import { logEmail } from "./emailLogger";
+import { mailEnvelope } from "./mailSenders";
 import type { ChatMirrorLine } from "./notifications/chatEmailMirror";
 import { formatEmailScheduleStart, type EmailScheduleFormat } from "./bookingEmailDates";
 
@@ -78,6 +79,7 @@ const sendTransacEmailLogged = async (
   const to = sendSmtpEmail.to?.map((recipient) => recipient.email).join(', ') || '';
   const subject = sendSmtpEmail.subject || '';
   try {
+    Object.assign(sendSmtpEmail, mailEnvelope(template, to));
     await emailAPI.sendTransacEmail(sendSmtpEmail);
   } catch (error: any) {
     await logEmail({ to, subject, template, status: 'failed', errorMessage: error?.message || String(error) });
@@ -133,10 +135,6 @@ export const sendOTPEmail = async (email: string, otp: string, userName: string)
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "Verify Your Fixtract Account";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = { 
-      name: "Fixtract Team", 
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com" 
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'otp');
     return true;
@@ -198,10 +196,6 @@ export const sendWelcomeEmail = async (email: string, userName: string): Promise
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "Welcome to Fixtract - Let's Complete Your Profile!";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = { 
-      name: "Fixtract Team", 
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com" 
-    };
 
    await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'welcome');
 
@@ -257,10 +251,6 @@ export const sendProfessionalWelcomeEmail = async (email: string, professionalNa
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "Welcome to Fixtract Professionals";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = {
-      name: "Fixtract Team",
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com"
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'professional_welcome');
     return true;
@@ -314,10 +304,6 @@ export const sendIdExpiredEmail = async (email: string, userName: string): Promi
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "Fixtract: Your ID Has Expired";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = {
-      name: "Fixtract Team",
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com"
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'id_expired');
     return true;
@@ -383,10 +369,6 @@ export const sendProfessionalApprovalEmail = async (email: string, professionalN
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "🎉 Your Fixtract Professional Profile is Approved!";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = { 
-      name: "Fixtract Team", 
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com" 
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'professional_approval');
 
@@ -460,10 +442,6 @@ export const sendProfessionalRejectionEmail = async (email: string, professional
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "Fixtract Profile Update Required - Please Review";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = { 
-      name: "Fixtract Team", 
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com" 
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'professional_rejection');
 
@@ -513,10 +491,6 @@ export const sendProfessionalIdChangeRejectionEmail = async (
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "ID document rejected — account remains approved";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = { 
-      name: "Fixtract Team", 
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com" 
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'professional_id_change_rejection');
 
@@ -564,10 +538,6 @@ export const sendProfessionalIdChangeApprovalEmail = async (
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "ID document update approved — account remains approved";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = {
-      name: "Fixtract Team",
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com"
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'professional_id_change_approval');
 
@@ -649,10 +619,6 @@ export const sendProfessionalSuspensionEmail = async (email: string, name: strin
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "Fixtract Account Suspended - Action Required";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = { 
-      name: "Fixtract Team", 
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com" 
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'professional_suspension');
 
@@ -720,10 +686,6 @@ export const sendProfessionalReactivationEmail = async (email: string, name: str
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "Fixtract Account Reactivated - Welcome Back!";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = { 
-      name: "Fixtract Team", 
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com" 
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'professional_reactivation');
 
@@ -803,10 +765,6 @@ export const sendTeamMemberInvitationEmail = async (
       to: [{ email: email, name: teamMemberName }],
       subject: `Welcome to ${companyName} - Team Member Invitation`,
       htmlContent: htmlContent,
-      sender: {
-        email: process.env.FROM_EMAIL || 'noreply@fixtract.com',
-        name: 'Fixtract Team'
-      },
     };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'team_member_invitation');
@@ -885,12 +843,9 @@ export const sendAdminStaffInvitationEmail = async (
       to: [{ email, name: staffName }],
       subject: 'You are invited to Fixtract admin',
       htmlContent,
-      sender: {
-        email: process.env.FROM_EMAIL || 'noreply@fixtract.com',
-        name: 'Fixtract Team',
-      },
     };
 
+    Object.assign(sendSmtpEmail, mailEnvelope('admin_staff_invite', email));
     await emailAPI.sendTransacEmail(sendSmtpEmail);
     await logEmail({
       to: email,
@@ -982,10 +937,6 @@ export const sendProjectApprovalEmail = async (
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "🎉 Your Fixtract Project is Approved!";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = {
-      name: "Fixtract Team",
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com"
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'project_approval');
     return true;
@@ -1057,10 +1008,6 @@ export const sendProjectRejectionEmail = async (
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "Fixtract Project Update Required - Please Review";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = {
-      name: "Fixtract Team",
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com"
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'project_rejection');
     return true;
@@ -1137,10 +1084,6 @@ export const sendProjectDeletedEmail = async (
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "Fixtract Project Deleted - Important Notice";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = {
-      name: "Fixtract Team",
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com"
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'project_deleted');
     return true;
@@ -1220,10 +1163,6 @@ export const sendProjectDeactivatedEmail = async (
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "Fixtract Project Temporarily Deactivated";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = {
-      name: "Fixtract Team",
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com"
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'project_deactivated');
     return true;
@@ -1298,10 +1237,6 @@ export const sendProjectReactivatedEmail = async (
     sendSmtpEmail.to = [{ email }];
     sendSmtpEmail.subject = "🎉 Your Fixtract Project is Reactivated!";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = {
-      name: "Fixtract Team",
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com"
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'project_reactivated');
     return true;
@@ -1387,10 +1322,6 @@ export const sendBookingNotificationEmail = async (
     sendSmtpEmail.to = [{ email: professionalEmail }];
     sendSmtpEmail.subject = "🎉 New Quotation Request for Your Project!";
     sendSmtpEmail.htmlContent = emailContent;
-    sendSmtpEmail.sender = {
-      name: "Fixtract Team",
-      email: process.env.FROM_EMAIL || "anafariya@gmail.com"
-    };
 
     await sendTransacEmailLogged(emailAPI, sendSmtpEmail, 'booking_notification');
     return true;
@@ -1499,10 +1430,7 @@ export const sendEmail = async (
     sendSmtpEmail.to = [{ email: to }];
     sendSmtpEmail.subject = subject;
     sendSmtpEmail.htmlContent = htmlContent;
-    sendSmtpEmail.sender = {
-      name: 'Fixtract Team',
-      email: process.env.FROM_EMAIL || 'noreply@fixtract.com',
-    };
+    Object.assign(sendSmtpEmail, mailEnvelope(template, to));
     if (meta.attachmentContent || meta.attachmentUrl) {
       // Prefer direct base64 content: the provider does not have to fetch a
       // (possibly private/expired) URL, which otherwise fails the whole send.
